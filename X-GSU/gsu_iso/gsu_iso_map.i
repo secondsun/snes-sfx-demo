@@ -382,22 +382,24 @@ GSU_SCENE_DESC:             .tag gsu_scene_descriptor
 ; ==============================================================================
 function gsu_iso_set_stride_shift shift_val
     register shift_val = r1
+    register v16, cnt
+
     sm (gsu_runtime_stride_shift), shift_val
-    iwt r2, #16
-    move r3, shift_val
-    moves r3, r3
+    iwt v16, #16
+    move cnt, shift_val
+    moves cnt, cnt
     beq @shift_done
     nop
 @shift_loop:
-    with r2
-    add r2
-    dec r3
+    with v16
+    add v16
+    dec cnt
     bne @shift_loop
     nop
 @shift_done:
-    sm (gsu_v16_shifted), r2
-    from r2
-    add r2
+    sm (gsu_v16_shifted), v16
+    from v16
+    add v16
     sm (gsu_v32_shifted), r0
     return
 endfunction
@@ -426,50 +428,47 @@ endfunction
 ; ==============================================================================
 function gsu_iso_init_rom map_rom_ptr, map_byte_size, tab_rom_ptr, tab_byte_size, stride_shift_val
     register map_rom_ptr = r1, map_byte_size = r2, tab_rom_ptr = r3, tab_byte_size = r4, stride_shift_val = r5
+    register dst_ptr, map_buf_ptr, cam_ptr, init_yaw
 
     ibt r0, #$04
     romb
     ibt r0, #0
     ramb
 
-    gsu_stack_push stride_shift_val
-    gsu_stack_push tab_byte_size
-
-    ; 1. Copy ROM TEXTURE_TABLE (r3, r4 bytes) -> Bank-$70 TEXTURE_TABLE_RAM
+    ; 1. Copy ROM TEXTURE_TABLE (tab_rom_ptr, tab_byte_size bytes) -> Bank-$70 TEXTURE_TABLE_RAM
     move r14, tab_rom_ptr
     move r12, tab_byte_size
-    iwt r6, #TEXTURE_TABLE_RAM
+    iwt dst_ptr, #TEXTURE_TABLE_RAM
     iwt r13, #@copy_tab_rom
 @copy_tab_rom:
     getb
     inc r14
-    stb (r6)
+    stb (dst_ptr)
     nop
     loop
-    inc r6
+    inc dst_ptr
 
-    ; 2. Copy ROM .map (r1, r2 bytes) -> Bank-$70 MAP_BUF
+    ; 2. Copy ROM .map (map_rom_ptr, map_byte_size bytes) -> Bank-$70 MAP_BUF
     move r14, map_rom_ptr
     move r12, map_byte_size
-    iwt r6, #MAP_BUF
+    iwt dst_ptr, #MAP_BUF
     iwt r13, #@copy_map_rom
 @copy_map_rom:
     getb
     inc r14
-    stb (r6)
+    stb (dst_ptr)
     nop
     loop
-    inc r6
+    inc dst_ptr
 
     ; 3. Store runtime tab count (tab_byte_size >> 3), stride shift & atlas width
-    gsu_stack_pop r0
+    move r0, tab_byte_size
     lsr
     lsr
     lsr
     sm (gsu_runtime_tab_count), r0
 
-    gsu_stack_pop r1
-    call gsu_iso_set_stride_shift r1
+    call gsu_iso_set_stride_shift stride_shift_val
 
     lm r0, (gsu_v16_shifted)
     lsr
@@ -479,28 +478,28 @@ function gsu_iso_init_rom map_rom_ptr, map_byte_size, tab_rom_ptr, tab_byte_size
     sm (gsu_runtime_atlas_width), r0
 
     ; 4. Pre-bake 4-way skirt drops & active archetype mask in $70:MAP_BUF
-    iwt r1, #MAP_BUF
-    call gsu_iso_prebake_map r1
+    iwt map_buf_ptr, #MAP_BUF
+    call gsu_iso_prebake_map map_buf_ptr
 
     ; 5. Initialize ISO_CAM: yaw = 1, center = (GSU_ISO_CENTER_X, GSU_ISO_CENTER_Y), cam = (0, 0)
-    iwt r1, #ISO_CAM
-    iwt r2, #1
-    call iso_camera_set_yaw r1, r2
+    iwt cam_ptr, #ISO_CAM
+    iwt init_yaw, #1
+    call iso_camera_set_yaw cam_ptr, init_yaw
 
-    iwt r1, #(ISO_CAM + 6)
+    iwt cam_ptr, #(ISO_CAM + 6)
     iwt r0, #GSU_ISO_CENTER_X
-    stw (r1)                ; center_x (128 for 256px, 96 for 192px)
-    inc r1
-    inc r1
+    stw (cam_ptr)           ; center_x (128 for 256px, 96 for 192px)
+    inc cam_ptr
+    inc cam_ptr
     iwt r0, #GSU_ISO_CENTER_Y
-    stw (r1)                ; center_y (default 80)
-    inc r1
-    inc r1
+    stw (cam_ptr)           ; center_y (default 80)
+    inc cam_ptr
+    inc cam_ptr
     ibt r0, #0
-    stw (r1)                ; cam_x = 0
-    inc r1
-    inc r1
-    stw (r1)                ; cam_z = 0
+    stw (cam_ptr)           ; cam_x = 0
+    inc cam_ptr
+    inc cam_ptr
+    stw (cam_ptr)           ; cam_z = 0
 
     ; 6. Force archetype recompilation on first Pass 0 & mark scene initialized
     iwt r0, #$FFFF
@@ -529,6 +528,11 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_import_bank71 : status_code
+    register status_code = r3
+    register src_ptr, dst_ptr, magic, entry_count, atlas_width, stride_shift, expected
+    register w0, w1, w2, w3, cols, rows, map_buf_ptr
+    register load_mode, sin_val, cos_val, cam_ptr, init_yaw
+
     ; Ensure ROMBR = $04 for trig/reciprocal LUTs in GSUDATA
     ibt r0, #$04
     romb
@@ -536,251 +540,248 @@ function gsu_iso_import_bank71 : status_code
     ; 1. Read 8-byte .tab header from Bank $71 ($71:8000)
     ibt r0, #1
     ramb
-    iwt r1, #BANK71_TAB_ADDR
-    to r2
-    ldw (r1)                ; r2 = magic (+0)
-    inc r1
-    inc r1
-    to r3
-    ldw (r1)                ; r3 = entry_count (+2)
-    inc r1
-    inc r1
-    to r4
-    ldw (r1)                ; r4 = atlas_width (+4)
-    inc r1
-    inc r1
-    to r5
-    ldw (r1)                ; r5 = stride_shift (+6)
+    iwt src_ptr, #BANK71_TAB_ADDR
+    to magic
+    ldw (src_ptr)           ; magic (+0)
+    inc src_ptr
+    inc src_ptr
+    to entry_count
+    ldw (src_ptr)           ; entry_count (+2)
+    inc src_ptr
+    inc src_ptr
+    to atlas_width
+    ldw (src_ptr)           ; atlas_width (+4)
+    inc src_ptr
+    inc src_ptr
+    to stride_shift
+    ldw (src_ptr)           ; stride_shift (+6)
     ibt r0, #0
     ramb
 
     ; Validate magic == SFX_TAB_MAGIC ($5453)
-    iwt r6, #SFX_TAB_MAGIC
-    from r2
-    cmp r6
+    iwt expected, #SFX_TAB_MAGIC
+    from magic
+    cmp expected
     beq @magic_ok
     nop
-    iwt r3, #SFX_IMPORT_ERR_BAD_MAGIC
-    sm (GSU_IMPORT_ERROR), r3
+    iwt status_code, #SFX_IMPORT_ERR_BAD_MAGIC
+    sm (GSU_IMPORT_ERROR), status_code
     return
 @magic_ok:
 
     ; Validate 1 <= entry_count <= 256
-    from r3
+    from entry_count
     sub #1
     bge :+
     nop
-    iwt r3, #SFX_IMPORT_ERR_BAD_COUNT
-    sm (GSU_IMPORT_ERROR), r3
+    iwt status_code, #SFX_IMPORT_ERR_BAD_COUNT
+    sm (GSU_IMPORT_ERROR), status_code
     return
 :
-    iwt r6, #257
-    from r3
-    cmp r6
+    iwt expected, #257
+    from entry_count
+    cmp expected
     blt @count_ok
     nop
-    iwt r3, #SFX_IMPORT_ERR_BAD_COUNT
-    sm (GSU_IMPORT_ERROR), r3
+    iwt status_code, #SFX_IMPORT_ERR_BAD_COUNT
+    sm (GSU_IMPORT_ERROR), status_code
     return
 @count_ok:
 
     ; Store runtime .tab metadata & compute shifted 16/32 texel heights
-    sm (gsu_runtime_tab_count), r3
-    sm (gsu_runtime_atlas_width), r4
-    gsu_stack_push r3
-    move r1, r5
-    call gsu_iso_set_stride_shift r1
-    gsu_stack_pop r3
+    sm (gsu_runtime_tab_count), entry_count
+    sm (gsu_runtime_atlas_width), atlas_width
+    call gsu_iso_set_stride_shift stride_shift
 
     ; 2. Copy `entry_count` 8-byte descriptors from $71:8008 -> $70:TEXTURE_TABLE_RAM
-    iwt r1, #(BANK71_TAB_ADDR + SFX_TAB_HEADER_BYTES)
-    iwt r2, #TEXTURE_TABLE_RAM
-    move r12, r3
+    iwt src_ptr, #(BANK71_TAB_ADDR + SFX_TAB_HEADER_BYTES)
+    iwt dst_ptr, #TEXTURE_TABLE_RAM
+    move r12, entry_count
     iwt r13, #@copy_tab_loop
 @copy_tab_loop:
     ibt r0, #1
     ramb
-    to r4
-    ldw (r1)
-    inc r1
-    inc r1
-    to r5
-    ldw (r1)
-    inc r1
-    inc r1
-    to r6
-    ldw (r1)
-    inc r1
-    inc r1
-    to r7
-    ldw (r1)
-    inc r1
-    inc r1
+    to w0
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w1
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w2
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w3
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
 
     ibt r0, #0
     ramb
-    from r4
-    stw (r2)
-    inc r2
-    inc r2
-    from r5
-    stw (r2)
-    inc r2
-    inc r2
-    from r6
-    stw (r2)
-    inc r2
-    inc r2
-    from r7
-    stw (r2)
-    inc r2
+    from w0
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w1
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w2
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w3
+    stw (dst_ptr)
+    inc dst_ptr
     loop
-    inc r2
+    inc dst_ptr
 
     ; 3. Read & validate .map dimensions at $71:8808
     ibt r0, #1
     ramb
-    iwt r1, #BANK71_MAP_ADDR
-    ldb (r1)
+    iwt src_ptr, #BANK71_MAP_ADDR
+    ldb (src_ptr)
     lob
-    move r4, r0             ; r4 = cols
-    inc r1
-    ldb (r1)
+    move cols, r0
+    inc src_ptr
+    ldb (src_ptr)
     lob
-    move r5, r0             ; r5 = rows
+    move rows, r0
     ibt r0, #0
     ramb
 
-    from r4
+    from cols
     sub #4
     bge :+
     nop
     bra @bad_map_dim
     nop
 :
-    iwt r6, #17
-    from r4
-    cmp r6
+    iwt expected, #17
+    from cols
+    cmp expected
     blt :+
     nop
     bra @bad_map_dim
     nop
 :
-    from r5
+    from rows
     sub #4
     bge :+
     nop
     bra @bad_map_dim
     nop
 :
-    from r5
-    cmp r6
+    from rows
+    cmp expected
     blt @map_dim_ok
     nop
 @bad_map_dim:
-    iwt r3, #SFX_IMPORT_ERR_BAD_DIM
-    sm (GSU_IMPORT_ERROR), r3
+    iwt status_code, #SFX_IMPORT_ERR_BAD_DIM
+    sm (GSU_IMPORT_ERROR), status_code
     return
 @map_dim_ok:
 
     ; Copy (1 + cols * rows) 8-byte records from $71:8808 -> $70:MAP_BUF
-    from r4
-    umult r5                ; r0 = cols * rows (16..256)
+    from cols
+    umult rows              ; r0 = cols * rows (16..256)
     inc r0                  ; +1 for 8-byte map_header -> 17..257 chunks
     move r12, r0
-    iwt r1, #BANK71_MAP_ADDR
-    iwt r2, #MAP_BUF
+    iwt src_ptr, #BANK71_MAP_ADDR
+    iwt dst_ptr, #MAP_BUF
     iwt r13, #@copy_map_loop
 @copy_map_loop:
     ibt r0, #1
     ramb
-    to r4
-    ldw (r1)
-    inc r1
-    inc r1
-    to r5
-    ldw (r1)
-    inc r1
-    inc r1
-    to r6
-    ldw (r1)
-    inc r1
-    inc r1
-    to r7
-    ldw (r1)
-    inc r1
-    inc r1
+    to w0
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w1
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w2
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to w3
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
 
     ibt r0, #0
     ramb
-    from r4
-    stw (r2)
-    inc r2
-    inc r2
-    from r5
-    stw (r2)
-    inc r2
-    inc r2
-    from r6
-    stw (r2)
-    inc r2
-    inc r2
-    from r7
-    stw (r2)
-    inc r2
+    from w0
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w1
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w2
+    stw (dst_ptr)
+    inc dst_ptr
+    inc dst_ptr
+    from w3
+    stw (dst_ptr)
+    inc dst_ptr
     loop
-    inc r2
+    inc dst_ptr
 
     ; 4. Pre-bake 4-way skirt drops & active archetype mask in $70:MAP_BUF
-    iwt r1, #MAP_BUF
-    call gsu_iso_prebake_map r1
+    iwt map_buf_ptr, #MAP_BUF
+    call gsu_iso_prebake_map map_buf_ptr
 
     ; 5. Apply camera initialization policy from GSU_LOAD_MODE:
     ;    SFX_LOAD_MODE_MAP (2) preserves yaw if camera was already initialized;
     ;    otherwise full reset sets yaw = 1. Both reset focus=(128,80), cam=(0,0).
-    lm r1, (GSU_LOAD_MODE)
-    from r1
+    lm load_mode, (GSU_LOAD_MODE)
+    from load_mode
     sub #SFX_LOAD_MODE_MAP
     bne @full_cam_init
     nop
     ; Check that ISO_CAM sin_yaw/cos_yaw is non-zero (already initialized)
-    lm r2, (ISO_CAM + 2)
-    lm r3, (ISO_CAM + 4)
-    from r2
-    or r3
+    lm sin_val, (ISO_CAM + 2)
+    lm cos_val, (ISO_CAM + 4)
+    from sin_val
+    or cos_val
     beq @full_cam_init
     nop
     bra @reset_cam_translation
     nop
 
 @full_cam_init:
-    iwt r1, #ISO_CAM
-    iwt r2, #1
-    call iso_camera_set_yaw r1, r2
+    iwt cam_ptr, #ISO_CAM
+    iwt init_yaw, #1
+    call iso_camera_set_yaw cam_ptr, init_yaw
 
 @reset_cam_translation:
-    iwt r1, #(ISO_CAM + 6)
+    iwt cam_ptr, #(ISO_CAM + 6)
     iwt r0, #GSU_ISO_CENTER_X
-    stw (r1)                ; center_x
-    inc r1
-    inc r1
+    stw (cam_ptr)           ; center_x
+    inc cam_ptr
+    inc cam_ptr
     iwt r0, #GSU_ISO_CENTER_Y
-    stw (r1)                ; center_y
-    inc r1
-    inc r1
+    stw (cam_ptr)           ; center_y
+    inc cam_ptr
+    inc cam_ptr
     iwt r0, #0
-    stw (r1)                ; cam_x = 0
-    inc r1
-    inc r1
-    stw (r1)                ; cam_z = 0
+    stw (cam_ptr)           ; cam_x = 0
+    inc cam_ptr
+    inc cam_ptr
+    stw (cam_ptr)           ; cam_z = 0
 
     ; 6. Force archetype recompilation on next Pass 0 & mark scene initialized
     iwt r0, #$FFFF
     sm (CACHED_YAW), r0
     iwt r0, #1
     sm (GSU_INIT_FLAG), r0
-    iwt r3, #SFX_IMPORT_OK
-    sm (GSU_IMPORT_ERROR), r3
+    iwt status_code, #SFX_IMPORT_OK
+    sm (GSU_IMPORT_ERROR), status_code
     return
 endfunction
 .endif ; !GSU_ISO_USE_ROM_TEXTURES
@@ -801,154 +802,157 @@ endfunction
 ; ==============================================================================
 function gsu_iso_update_origin map_ptr, cam_ptr
     register map_ptr = r1, cam_ptr = r2
+    register mul_b = r6, mul_lo = r4
+    register ptr, sin_yaw, cos_yaw, off_x_q5, off_y_q5, sz_x_q5
+    register origin_x, origin_z
 
-    move r3, cam_ptr
-    inc r3
-    inc r3
-    to r5
-    ldw (r3)                ; r5 = sin_yaw (Q2.14)
-    inc r3
-    inc r3
-    to r7
-    ldw (r3)                ; r7 = cos_yaw (Q2.14)
+    move ptr, cam_ptr
+    inc ptr
+    inc ptr
+    to sin_yaw
+    ldw (ptr)               ; sin_yaw (Q2.14)
+    inc ptr
+    inc ptr
+    to cos_yaw
+    ldw (ptr)               ; cos_yaw (Q2.14)
 
     ; sx_x_q5 = cos_yaw >> 4
-    move r8, r7
-    with r8
+    move off_x_q5, cos_yaw
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
 
     ; sx_y_q5 = sin_yaw >> 5
-    move r9, r5
-    with r9
+    move off_y_q5, sin_yaw
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
 
     ; cols
     ldb (map_ptr)
     lob
-    move r6, r0             ; mul_b = cols
+    move mul_b, r0          ; mul_b = cols
 
-    from r8
+    from off_x_q5
     lmult
-    move r8, r4             ; r8 = off_x_q5 = cols * sx_x_q5
+    move off_x_q5, mul_lo   ; off_x_q5 = cols * sx_x_q5
 
-    from r9
+    from off_y_q5
     lmult
-    move r9, r4             ; r9 = off_y_q5 = cols * sx_y_q5
+    move off_y_q5, mul_lo   ; off_y_q5 = cols * sx_y_q5
 
     ; sz_x_q5 = -(sin_yaw >> 4)
-    move r3, r5
-    with r3
+    move sz_x_q5, sin_yaw
+    with sz_x_q5
     asr
-    with r3
+    with sz_x_q5
     asr
-    with r3
+    with sz_x_q5
     asr
-    with r3
+    with sz_x_q5
     asr
-    with r3
+    with sz_x_q5
     not
-    inc r3
+    inc sz_x_q5
 
     ; sz_y_q5 = cos_yaw >> 5
-    with r7
+    with cos_yaw
     asr
-    with r7
+    with cos_yaw
     asr
-    with r7
+    with cos_yaw
     asr
-    with r7
+    with cos_yaw
     asr
-    with r7
+    with cos_yaw
     asr
 
     ; rows
-    move r5, map_ptr
-    inc r5
-    ldb (r5)
+    move ptr, map_ptr
+    inc ptr
+    ldb (ptr)
     lob
-    move r6, r0             ; mul_b = rows
+    move mul_b, r0          ; mul_b = rows
 
-    from r3
+    from sz_x_q5
     lmult
-    with r8
-    add r4                  ; off_x_q5 += rows * sz_x_q5
+    with off_x_q5
+    add mul_lo              ; off_x_q5 += rows * sz_x_q5
 
-    from r7
+    from cos_yaw
     lmult
-    with r9
-    add r4                  ; off_y_q5 += rows * sz_y_q5
+    with off_y_q5
+    add mul_lo              ; off_y_q5 += rows * sz_y_q5
 
     ; Divide by 2 for midpoint (cols/2, rows/2) and round (+16, >> 5)
-    with r8
+    with off_x_q5
     asr
-    with r9
+    with off_y_q5
     asr
 
     iwt r0, #16
-    with r8
+    with off_x_q5
     add r0
-    with r8
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
-    with r8
+    with off_x_q5
     asr
-    with r8
-    asr                     ; r8 = off_x (pixels)
+    with off_x_q5
+    asr                     ; off_x (pixels)
 
-    with r9
+    with off_y_q5
     add r0
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
+    with off_y_q5
     asr
-    with r9
-    asr                     ; r9 = off_y (pixels)
+    with off_y_q5
+    asr                     ; off_y (pixels)
 
     ; Read center_x (+6) and center_y (+8)
     from cam_ptr
-    to r3
+    to ptr
     add #6
-    ldw (r3)                ; r0 = center_x
-    sub r8
-    move r5, r0             ; r5 = origin_x = center_x - off_x
+    ldw (ptr)               ; r0 = center_x
+    sub off_x_q5
+    move origin_x, r0       ; origin_x = center_x - off_x
 
-    inc r3
-    inc r3
-    ldw (r3)                ; r0 = center_y
-    sub r9                  ; r0 = origin_z = center_y - off_y
+    inc ptr
+    inc ptr
+    ldw (ptr)               ; r0 = center_y
+    sub off_y_q5            ; r0 = origin_z = center_y - off_y
 
     ; Store origin_x (+2) and origin_z (+4) into map_ptr
-    move r3, map_ptr
-    inc r3
-    inc r3
-    move r6, r0             ; r6 = origin_z
-    from r5
-    stw (r3)
-    inc r3
-    inc r3
-    from r6
-    stw (r3)
+    move ptr, map_ptr
+    inc ptr
+    inc ptr
+    move origin_z, r0
+    from origin_x
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from origin_z
+    stw (ptr)
 
     return
 endfunction
@@ -968,156 +972,156 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, tex_i = r6
+    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
 
-    iwt r7, #gsu_iso_face_def
+    iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
-    stw (r7)            ; flags (+0)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; flags (+0)
+    inc fd_ptr
+    inc fd_ptr
     from uv_m
-    stw (r7)            ; uv_mode (+2)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; uv_mode (+2)
+    inc fd_ptr
+    inc fd_ptr
     from tex_i
-    stw (r7)            ; tex_id (+4)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; tex_id (+4)
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_runtime_stride_shift)
-    stw (r7)            ; stride_shift (+6)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; stride_shift (+6)
+    inc fd_ptr
+    inc fd_ptr
 
     ; Read cos_yaw and sin_yaw from cam_ptr (gsu_iso_render_frame + 0)
-    iwt r8, #gsu_iso_render_frame
-    ldw (r8)
+    iwt cam_ptr, #gsu_iso_render_frame
+    ldw (cam_ptr)
     inc r0
     inc r0
-    move r8, r0
-    ldw (r8)            ; sin_yaw
-    move r9, r0
-    inc r8
-    inc r8
-    ldw (r8)            ; cos_yaw
+    move cam_ptr, r0
+    ldw (cam_ptr)       ; sin_yaw
+    move sin_yaw, r0
+    inc cam_ptr
+    inc cam_ptr
+    ldw (cam_ptr)       ; cos_yaw
     from r0
-    stw (r7)            ; cos_yaw (+8)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; sin_yaw (+10)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; cos_yaw (+8)
+    inc fd_ptr
+    inc fd_ptr
+    from sin_yaw
+    stw (fd_ptr)        ; sin_yaw (+10)
+    inc fd_ptr
+    inc fd_ptr
 
     ; V0
     from v0_p
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v0.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; u0 = 0
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; v0 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V1
     from v1_p
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u1
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V2
     from v2_p
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u2
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u2
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v2
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2
+    inc fd_ptr
+    inc fd_ptr
 
     ; V3
     from v3_p
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v3.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u3 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; u3 = 0
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v3
+    stw (fd_ptr)        ; v3
 
     ; Call compile_face_traps:
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r2, r0         ; r2 = compile_out_ptr
-    iwt r1, #gsu_iso_face_def
-    call compile_face_traps r1, r2
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    to out_ptr
+    ldw (fd_ptr)        ; compile_out_ptr
+    iwt fd_ptr, #gsu_iso_face_def
+    call compile_face_traps fd_ptr, out_ptr : trap_cnt
 
-    ; If r3 == 0 (culled): return
-    with r3
-    add #0
+    ; If trap_cnt == 0 (culled): return
+    moves trap_cnt, trap_cnt
     beq @quad_done
     nop
 
-    ; Add r3 to arch_trap_count (+66)
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    ; Add trap_cnt to arch_trap_count (+66)
+    iwt fd_ptr, #gsu_iso_render_frame + 66
+    ldw (fd_ptr)
     with r0
-    add r3
+    add trap_cnt
     from r0
-    stw (r7)
+    stw (fd_ptr)
 
-    ; Advance compile_out_ptr by r3 * 26:
-    ; 26 = (r3 << 4) + (r3 << 3) + (r3 << 1)
-    move r1, r3
-    with r1
-    add r1              ; r3 * 2
-    move r2, r1         ; * 2
-    with r1
-    add r1              ; * 4
-    with r1
-    add r1              ; * 8
-    move r4, r1         ; * 8
-    with r1
-    add r1              ; * 16
-    with r1
-    add r4              ; * 24
-    with r1
-    add r2              ; * 26
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
+    ; Advance compile_out_ptr by trap_cnt * 26:
+    ; 26 = (n << 4) + (n << 3) + (n << 1)
+    move b_acc, trap_cnt
+    with b_acc
+    add b_acc           ; * 2
+    move b_2, b_acc     ; * 2
+    with b_acc
+    add b_acc           ; * 4
+    with b_acc
+    add b_acc           ; * 8
+    move b_8, b_acc     ; * 8
+    with b_acc
+    add b_acc           ; * 16
+    with b_acc
+    add b_8             ; * 24
+    with b_acc
+    add b_2             ; * 26
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    ldw (fd_ptr)
     with r0
-    add r1
+    add b_acc
     from r0
-    stw (r7)            ; compile_out_ptr += r3 * 26
+    stw (fd_ptr)        ; compile_out_ptr += trap_cnt * 26
 
 @quad_done:
     return
@@ -1138,155 +1142,155 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
     register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, v_ht = r6
+    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
 
-    iwt r7, #gsu_iso_face_def
+    iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
-    stw (r7)            ; flags (+0)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; flags (+0)
+    inc fd_ptr
+    inc fd_ptr
     from uv_m
-    stw (r7)            ; uv_mode (+2)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; uv_mode (+2)
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #2          ; tex_id = 2 (panel_tex_id slot)
-    stw (r7)            ; tex_id (+4)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; tex_id (+4)
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_runtime_stride_shift)
-    stw (r7)            ; stride_shift (+6)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; stride_shift (+6)
+    inc fd_ptr
+    inc fd_ptr
 
     ; Read cos_yaw and sin_yaw from cam_ptr (gsu_iso_render_frame + 0)
-    iwt r8, #gsu_iso_render_frame
-    ldw (r8)
+    iwt cam_ptr, #gsu_iso_render_frame
+    ldw (cam_ptr)
     inc r0
     inc r0
-    move r8, r0
-    ldw (r8)            ; sin_yaw
-    move r9, r0
-    inc r8
-    inc r8
-    ldw (r8)            ; cos_yaw
+    move cam_ptr, r0
+    ldw (cam_ptr)       ; sin_yaw
+    move sin_yaw, r0
+    inc cam_ptr
+    inc cam_ptr
+    ldw (cam_ptr)       ; cos_yaw
     from r0
-    stw (r7)            ; cos_yaw (+8)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; sin_yaw (+10)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; cos_yaw (+8)
+    inc fd_ptr
+    inc fd_ptr
+    from sin_yaw
+    stw (fd_ptr)        ; sin_yaw (+10)
+    inc fd_ptr
+    inc fd_ptr
 
     ; V0: Top-Left (u0=0, v0=0)
     from v0_p
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v0.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; u0 = 0
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; v0 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V1: Top-Right (u1=32<<8, v1=0)
     from v1_p
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u1
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V2: Bottom-Right (u2=32<<8, v2=v_ht)
     from v2_p
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u2
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u2
+    inc fd_ptr
+    inc fd_ptr
     from v_ht
-    stw (r7)            ; v2 = v_ht
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2 = v_ht
+    inc fd_ptr
+    inc fd_ptr
 
     ; V3: Bottom-Left (u3=0, v3=v_ht)
     from v3_p
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v3.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u3 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; u3 = 0
+    inc fd_ptr
+    inc fd_ptr
     from v_ht
-    stw (r7)            ; v3 = v_ht
+    stw (fd_ptr)        ; v3 = v_ht
 
     ; Call compile_face_traps:
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r2, r0         ; r2 = compile_out_ptr
-    iwt r1, #gsu_iso_face_def
-    call compile_face_traps r1, r2
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    to out_ptr
+    ldw (fd_ptr)        ; compile_out_ptr
+    iwt fd_ptr, #gsu_iso_face_def
+    call compile_face_traps fd_ptr, out_ptr : trap_cnt
 
-    ; If r3 == 0 (culled): return
-    with r3
-    add #0
+    ; If trap_cnt == 0 (culled): return
+    moves trap_cnt, trap_cnt
     beq @panel_quad_done
     nop
 
-    ; Add r3 to arch_trap_count (+66)
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    ; Add trap_cnt to arch_trap_count (+66)
+    iwt fd_ptr, #gsu_iso_render_frame + 66
+    ldw (fd_ptr)
     with r0
-    add r3
+    add trap_cnt
     from r0
-    stw (r7)
+    stw (fd_ptr)
 
-    ; Advance compile_out_ptr by r3 * 26:
-    move r1, r3
-    with r1
-    add r1              ; r3 * 2
-    move r2, r1         ; * 2
-    with r1
-    add r1              ; * 4
-    with r1
-    add r1              ; * 8
-    move r4, r1         ; * 8
-    with r1
-    add r1              ; * 16
-    with r1
-    add r4              ; * 24
-    with r1
-    add r2              ; * 26
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
+    ; Advance compile_out_ptr by trap_cnt * 26:
+    move b_acc, trap_cnt
+    with b_acc
+    add b_acc           ; * 2
+    move b_2, b_acc     ; * 2
+    with b_acc
+    add b_acc           ; * 4
+    with b_acc
+    add b_acc           ; * 8
+    move b_8, b_acc     ; * 8
+    with b_acc
+    add b_acc           ; * 16
+    with b_acc
+    add b_8             ; * 24
+    with b_acc
+    add b_2             ; * 26
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    ldw (fd_ptr)
     with r0
-    add r1
+    add b_acc
     from r0
-    stw (r7)            ; compile_out_ptr += r3 * 26
+    stw (fd_ptr)        ; compile_out_ptr += trap_cnt * 26
 
 @panel_quad_done:
     return
@@ -1308,178 +1312,178 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, tex_i = r6
+    register fd_ptr, cam_ptr, sin_yaw, u_left, u_right, out_ptr, trap_cnt, b_acc, b_2, b_8
 
-    iwt r7, #gsu_iso_face_def
+    iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
-    stw (r7)            ; flags (+0)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; flags (+0)
+    inc fd_ptr
+    inc fd_ptr
     from uv_m
-    stw (r7)            ; uv_mode (+2)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; uv_mode (+2)
+    inc fd_ptr
+    inc fd_ptr
     from tex_i
-    stw (r7)            ; tex_id (+4)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; tex_id (+4)
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_runtime_stride_shift)
-    stw (r7)            ; stride_shift (+6)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; stride_shift (+6)
+    inc fd_ptr
+    inc fd_ptr
 
     ; Read cos_yaw and sin_yaw from cam_ptr (gsu_iso_render_frame + 0)
-    iwt r8, #gsu_iso_render_frame
-    ldw (r8)
+    iwt cam_ptr, #gsu_iso_render_frame
+    ldw (cam_ptr)
     inc r0
     inc r0
-    move r8, r0
-    ldw (r8)            ; sin_yaw
-    move r9, r0
-    inc r8
-    inc r8
-    ldw (r8)            ; cos_yaw
+    move cam_ptr, r0
+    ldw (cam_ptr)       ; sin_yaw
+    move sin_yaw, r0
+    inc cam_ptr
+    inc cam_ptr
+    ldw (cam_ptr)       ; cos_yaw
     from r0
-    stw (r7)            ; cos_yaw (+8)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; sin_yaw (+10)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; cos_yaw (+8)
+    inc fd_ptr
+    inc fd_ptr
+    from sin_yaw
+    stw (fd_ptr)        ; sin_yaw (+10)
+    inc fd_ptr
+    inc fd_ptr
 
     ; Determine if v0_p is K_top (+148)
-    iwt r8, #gsu_iso_render_frame + 148
+    iwt u_left, #gsu_iso_render_frame + 148
     from v0_p
-    cmp r8
+    cmp u_left
     bne @fin_rev_uv
     nop
 
     ; Normal: K at v0/v3 (u=0), M at v1/v2 (u=16<<8)
-    iwt r8, #0
-    iwt r9, #$1000
+    iwt u_left, #0
+    iwt u_right, #$1000
     bra @fin_uv_set
     nop
 
 @fin_rev_uv:
     ; Reversed: M at v0/v3 (u=16<<8), K at v1/v2 (u=0)
-    iwt r8, #$1000
-    iwt r9, #0
+    iwt u_left, #$1000
+    iwt u_right, #0
 
 @fin_uv_set:
     ; V0: Top-Left
     from v0_p
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v0.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    from r8
-    stw (r7)            ; u0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    from u_left
+    stw (fd_ptr)        ; u0
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v0 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V1: Top-Right
     from v1_p
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    from u_right
+    stw (fd_ptr)        ; u1
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V2: Bottom-Right
     from v2_p
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; u2
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    from u_right
+    stw (fd_ptr)        ; u2
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v2
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2
+    inc fd_ptr
+    inc fd_ptr
 
     ; V3: Bottom-Left
     from v3_p
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v3.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    from r8
-    stw (r7)            ; u3
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    from u_left
+    stw (fd_ptr)        ; u3
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v3
+    stw (fd_ptr)        ; v3
 
     ; Call compile_face_traps:
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r2, r0         ; r2 = compile_out_ptr
-    iwt r1, #gsu_iso_face_def
-    call compile_face_traps r1, r2
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    to out_ptr
+    ldw (fd_ptr)        ; compile_out_ptr
+    iwt fd_ptr, #gsu_iso_face_def
+    call compile_face_traps fd_ptr, out_ptr : trap_cnt
 
-    ; If r3 == 0 (culled): return
-    with r3
-    add #0
+    ; If trap_cnt == 0 (culled): return
+    moves trap_cnt, trap_cnt
     beq @fin_done
     nop
 
-    ; Add r3 to arch_trap_count (+66)
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    ; Add trap_cnt to arch_trap_count (+66)
+    iwt fd_ptr, #gsu_iso_render_frame + 66
+    ldw (fd_ptr)
     with r0
-    add r3
+    add trap_cnt
     from r0
-    stw (r7)
+    stw (fd_ptr)
 
-    ; Advance compile_out_ptr by r3 * 26:
-    ; 26 = (r3 << 4) + (r3 << 3) + (r3 << 1)
-    move r1, r3
-    with r1
-    add r1              ; r3 * 2
-    move r2, r1         ; * 2
-    with r1
-    add r1              ; * 4
-    with r1
-    add r1              ; * 8
-    move r4, r1         ; * 8
-    with r1
-    add r1              ; * 16
-    with r1
-    add r4              ; * 24
-    with r1
-    add r2              ; * 26
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
+    ; Advance compile_out_ptr by trap_cnt * 26:
+    ; 26 = (n << 4) + (n << 3) + (n << 1)
+    move b_acc, trap_cnt
+    with b_acc
+    add b_acc           ; * 2
+    move b_2, b_acc     ; * 2
+    with b_acc
+    add b_acc           ; * 4
+    with b_acc
+    add b_acc           ; * 8
+    move b_8, b_acc     ; * 8
+    with b_acc
+    add b_acc           ; * 16
+    with b_acc
+    add b_8             ; * 24
+    with b_acc
+    add b_2             ; * 26
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    ldw (fd_ptr)
     with r0
-    add r1
+    add b_acc
     from r0
-    stw (r7)            ; compile_out_ptr += r3 * 26
+    stw (fd_ptr)        ; compile_out_ptr += trap_cnt * 26
 
 @fin_done:
     return
@@ -1499,137 +1503,137 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_m, tex_i
     register v0_p = r1, v1_p = r2, v2_p = r3, uv_m = r4, tex_i = r5
+    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
 
-    iwt r7, #gsu_iso_face_def
+    iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #FACE_DEF_FLAG_PTRS
-    stw (r7)            ; flags (+0)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; flags (+0)
+    inc fd_ptr
+    inc fd_ptr
     from uv_m
-    stw (r7)            ; uv_mode (+2)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; uv_mode (+2)
+    inc fd_ptr
+    inc fd_ptr
     from tex_i
-    stw (r7)            ; tex_id (+4)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; tex_id (+4)
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_runtime_stride_shift)
-    stw (r7)            ; stride_shift (+6)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; stride_shift (+6)
+    inc fd_ptr
+    inc fd_ptr
     ; Read cos_yaw and sin_yaw from cam_ptr (gsu_iso_render_frame + 0)
-    iwt r8, #gsu_iso_render_frame
-    ldw (r8)
+    iwt cam_ptr, #gsu_iso_render_frame
+    ldw (cam_ptr)
     inc r0
     inc r0
-    move r8, r0
-    ldw (r8)            ; sin_yaw
-    move r9, r0
-    inc r8
-    inc r8
-    ldw (r8)            ; cos_yaw
+    move cam_ptr, r0
+    ldw (cam_ptr)       ; sin_yaw
+    move sin_yaw, r0
+    inc cam_ptr
+    inc cam_ptr
+    ldw (cam_ptr)       ; cos_yaw
     from r0
-    stw (r7)            ; cos_yaw (+8)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; sin_yaw (+10)
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; cos_yaw (+8)
+    inc fd_ptr
+    inc fd_ptr
+    from sin_yaw
+    stw (fd_ptr)        ; sin_yaw (+10)
+    inc fd_ptr
+    inc fd_ptr
 
     ; V0
     from v0_p
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v0.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; u0 = 0
+    inc fd_ptr
+    inc fd_ptr
+    stw (fd_ptr)        ; v0 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V1
     from v1_p
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u1
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v1 = 0
+    inc fd_ptr
+    inc fd_ptr
 
     ; V2
     from v2_p
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; v2.x_or_ptr
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; pad
+    inc fd_ptr
+    inc fd_ptr
     iwt r0, #0
-    stw (r7)            ; u2 = 0
-    inc r7
-    inc r7
+    stw (fd_ptr)        ; u2 = 0
+    inc fd_ptr
+    inc fd_ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v2
+    stw (fd_ptr)        ; v2
 
     ; Call compile_face_traps:
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r2, r0         ; r2 = compile_out_ptr
-    iwt r1, #gsu_iso_face_def
-    call compile_face_traps r1, r2
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    to out_ptr
+    ldw (fd_ptr)        ; compile_out_ptr
+    iwt fd_ptr, #gsu_iso_face_def
+    call compile_face_traps fd_ptr, out_ptr : trap_cnt
 
-    ; If r3 == 0 (culled): return
-    with r3
-    add #0
+    ; If trap_cnt == 0 (culled): return
+    moves trap_cnt, trap_cnt
     beq @tri_done
     nop
 
-    ; Add r3 to arch_trap_count (+66)
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    ; Add trap_cnt to arch_trap_count (+66)
+    iwt fd_ptr, #gsu_iso_render_frame + 66
+    ldw (fd_ptr)
     with r0
-    add r3
+    add trap_cnt
     from r0
-    stw (r7)
+    stw (fd_ptr)
 
-    ; Advance compile_out_ptr by r3 * 26:
-    move r1, r3
-    with r1
-    add r1              ; * 2
-    move r2, r1
-    with r1
-    add r1              ; * 4
-    with r1
-    add r1              ; * 8
-    move r4, r1         ; * 8
-    with r1
-    add r1              ; * 16
-    with r1
-    add r4              ; * 24
-    with r1
-    add r2              ; * 26
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
+    ; Advance compile_out_ptr by trap_cnt * 26:
+    move b_acc, trap_cnt
+    with b_acc
+    add b_acc           ; * 2
+    move b_2, b_acc
+    with b_acc
+    add b_acc           ; * 4
+    with b_acc
+    add b_acc           ; * 8
+    move b_8, b_acc     ; * 8
+    with b_acc
+    add b_acc           ; * 16
+    with b_acc
+    add b_8             ; * 24
+    with b_acc
+    add b_2             ; * 26
+    iwt fd_ptr, #gsu_iso_render_frame + 64
+    ldw (fd_ptr)
     with r0
-    add r1
+    add b_acc
     from r0
-    stw (r7)            ; compile_out_ptr += r3 * 26
+    stw (fd_ptr)        ; compile_out_ptr += trap_cnt * 26
 
 @tri_done:
     return
@@ -1640,13 +1644,15 @@ endfunction
 ; Emits single 16x32 vertical fin with camera-facing winding & UV_MODE_WALL_*
 ; ==============================================================================
 function gsu_iso_compile_fin_n
+    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+
     ; Read sin_yaw from cam_ptr (frame + 0) + 2
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @fin_n_west
@@ -1654,46 +1660,48 @@ function gsu_iso_compile_fin_n
 
     ; sin_yaw >= 0 (looking from East):
     ; V0 = K_top (+148), V1 = MN_top (+84), V2 = MN_bot (lat + 64), V3 = K_bot (+144)
-    iwt r1, #gsu_iso_render_frame + 148
-    iwt r2, #gsu_iso_render_frame + 84
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #64
+    iwt v0_p, #gsu_iso_render_frame + 148
+    iwt v1_p, #gsu_iso_render_frame + 84
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #64
     with r0
-    add r6
-    move r3, r0
-    iwt r4, #gsu_iso_render_frame + 144
+    add off_val
+    move v2_p, r0
+    iwt v3_p, #gsu_iso_render_frame + 144
     bra @fin_n_compile
     nop
 
 @fin_n_west:
     ; sin_yaw < 0 (looking from West):
     ; V0 = MN_top (+84), V1 = K_top (+148), V2 = K_bot (+144), V3 = MN_bot (lat + 64)
-    iwt r1, #gsu_iso_render_frame + 84
-    iwt r2, #gsu_iso_render_frame + 148
-    iwt r3, #gsu_iso_render_frame + 144
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #64
+    iwt v0_p, #gsu_iso_render_frame + 84
+    iwt v1_p, #gsu_iso_render_frame + 148
+    iwt v2_p, #gsu_iso_render_frame + 144
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #64
     with r0
-    add r6
-    move r4, r0
+    add off_val
+    move v3_p, r0
 
 @fin_n_compile:
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #2          ; panel_tex_id
-    call gsu_iso_compile_fin_quad r1, r2, r3, r4, r5, r6
+    iwt uv_m, #UV_MODE_WALL_NS
+    iwt tex_i, #2       ; panel_tex_id
+    call gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     return
 endfunction
 
 function gsu_iso_compile_fin_s
+    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+
     ; Read sin_yaw from cam_ptr (frame + 0) + 2
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @fin_s_west
@@ -1701,47 +1709,49 @@ function gsu_iso_compile_fin_s
 
     ; sin_yaw >= 0 (looking from East):
     ; V0 = MS_top (+92), V1 = K_top (+148), V2 = K_bot (+144), V3 = MS_bot (lat + 72)
-    iwt r1, #gsu_iso_render_frame + 92
-    iwt r2, #gsu_iso_render_frame + 148
-    iwt r3, #gsu_iso_render_frame + 144
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #72
+    iwt v0_p, #gsu_iso_render_frame + 92
+    iwt v1_p, #gsu_iso_render_frame + 148
+    iwt v2_p, #gsu_iso_render_frame + 144
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #72
     with r0
-    add r6
-    move r4, r0
+    add off_val
+    move v3_p, r0
     bra @fin_s_compile
     nop
 
 @fin_s_west:
     ; sin_yaw < 0 (looking from West):
     ; V0 = K_top (+148), V1 = MS_top (+92), V2 = MS_bot (lat + 72), V3 = K_bot (+144)
-    iwt r1, #gsu_iso_render_frame + 148
-    iwt r2, #gsu_iso_render_frame + 92
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #72
+    iwt v0_p, #gsu_iso_render_frame + 148
+    iwt v1_p, #gsu_iso_render_frame + 92
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #72
     with r0
-    add r6
-    move r3, r0
-    iwt r4, #gsu_iso_render_frame + 144
+    add off_val
+    move v2_p, r0
+    iwt v3_p, #gsu_iso_render_frame + 144
 
 @fin_s_compile:
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #2          ; panel_tex_id
-    call gsu_iso_compile_fin_quad r1, r2, r3, r4, r5, r6
+    iwt uv_m, #UV_MODE_WALL_NS
+    iwt tex_i, #2       ; panel_tex_id
+    call gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     return
 endfunction
 
 function gsu_iso_compile_fin_e
+    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+
     ; Read cos_yaw from cam_ptr (frame + 0) + 4
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
+    iwt off_val, #4
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    add off_val
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @fin_e_north
@@ -1749,47 +1759,49 @@ function gsu_iso_compile_fin_e
 
     ; cos_yaw >= 0 (looking from South):
     ; V0 = K_top (+148), V1 = ME_top (+88), V2 = ME_bot (lat + 68), V3 = K_bot (+144)
-    iwt r1, #gsu_iso_render_frame + 148
-    iwt r2, #gsu_iso_render_frame + 88
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #68
+    iwt v0_p, #gsu_iso_render_frame + 148
+    iwt v1_p, #gsu_iso_render_frame + 88
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #68
     with r0
-    add r6
-    move r3, r0
-    iwt r4, #gsu_iso_render_frame + 144
+    add off_val
+    move v2_p, r0
+    iwt v3_p, #gsu_iso_render_frame + 144
     bra @fin_e_compile
     nop
 
 @fin_e_north:
     ; cos_yaw < 0 (looking from North):
     ; V0 = ME_top (+88), V1 = K_top (+148), V2 = K_bot (+144), V3 = ME_bot (lat + 68)
-    iwt r1, #gsu_iso_render_frame + 88
-    iwt r2, #gsu_iso_render_frame + 148
-    iwt r3, #gsu_iso_render_frame + 144
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #68
+    iwt v0_p, #gsu_iso_render_frame + 88
+    iwt v1_p, #gsu_iso_render_frame + 148
+    iwt v2_p, #gsu_iso_render_frame + 144
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #68
     with r0
-    add r6
-    move r4, r0
+    add off_val
+    move v3_p, r0
 
 @fin_e_compile:
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #2          ; panel_tex_id
-    call gsu_iso_compile_fin_quad r1, r2, r3, r4, r5, r6
+    iwt uv_m, #UV_MODE_WALL_EW
+    iwt tex_i, #2       ; panel_tex_id
+    call gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     return
 endfunction
 
 function gsu_iso_compile_fin_w
+    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+
     ; Read cos_yaw from cam_ptr (frame + 0) + 4
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
+    iwt off_val, #4
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    add off_val
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @fin_w_north
@@ -1797,35 +1809,35 @@ function gsu_iso_compile_fin_w
 
     ; cos_yaw >= 0 (looking from South):
     ; V0 = MW_top (+96), V1 = K_top (+148), V2 = K_bot (+144), V3 = MW_bot (lat + 76)
-    iwt r1, #gsu_iso_render_frame + 96
-    iwt r2, #gsu_iso_render_frame + 148
-    iwt r3, #gsu_iso_render_frame + 144
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #76
+    iwt v0_p, #gsu_iso_render_frame + 96
+    iwt v1_p, #gsu_iso_render_frame + 148
+    iwt v2_p, #gsu_iso_render_frame + 144
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #76
     with r0
-    add r6
-    move r4, r0
+    add off_val
+    move v3_p, r0
     bra @fin_w_compile
     nop
 
 @fin_w_north:
     ; cos_yaw < 0 (looking from North):
     ; V0 = K_top (+148), V1 = MW_top (+96), V2 = MW_bot (lat + 76), V3 = K_bot (+144)
-    iwt r1, #gsu_iso_render_frame + 148
-    iwt r2, #gsu_iso_render_frame + 96
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #76
+    iwt v0_p, #gsu_iso_render_frame + 148
+    iwt v1_p, #gsu_iso_render_frame + 96
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt off_val, #76
     with r0
-    add r6
-    move r3, r0
-    iwt r4, #gsu_iso_render_frame + 144
+    add off_val
+    move v2_p, r0
+    iwt v3_p, #gsu_iso_render_frame + 144
 
 @fin_w_compile:
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #2          ; panel_tex_id
-    call gsu_iso_compile_fin_quad r1, r2, r3, r4, r5, r6
+    iwt uv_m, #UV_MODE_WALL_EW
+    iwt tex_i, #2       ; panel_tex_id
+    call gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
     return
 endfunction
 
@@ -1836,108 +1848,107 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_panel_n is_2h
     register is_2h = r1, lat_ptr = r14
+    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
+    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
     move lat_ptr, r0
 
     ; Reserve word for trap_count
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0         ; r8 = cur_entry_ptr
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move cur_entry_ptr, r0
     inc r0
     inc r0
-    stw (r7)            ; compile_out_ptr += 2
+    stw (ptr)           ; compile_out_ptr += 2
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
-    stw (r7)            ; arch_trap_count = 0
+    stw (ptr)           ; arch_trap_count = 0
 
     ; entry_offset = cur_entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from cur_entry_ptr
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; panel_idx = 0 | is_2h
     from is_2h
-    to r9
+    to lut_off
     add is_2h           ; is_2h * 2
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_lut
-    with r7
-    add r9
-    from r2
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_lut
+    with ptr
+    add lut_off
+    from entry_off
+    stw (ptr)
 
-    with is_2h
-    add #0
+    moves is_2h, is_2h
     bne :+
     nop
-    iwt r13, #32        ; 1h elev
-    lm r6, (gsu_v16_shifted)
+    iwt elev_off, #32   ; 1h elev
+    lm v_ht, (gsu_v16_shifted)
     bra :++
     nop
 :
-    iwt r13, #48        ; 2h elev
-    lm r6, (gsu_v32_shifted)
+    iwt elev_off, #48   ; 2h elev
+    lm v_ht, (gsu_v32_shifted)
 :
 
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt uv_m, #UV_MODE_WALL_NS
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @north_rev
     nop
     ; cos_yaw >= 0: V0=E0, V1=E1, V2=B1, V3=B0
-    move r1, lat_ptr
-    with r1
-    add r13             ; E0
-    move r2, r1
-    inc r2
-    inc r2
-    inc r2
-    inc r2              ; E1
-    move r3, lat_ptr
-    inc r3
-    inc r3
-    inc r3
-    inc r3              ; B1
-    move r4, lat_ptr    ; B0
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off        ; E0
+    move v1_p, v0_p
+    inc v1_p
+    inc v1_p
+    inc v1_p
+    inc v1_p            ; E1
+    move v2_p, lat_ptr
+    inc v2_p
+    inc v2_p
+    inc v2_p
+    inc v2_p            ; B1
+    move v3_p, lat_ptr  ; B0
     bra @north_do
     nop
 @north_rev:
     ; cos_yaw < 0: V0=E1, V1=E0, V2=B0, V3=B1
-    move r2, lat_ptr
-    with r2
-    add r13             ; E0
-    move r1, r2
-    inc r1
-    inc r1
-    inc r1
-    inc r1              ; E1
-    move r3, lat_ptr    ; B0
-    move r4, lat_ptr
-    inc r4
-    inc r4
-    inc r4
-    inc r4              ; B1
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off        ; E0
+    move v0_p, v1_p
+    inc v0_p
+    inc v0_p
+    inc v0_p
+    inc v0_p            ; E1
+    move v2_p, lat_ptr  ; B0
+    move v3_p, lat_ptr
+    inc v3_p
+    inc v3_p
+    inc v3_p
+    inc v3_p            ; B1
 @north_do:
-    gsu_stack_push r8
-    call gsu_iso_compile_panel_quad r1, r2, r3, r4, r5, r6
-    gsu_stack_pop r8
+    call gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
     from r0
-    stw (r8)
+    stw (cur_entry_ptr)
     return
 endfunction
 
@@ -1948,123 +1959,122 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_panel_e is_2h
     register is_2h = r1, lat_ptr = r14
+    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
+    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
     move lat_ptr, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move cur_entry_ptr, r0
     inc r0
     inc r0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from cur_entry_ptr
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; panel_idx = 2 | is_2h -> byte offset = 4 + is_2h * 2
     from is_2h
-    to r9
+    to lut_off
     add is_2h
     iwt r0, #4
-    with r9
+    with lut_off
     add r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_lut
-    with r7
-    add r9
-    from r2
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_lut
+    with ptr
+    add lut_off
+    from entry_off
+    stw (ptr)
 
-    with is_2h
-    add #0
+    moves is_2h, is_2h
     bne :+
     nop
-    iwt r13, #32
-    lm r6, (gsu_v16_shifted)
+    iwt elev_off, #32
+    lm v_ht, (gsu_v16_shifted)
     bra :++
     nop
 :
-    iwt r13, #48
-    lm r6, (gsu_v32_shifted)
+    iwt elev_off, #48
+    lm v_ht, (gsu_v32_shifted)
 :
 
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt uv_m, #UV_MODE_WALL_EW
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @east_rev
     nop
     ; sin_yaw >= 0: V0=E2, V1=E1, V2=B1, V3=B2
-    move r1, lat_ptr
-    with r1
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off
     iwt r0, #8
-    with r1
+    with v0_p
     add r0              ; E2
-    move r2, lat_ptr
-    with r2
-    add r13
-    inc r2
-    inc r2
-    inc r2
-    inc r2              ; E1
-    move r3, lat_ptr
-    inc r3
-    inc r3
-    inc r3
-    inc r3              ; B1
-    move r4, lat_ptr
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off
+    inc v1_p
+    inc v1_p
+    inc v1_p
+    inc v1_p            ; E1
+    move v2_p, lat_ptr
+    inc v2_p
+    inc v2_p
+    inc v2_p
+    inc v2_p            ; B1
+    move v3_p, lat_ptr
     iwt r0, #8
-    with r4
+    with v3_p
     add r0              ; B2
     bra @east_do
     nop
 @east_rev:
     ; sin_yaw < 0: V0=E1, V1=E2, V2=B2, V3=B1
-    move r1, lat_ptr
-    with r1
-    add r13
-    inc r1
-    inc r1
-    inc r1
-    inc r1              ; E1
-    move r2, lat_ptr
-    with r2
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off
+    inc v0_p
+    inc v0_p
+    inc v0_p
+    inc v0_p            ; E1
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off
     iwt r0, #8
-    with r2
+    with v1_p
     add r0              ; E2
-    move r3, lat_ptr
+    move v2_p, lat_ptr
     iwt r0, #8
-    with r3
+    with v2_p
     add r0              ; B2
-    move r4, lat_ptr
-    inc r4
-    inc r4
-    inc r4
-    inc r4              ; B1
+    move v3_p, lat_ptr
+    inc v3_p
+    inc v3_p
+    inc v3_p
+    inc v3_p            ; B1
 @east_do:
-    gsu_stack_push r8
-    call gsu_iso_compile_panel_quad r1, r2, r3, r4, r5, r6
-    gsu_stack_pop r8
+    call gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
     from r0
-    stw (r8)
+    stw (cur_entry_ptr)
     return
 endfunction
 
@@ -2075,121 +2085,120 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_panel_s is_2h
     register is_2h = r1, lat_ptr = r14
+    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
+    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
     move lat_ptr, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move cur_entry_ptr, r0
     inc r0
     inc r0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from cur_entry_ptr
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; panel_idx = 4 | is_2h -> byte offset = 8 + is_2h * 2
     from is_2h
-    to r9
+    to lut_off
     add is_2h
     iwt r0, #8
-    with r9
+    with lut_off
     add r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_lut
-    with r7
-    add r9
-    from r2
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_lut
+    with ptr
+    add lut_off
+    from entry_off
+    stw (ptr)
 
-    with is_2h
-    add #0
+    moves is_2h, is_2h
     bne :+
     nop
-    iwt r13, #32
-    lm r6, (gsu_v16_shifted)
+    iwt elev_off, #32
+    lm v_ht, (gsu_v16_shifted)
     bra :++
     nop
 :
-    iwt r13, #48
-    lm r6, (gsu_v32_shifted)
+    iwt elev_off, #48
+    lm v_ht, (gsu_v32_shifted)
 :
 
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt uv_m, #UV_MODE_WALL_NS
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @south_rev
     nop
     ; cos_yaw >= 0: V0=E3, V1=E2, V2=B2, V3=B3
-    move r1, lat_ptr
-    with r1
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off
     iwt r0, #12
-    with r1
+    with v0_p
     add r0              ; E3
-    move r2, lat_ptr
-    with r2
-    add r13
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off
     iwt r0, #8
-    with r2
+    with v1_p
     add r0              ; E2
-    move r3, lat_ptr
+    move v2_p, lat_ptr
     iwt r0, #8
-    with r3
+    with v2_p
     add r0              ; B2
-    move r4, lat_ptr
+    move v3_p, lat_ptr
     iwt r0, #12
-    with r4
+    with v3_p
     add r0              ; B3
     bra @south_do
     nop
 @south_rev:
     ; cos_yaw < 0: V0=E2, V1=E3, V2=B3, V3=B2
-    move r1, lat_ptr
-    with r1
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off
     iwt r0, #8
-    with r1
+    with v0_p
     add r0              ; E2
-    move r2, lat_ptr
-    with r2
-    add r13
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off
     iwt r0, #12
-    with r2
+    with v1_p
     add r0              ; E3
-    move r3, lat_ptr
+    move v2_p, lat_ptr
     iwt r0, #12
-    with r3
+    with v2_p
     add r0              ; B3
-    move r4, lat_ptr
+    move v3_p, lat_ptr
     iwt r0, #8
-    with r4
+    with v3_p
     add r0              ; B2
 @south_do:
-    gsu_stack_push r8
-    call gsu_iso_compile_panel_quad r1, r2, r3, r4, r5, r6
-    gsu_stack_pop r8
+    call gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
     from r0
-    stw (r8)
+    stw (cur_entry_ptr)
     return
 endfunction
 
@@ -2200,107 +2209,106 @@ endfunction
 ; ==============================================================================
 function gsu_iso_compile_panel_w is_2h
     register is_2h = r1, lat_ptr = r14
+    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
+    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
     move lat_ptr, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move cur_entry_ptr, r0
     inc r0
     inc r0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
-    stw (r7)
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from cur_entry_ptr
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; panel_idx = 6 | is_2h -> byte offset = 12 + is_2h * 2
     from is_2h
-    to r9
+    to lut_off
     add is_2h
     iwt r0, #12
-    with r9
+    with lut_off
     add r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_lut
-    with r7
-    add r9
-    from r2
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_lut
+    with ptr
+    add lut_off
+    from entry_off
+    stw (ptr)
 
-    with is_2h
-    add #0
+    moves is_2h, is_2h
     bne :+
     nop
-    iwt r13, #32
-    lm r6, (gsu_v16_shifted)
+    iwt elev_off, #32
+    lm v_ht, (gsu_v16_shifted)
     bra :++
     nop
 :
-    iwt r13, #48
-    lm r6, (gsu_v32_shifted)
+    iwt elev_off, #48
+    lm v_ht, (gsu_v32_shifted)
 :
 
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt uv_m, #UV_MODE_WALL_EW
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @west_rev
     nop
     ; sin_yaw >= 0: V0=E3, V1=E0, V2=B0, V3=B3
-    move r1, lat_ptr
-    with r1
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off
     iwt r0, #12
-    with r1
+    with v0_p
     add r0              ; E3
-    move r2, lat_ptr
-    with r2
-    add r13             ; E0
-    move r3, lat_ptr    ; B0
-    move r4, lat_ptr
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off        ; E0
+    move v2_p, lat_ptr  ; B0
+    move v3_p, lat_ptr
     iwt r0, #12
-    with r4
+    with v3_p
     add r0              ; B3
     bra @west_do
     nop
 @west_rev:
     ; sin_yaw < 0: V0=E0, V1=E3, V2=B3, V3=B0
-    move r1, lat_ptr
-    with r1
-    add r13             ; E0
-    move r2, lat_ptr
-    with r2
-    add r13
+    move v0_p, lat_ptr
+    with v0_p
+    add elev_off        ; E0
+    move v1_p, lat_ptr
+    with v1_p
+    add elev_off
     iwt r0, #12
-    with r2
+    with v1_p
     add r0              ; E3
-    move r3, lat_ptr
+    move v2_p, lat_ptr
     iwt r0, #12
-    with r3
+    with v2_p
     add r0              ; B3
-    move r4, lat_ptr    ; B0
+    move v3_p, lat_ptr  ; B0
 @west_do:
-    gsu_stack_push r8
-    call gsu_iso_compile_panel_quad r1, r2, r3, r4, r5, r6
-    gsu_stack_pop r8
+    call gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
 
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
     from r0
-    stw (r8)
+    stw (cur_entry_ptr)
     return
 endfunction
 
@@ -2309,25 +2317,27 @@ endfunction
 ; Compiles all 8 canonical Edge Panel templates into arch_buf.
 ; ==============================================================================
 function gsu_iso_compile_edge_panels
-    iwt r1, #0
-    call gsu_iso_compile_panel_n r1
-    iwt r1, #1
-    call gsu_iso_compile_panel_n r1
+    register is_2h
 
-    iwt r1, #0
-    call gsu_iso_compile_panel_e r1
-    iwt r1, #1
-    call gsu_iso_compile_panel_e r1
+    iwt is_2h, #0
+    call gsu_iso_compile_panel_n is_2h
+    iwt is_2h, #1
+    call gsu_iso_compile_panel_n is_2h
 
-    iwt r1, #0
-    call gsu_iso_compile_panel_s r1
-    iwt r1, #1
-    call gsu_iso_compile_panel_s r1
+    iwt is_2h, #0
+    call gsu_iso_compile_panel_e is_2h
+    iwt is_2h, #1
+    call gsu_iso_compile_panel_e is_2h
 
-    iwt r1, #0
-    call gsu_iso_compile_panel_w r1
-    iwt r1, #1
-    call gsu_iso_compile_panel_w r1
+    iwt is_2h, #0
+    call gsu_iso_compile_panel_s is_2h
+    iwt is_2h, #1
+    call gsu_iso_compile_panel_s is_2h
+
+    iwt is_2h, #0
+    call gsu_iso_compile_panel_w is_2h
+    iwt is_2h, #1
+    call gsu_iso_compile_panel_w is_2h
     return
 endfunction
 
@@ -2404,120 +2414,124 @@ endfunction
 ;   r5 = ref_count      (0 if face is culled/edge-on)
 ; ==============================================================================
 function gsu_iso_compile_merged_skirt
-    sm (gsu_ms_out_ptr), r4
-    moves r5, r5
+    register v0_ptr = r1, v1_ptr = r2, ref_trap_ptr = r3, out_merged_ptr = r4, ref_count = r5
+    register mul_b = r6, mul_lo = r4
+    register ptr, y0_val, y1_val, dy_val, x1_val, x0_val, dx_slope, du_slope, v_dy
+
+    sm (gsu_ms_out_ptr), out_merged_ptr
+    moves ref_count, ref_count
     bne @ms_not_culled
     nop
     ibt r0, #0
-    stw (r4)                ; valid = 0
+    stw (out_merged_ptr)    ; valid = 0
     return
 
 @ms_not_culled:
-    ; Load (x0, y0) from r1 and (x1, y1) from r2
-    ldw (r1)
+    ; Load (x0, y0) from v0_ptr and (x1, y1) from v1_ptr
+    ldw (v0_ptr)
     sm (gsu_ms_x0), r0
-    inc r1
-    inc r1
-    ldw (r1)
+    inc v0_ptr
+    inc v0_ptr
+    ldw (v0_ptr)
     sm (gsu_ms_y0), r0
 
-    ldw (r2)
+    ldw (v1_ptr)
     sm (gsu_ms_x1), r0
-    inc r2
-    inc r2
-    ldw (r2)
+    inc v1_ptr
+    inc v1_ptr
+    ldw (v1_ptr)
     sm (gsu_ms_y1), r0
 
     ; Copy exact du_dx (+20) and dv_dx (+22) from compiled 1h reference trap
     iwt r0, #20
-    from r3
-    to r7
+    from ref_trap_ptr
+    to ptr
     add r0
-    ldw (r7)
+    ldw (ptr)
     sm (gsu_ms_du_dx), r0
-    inc r7
-    inc r7
-    ldw (r7)
+    inc ptr
+    inc ptr
+    ldw (ptr)
     sm (gsu_ms_dv_dx), r0
 
     ; dv_dy_wall = fmult(gsu_v16_shifted, recip[14])
-    ibt r8, #14
-    reciprocal_lookup_rom r8, r6
+    ibt dy_val, #14
+    reciprocal_lookup_rom dy_val, mul_b
     lm r0, (gsu_v16_shifted)
     fmult
     sm (gsu_ms_dv_dy), r0
 
     ; Mark valid = 1
-    lm r7, (gsu_ms_out_ptr)
+    lm ptr, (gsu_ms_out_ptr)
     ibt r0, #1
-    stw (r7)
+    stw (ptr)
 
     ; Compare y1 vs y0
-    lm r1, (gsu_ms_y0)
-    lm r2, (gsu_ms_y1)
-    from r2
-    sub r1
+    lm y0_val, (gsu_ms_y0)
+    lm y1_val, (gsu_ms_y1)
+    from y1_val
+    sub y0_val
     bne @ms_sloped
     nop
 
     ; --- Case 0: Flat top/bottom (y0 == y1, dy_slope = 0, mid_trap only!) ---
-    inc r7
-    inc r7
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; dy_slope = 0
+    stw (ptr)               ; dy_slope = 0
 
-    lm r7, (gsu_ms_out_ptr)
+    lm ptr, (gsu_ms_out_ptr)
     iwt r0, #merged_skirt_cache::mid_trap
-    with r7
+    with ptr
     add r0
     lm r0, (gsu_ms_y0)
-    stw (r7)                ; +0: dy_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start
+    inc ptr
+    inc ptr
     ibt r0, #14
-    stw (r7)                ; +2: line_count (patched at render time)
-    inc r7
-    inc r7
+    stw (ptr)               ; +2: line_count (patched at render time)
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +8: dxL_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +10: dxR_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +14: vL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +16: du_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +8: dxL_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +10: dxR_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +14: vL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +16: du_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dy)
-    stw (r7)                ; +18: dv_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
+    stw (ptr)               ; +24: tex_id
     return
 
 @ms_sloped:
@@ -2530,430 +2544,430 @@ function gsu_iso_compile_merged_skirt
 
 ; --- Case 1: y0 < y1 (top edge slopes DOWN to the right, dy = y1 - y0 > 0) ---
 @ms_case_down:
-    move r8, r0             ; r8 = dy > 0
-    sm (gsu_ms_dy), r8
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; dy_slope = dy
+    move dy_val, r0         ; dy > 0
+    sm (gsu_ms_dy), dy_val
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; dy_slope = dy
 
-    ; Compute dx_slope = ((x1 - x0) << 8) / dy -> r9, du_slope = $2000 / dy -> r11
-    lm r1, (gsu_ms_x1)
-    lm r2, (gsu_ms_x0)
-    from r1
-    sub r2
+    ; Compute dx_slope = ((x1 - x0) << 8) / dy, du_slope = $2000 / dy
+    lm x1_val, (gsu_ms_x1)
+    lm x0_val, (gsu_ms_x0)
+    from x1_val
+    sub x0_val
     cft_to_q88
-    move r9, r0             ; r9 = (x1 - x0) << 8
-    iwt r11, #$2000
+    move dx_slope, r0       ; (x1 - x0) << 8
+    iwt du_slope, #$2000
 
-    from r8
+    from dy_val
     sub #1
     beq @ms_d_slopes_ok
     nop
-    from r8
+    from dy_val
     sub #2
     beq @ms_d_div2
     nop
-    reciprocal_lookup_rom r8, r6
-    from r9
-    to r9
+    reciprocal_lookup_rom dy_val, mul_b
+    from dx_slope
+    to dx_slope
     fmult
-    from r11
-    to r11
+    from du_slope
+    to du_slope
     fmult
     bra @ms_d_slopes_ok
     nop
 @ms_d_div2:
-    with r9
+    with dx_slope
     asr
-    with r11
+    with du_slope
     asr
 @ms_d_slopes_ok:
-    ; v_dy = dy * dv_dy_wall -> r12
-    lm r6, (gsu_ms_dv_dy)
-    from r8
-    lmult                   ; r4 = dy * dv_dy_wall
-    move r12, r4
+    ; v_dy = dy * dv_dy_wall
+    lm mul_b, (gsu_ms_dv_dy)
+    from dy_val
+    lmult                   ; mul_lo = dy * dv_dy_wall
+    move v_dy, mul_lo
 
     ; Write top_trap (+4): [y0, y1), xL=x0, xR=x0, dxL=0, dxR=dx_slope, uL=0, vL=0, du_dy=0, dv_dy=dv_dy_wall
-    lm r7, (gsu_ms_out_ptr)
+    lm ptr, (gsu_ms_out_ptr)
     iwt r0, #merged_skirt_cache::top_trap
-    with r7
+    with ptr
     add r0
     lm r0, (gsu_ms_y0)
-    stw (r7)                ; +0: dy_start
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; +2: line_count = dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; +2: line_count = dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +8: dxL_dy = 0
-    inc r7
-    inc r7
-    from r9
-    stw (r7)                ; +10: dxR_dy = dx_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +8: dxL_dy = 0
+    inc ptr
+    inc ptr
+    from dx_slope
+    stw (ptr)               ; +10: dxR_dy = dx_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +14: vL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +16: du_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +14: vL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +16: du_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dy)
-    stw (r7)                ; +18: dv_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
-    inc r7
-    inc r7
+    stw (ptr)               ; +24: tex_id
+    inc ptr
+    inc ptr
 
     ; Write mid_trap (+30): dy_start=y1, xL=x0, xR=x1, dxL=0, dxR=0, uL=0, vL=v_dy, du_dy=0, dv_dy=dv_dy_wall
     lm r0, (gsu_ms_y1)
-    stw (r7)                ; +0: dy_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start
+    inc ptr
+    inc ptr
     ibt r0, #14
-    stw (r7)                ; +2: line_count (patched at render time)
-    inc r7
-    inc r7
+    stw (ptr)               ; +2: line_count (patched at render time)
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +8: dxL_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +10: dxR_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
-    from r12
-    stw (r7)                ; +14: vL_start = v_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +8: dxL_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +10: dxR_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
+    from v_dy
+    stw (ptr)               ; +14: vL_start = v_dy
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +16: du_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +16: du_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dy)
-    stw (r7)                ; +18: dv_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
-    inc r7
-    inc r7
+    stw (ptr)               ; +24: tex_id
+    inc ptr
+    inc ptr
 
     ; Write bot_trap (+56): dy_start=y0+14, line_count=dy, xL=x0, xR=x1, dxL=dx_slope, dxR=0, uL=0, vL=v16, du_dy=du_slope, dv_dy=0
     lm r0, (gsu_ms_y0)
     add #14
-    stw (r7)                ; +0: dy_start = y0 + 14
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; +2: line_count = dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start = y0 + 14
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; +2: line_count = dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
-    from r9
-    stw (r7)                ; +8: dxL_dy = dx_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
+    from dx_slope
+    stw (ptr)               ; +8: dxL_dy = dx_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +10: dxR_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +10: dxR_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_v16_shifted)
-    stw (r7)                ; +14: vL_start = v16
-    inc r7
-    inc r7
-    from r11
-    stw (r7)                ; +16: du_dy = du_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +14: vL_start = v16
+    inc ptr
+    inc ptr
+    from du_slope
+    stw (ptr)               ; +16: du_dy = du_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +18: dv_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
+    stw (ptr)               ; +24: tex_id
     return
 
 ; --- Case 2: y0 > y1 (top edge slopes UP to the right, dy = y0 - y1 > 0) ---
 @ms_case_up:
-    from r1
-    sub r2
-    move r8, r0             ; r8 = dy = y0 - y1 > 0
-    sm (gsu_ms_dy), r8
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; dy_slope = dy
+    from y0_val
+    sub y1_val
+    move dy_val, r0         ; dy = y0 - y1 > 0
+    sm (gsu_ms_dy), dy_val
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; dy_slope = dy
 
-    ; Compute dx_slope = ((x0 - x1) << 8) / dy -> r9 (neg), du_slope = (-$2000) / dy -> r11 (neg)
-    lm r1, (gsu_ms_x0)
-    lm r2, (gsu_ms_x1)
-    from r1
-    sub r2
+    ; Compute dx_slope = ((x0 - x1) << 8) / dy (neg), du_slope = (-$2000) / dy (neg)
+    lm x0_val, (gsu_ms_x0)
+    lm x1_val, (gsu_ms_x1)
+    from x0_val
+    sub x1_val
     cft_to_q88
-    move r9, r0             ; r9 = (x0 - x1) << 8 (negative)
-    iwt r11, #$E000         ; -$2000
+    move dx_slope, r0       ; (x0 - x1) << 8 (negative)
+    iwt du_slope, #$E000    ; -$2000
 
-    from r8
+    from dy_val
     sub #1
     beq @ms_u_slopes_ok
     nop
-    from r8
+    from dy_val
     sub #2
     beq @ms_u_div2
     nop
-    reciprocal_lookup_rom r8, r6
-    from r9
-    to r9
+    reciprocal_lookup_rom dy_val, mul_b
+    from dx_slope
+    to dx_slope
     fmult
-    from r11
-    to r11
+    from du_slope
+    to du_slope
     fmult
     bra @ms_u_slopes_ok
     nop
 @ms_u_div2:
-    with r9
+    with dx_slope
     asr
-    with r11
+    with du_slope
     asr
 @ms_u_slopes_ok:
-    ; v_dy = dy * dv_dy_wall -> r12
-    lm r6, (gsu_ms_dv_dy)
-    from r8
+    ; v_dy = dy * dv_dy_wall
+    lm mul_b, (gsu_ms_dv_dy)
+    from dy_val
     lmult
-    move r12, r4
+    move v_dy, mul_lo
 
     ; Write top_trap (+4): [y1, y0), xL=x1, xR=x1, dxL=dx_slope, dxR=0, uL=$2000, vL=0, du_dy=du_slope, dv_dy=0
-    lm r7, (gsu_ms_out_ptr)
+    lm ptr, (gsu_ms_out_ptr)
     iwt r0, #merged_skirt_cache::top_trap
-    with r7
+    with ptr
     add r0
     lm r0, (gsu_ms_y1)
-    stw (r7)                ; +0: dy_start
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; +2: line_count = dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; +2: line_count = dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
-    from r9
-    stw (r7)                ; +8: dxL_dy = dx_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
+    from dx_slope
+    stw (ptr)               ; +8: dxL_dy = dx_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +10: dxR_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +10: dxR_dy = 0
+    inc ptr
+    inc ptr
     iwt r0, #$2000
-    stw (r7)                ; +12: uL_start = $2000
-    inc r7
-    inc r7
+    stw (ptr)               ; +12: uL_start = $2000
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +14: vL_start = 0
-    inc r7
-    inc r7
-    from r11
-    stw (r7)                ; +16: du_dy = du_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +14: vL_start = 0
+    inc ptr
+    inc ptr
+    from du_slope
+    stw (ptr)               ; +16: du_dy = du_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +18: dv_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
-    inc r7
-    inc r7
+    stw (ptr)               ; +24: tex_id
+    inc ptr
+    inc ptr
 
     ; Write mid_trap (+30): dy_start=y0, xL=x0, xR=x1, dxL=0, dxR=0, uL=0, vL=0, du_dy=0, dv_dy=dv_dy_wall
     lm r0, (gsu_ms_y0)
-    stw (r7)                ; +0: dy_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start
+    inc ptr
+    inc ptr
     ibt r0, #14
-    stw (r7)                ; +2: line_count (patched at render time)
-    inc r7
-    inc r7
+    stw (ptr)               ; +2: line_count (patched at render time)
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +8: dxL_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +10: dxR_dy = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +14: vL_start = 0
-    inc r7
-    inc r7
-    stw (r7)                ; +16: du_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +8: dxL_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +10: dxR_dy = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +14: vL_start = 0
+    inc ptr
+    inc ptr
+    stw (ptr)               ; +16: du_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dy)
-    stw (r7)                ; +18: dv_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
-    inc r7
-    inc r7
+    stw (ptr)               ; +24: tex_id
+    inc ptr
+    inc ptr
 
     ; Write bot_trap (+56): dy_start=y1+14, line_count=dy, xL=x0, xR=x1, dxL=0, dxR=dx_slope, uL=0, vL=v16-v_dy, du_dy=0, dv_dy=dv_dy_wall
     lm r0, (gsu_ms_y1)
     add #14
-    stw (r7)                ; +0: dy_start = y1 + 14
-    inc r7
-    inc r7
-    from r8
-    stw (r7)                ; +2: line_count = dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +0: dy_start = y1 + 14
+    inc ptr
+    inc ptr
+    from dy_val
+    stw (ptr)               ; +2: line_count = dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x0)
     cft_to_q88
-    stw (r7)                ; +4: xL_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +4: xL_start
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_x1)
     cft_to_q88
-    stw (r7)                ; +6: xR_start
-    inc r7
-    inc r7
+    stw (ptr)               ; +6: xR_start
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +8: dxL_dy = 0
-    inc r7
-    inc r7
-    from r9
-    stw (r7)                ; +10: dxR_dy = dx_slope
-    inc r7
-    inc r7
+    stw (ptr)               ; +8: dxL_dy = 0
+    inc ptr
+    inc ptr
+    from dx_slope
+    stw (ptr)               ; +10: dxR_dy = dx_slope
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +12: uL_start = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +12: uL_start = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_v16_shifted)
-    sub r12
-    stw (r7)                ; +14: vL_start = v16 - v_dy
-    inc r7
-    inc r7
+    sub v_dy
+    stw (ptr)               ; +14: vL_start = v16 - v_dy
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +16: du_dy = 0
-    inc r7
-    inc r7
+    stw (ptr)               ; +16: du_dy = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dy)
-    stw (r7)                ; +18: dv_dy
-    inc r7
-    inc r7
+    stw (ptr)               ; +18: dv_dy
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_du_dx)
-    stw (r7)                ; +20: du_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +20: du_dx
+    inc ptr
+    inc ptr
     lm r0, (gsu_ms_dv_dx)
-    stw (r7)                ; +22: dv_dx
-    inc r7
-    inc r7
+    stw (ptr)               ; +22: dv_dx
+    inc ptr
+    inc ptr
     ibt r0, #0
-    stw (r7)                ; +24: tex_id
+    stw (ptr)               ; +24: tex_id
     return
 endfunction
 
@@ -2963,14 +2977,16 @@ endfunction
 ; rasterizer pass, then resets `gsu_trap_batch_count = 0` and `gsu_trap_batch_ptr`.
 ; ==============================================================================
 function gsu_iso_flush_trap_batch
-    lm r2, (gsu_trap_batch_count)
-    moves r2, r2
+    register batch_buf = r1, batch_cnt = r2, frame_half = r7
+
+    lm batch_cnt, (gsu_trap_batch_count)
+    moves batch_cnt, batch_cnt
     bne :+
     nop
     return
 :
-    iwt r1, #gsu_trap_batch_buf
-    lm r7, (gsu_iso_render_frame + map_render_frame::frame_half)
+    iwt batch_buf, #gsu_trap_batch_buf
+    lm frame_half, (gsu_iso_render_frame + map_render_frame::frame_half)
     lm r0, (gsu_trap_batch_mode)
     moves r0, r0
     bne @fl_flat_batch
@@ -3004,80 +3020,69 @@ endfunction
 ;   r7 = tex_id ($00..$EF = texture atlas ID, $F0..$FF = solid palette color)
 ; ==============================================================================
 function gsu_iso_queue_trap
+    register trap_ptr = r1, line_count = r2, anchor_x = r3, anchor_y = r4
+    register u_offset = r5, v_offset = r6, tex_id = r7
+    register batch_ptr = r11, target_mode = r13
+
     .align 16, $01
 @qt_cbr_start:
     cache
 
     ; Determine target batch mode: 0 if tex_id < $F0, 1 if tex_id >= $F0
-    iwt r11, #$00F0
-    from r7
-    cmp r11
+    iwt batch_ptr, #$00F0
+    from tex_id
+    cmp batch_ptr
     blt @qt_mode_tex
     nop
-    ibt r13, #1
+    ibt target_mode, #1
     bra @qt_mode_chk
     nop
 @qt_mode_tex:
-    ibt r13, #0
+    ibt target_mode, #0
 @qt_mode_chk:
     lm r0, (gsu_trap_batch_count)
     moves r0, r0
     beq @qt_set_mode
     nop
-    lm r11, (gsu_trap_batch_mode)
-    from r13
-    cmp r11
+    lm batch_ptr, (gsu_trap_batch_mode)
+    from target_mode
+    cmp batch_ptr
     beq @qt_mode_ok
     nop
     ; Mode transition: flush pending homogeneous batch before queuing new mode
-    gsu_stack_push r1
-    gsu_stack_push r2
-    gsu_stack_push r3
-    gsu_stack_push r4
-    gsu_stack_push r5
-    gsu_stack_push r6
-    gsu_stack_push r7
+    ; (sfx-optimizer auto-saves live trap_ptr..tex_id & target_mode; preserve caller r8,r9,r12,r14)
     gsu_stack_push r8
     gsu_stack_push r9
     gsu_stack_push r12
-    gsu_stack_push r13
     gsu_stack_push r14
     call gsu_iso_flush_trap_batch
     gsu_stack_pop r14
-    gsu_stack_pop r13
     gsu_stack_pop r12
     gsu_stack_pop r9
     gsu_stack_pop r8
-    gsu_stack_pop r7
-    gsu_stack_pop r6
-    gsu_stack_pop r5
-    gsu_stack_pop r4
-    gsu_stack_pop r3
-    gsu_stack_pop r2
-    gsu_stack_pop r1
 @qt_set_mode:
-    sm (gsu_trap_batch_mode), r13
+    sm (gsu_trap_batch_mode), target_mode
 @qt_mode_ok:
-    lm r11, (gsu_trap_batch_ptr)
-    from r1
-    stw (r11)               ; +0: trap_ptr
-    inc r11
-    inc r11
+    lm batch_ptr, (gsu_trap_batch_ptr)
+    from trap_ptr
+    stw (batch_ptr)         ; +0: trap_ptr
+    inc batch_ptr
+    inc batch_ptr
 
-    moves r2, r2
+    moves line_count, line_count
     bne @qt_lc_ready
     nop
-    from r1
+    from trap_ptr
     add #2
     ldw (r0)                ; read trap_ptr->line_count
     bra @qt_lc_store
     nop
 @qt_lc_ready:
-    move r0, r2
+    move r0, line_count
 @qt_lc_store:
-    stw (r11)               ; +2: line_count
-    inc r11
-    inc r11
+    stw (batch_ptr)         ; +2: line_count
+    inc batch_ptr
+    inc batch_ptr
 
     ; Pre-bias anchor_x_eff = ((anchor_x - 128 * frame_half) & $FF) << 8
     lm r0, (gsu_iso_render_frame + map_render_frame::frame_half)
@@ -3085,45 +3090,45 @@ function gsu_iso_queue_trap
     beq @qt_x_pass0
     nop
     ibt r0, #$80            ; -128
-    add r3
+    add anchor_x
     bra @qt_x_pack
     nop
 @qt_x_pass0:
-    move r0, r3
+    move r0, anchor_x
 @qt_x_pack:
     lob
     swap
-    stw (r11)               ; +4: anchor_x_eff
-    inc r11
-    inc r11
+    stw (batch_ptr)         ; +4: anchor_x_eff
+    inc batch_ptr
+    inc batch_ptr
 
-    from r4
-    stw (r11)               ; +6: anchor_y
-    inc r11
-    inc r11
-    from r5
-    stw (r11)               ; +8: u_offset
-    inc r11
-    inc r11
-    from r6
-    stw (r11)               ; +10: v_offset
-    inc r11
-    inc r11
-    from r7
-    stw (r11)               ; +12: tex_id
-    inc r11
-    inc r11
-    sm (gsu_trap_batch_ptr), r11
+    from anchor_y
+    stw (batch_ptr)         ; +6: anchor_y
+    inc batch_ptr
+    inc batch_ptr
+    from u_offset
+    stw (batch_ptr)         ; +8: u_offset
+    inc batch_ptr
+    inc batch_ptr
+    from v_offset
+    stw (batch_ptr)         ; +10: v_offset
+    inc batch_ptr
+    inc batch_ptr
+    from tex_id
+    stw (batch_ptr)         ; +12: tex_id
+    inc batch_ptr
+    inc batch_ptr
+    sm (gsu_trap_batch_ptr), batch_ptr
 
     lm r0, (gsu_trap_batch_count)
     inc r0
     sm (gsu_trap_batch_count), r0
-    iwt r11, #GSU_TRAP_BATCH_CAP
-    cmp r11
+    iwt batch_ptr, #GSU_TRAP_BATCH_CAP
+    cmp batch_ptr
     blt @qt_done
     nop
 
-    ; Rare auto-flush (1 in GSU_TRAP_BATCH_CAP traps): preserve caller registers
+    ; Rare auto-flush (1 in GSU_TRAP_BATCH_CAP traps): preserve caller registers r1..r9, r12, r14
     gsu_stack_push r1
     gsu_stack_push r2
     gsu_stack_push r3
@@ -3162,24 +3167,32 @@ endfunction
 ;   r5 = u_offset (Q8.8)
 ; ==============================================================================
 function gsu_iso_stamp_merged_skirt
-    ldw (r1)                ; valid (+0)
+    register merged_ptr = r1, drop_in = r2, tex_in = r3, u_in = r5
+    ; r3..r7 carry live gsu_iso_queue_trap ABI args across all 3 calls below,
+    ; so pin scratch math locals to r8/r9 (preserved by gsu_iso_queue_trap).
+    register drop_val = r8, tmp_2d = r9, bot_dy = r9
+
+    ldw (merged_ptr)        ; valid (+0)
     moves r0, r0
     bne :+
     nop
     return
 :
-    sm (gsu_ms_out_ptr), r1
-    sm (gsu_ms_drop), r2
-    sm (gsu_ms_u_off), r5
-    sm (gsu_ms_tex_id), r3
+    sm (gsu_ms_out_ptr), merged_ptr
+    sm (gsu_ms_drop), drop_in
+    sm (gsu_ms_u_off), u_in
+    sm (gsu_ms_tex_id), tex_in
 
-    inc r1
-    inc r1
-    ldw (r1)                ; dy_slope (+2)
+    inc merged_ptr
+    inc merged_ptr
+    ldw (merged_ptr)        ; dy_slope (+2)
     sm (gsu_ms_dy), r0
 
+    ; Keep queue_trap ABI regs (r3=anchor_x, r4=anchor_y, r5=u_offset, r6=v_offset, r7=tex_id)
+    ; live in hardware regs across callee-saving gsu_iso_queue_trap calls.
     lm r3, (gsu_iso_render_frame + map_render_frame::anchor_x)
     lm r4, (gsu_iso_render_frame + map_render_frame::anchor_y)
+    lm r5, (gsu_ms_u_off)
     lm r7, (gsu_ms_tex_id)
     ibt r6, #0
 
@@ -3196,20 +3209,20 @@ function gsu_iso_stamp_merged_skirt
 
 @ms_stamp_mid:
     ; 2. Middle vertical strip (+30): line_count = drop * 14 - dy_slope
-    lm r8, (gsu_ms_drop)
-    with r8
-    add r8                  ; 2 * drop
-    move r9, r8
-    with r8
-    add r8                  ; 4
-    with r8
-    add r8                  ; 8
-    with r8
-    add r8                  ; 16
-    with r8
-    sub r9                  ; 14 * drop
+    lm drop_val, (gsu_ms_drop)
+    with drop_val
+    add drop_val            ; 2 * drop
+    move tmp_2d, drop_val
+    with drop_val
+    add drop_val            ; 4
+    with drop_val
+    add drop_val            ; 8
+    with drop_val
+    add drop_val            ; 16
+    with drop_val
+    sub tmp_2d              ; 14 * drop
     lm r0, (gsu_ms_dy)
-    from r8
+    from drop_val
     to r2
     sub r0                  ; r2 = mid_h = 14 * drop - dy_slope
 
@@ -3226,26 +3239,26 @@ function gsu_iso_stamp_merged_skirt
     nop
     return
 :
-    lm r8, (gsu_ms_drop)
-    dec r8                  ; r8 = drop - 1
-    move r0, r8
+    lm drop_val, (gsu_ms_drop)
+    dec drop_val            ; drop - 1
+    move r0, drop_val
     _gsu_iso_v_offset_16 r6, r2 ; r6 = (drop - 1) * 16 << stride_shift
 
-    from r8
-    to r9
-    add r8                  ; 2*(drop-1)
-    move r2, r9
-    with r9
-    add r9                  ; 4
-    with r9
-    add r9                  ; 8
-    with r9
-    add r9                  ; 16
-    with r9
+    from drop_val
+    to bot_dy
+    add drop_val            ; 2*(drop-1)
+    move r2, bot_dy
+    with bot_dy
+    add bot_dy              ; 4
+    with bot_dy
+    add bot_dy              ; 8
+    with bot_dy
+    add bot_dy              ; 16
+    with bot_dy
     sub r2                  ; 14*(drop-1)
 
     with r4
-    add r9                  ; bot_y = anchor_y + 14 * (drop - 1)
+    add bot_dy              ; bot_y = anchor_y + 14 * (drop - 1)
     lm r1, (gsu_ms_out_ptr)
     iwt r0, #merged_skirt_cache::bot_trap
     with r1
@@ -3257,26 +3270,34 @@ endfunction
 
 function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_ptr, cached_yaw_ptr : recompiled_flag
     register cam_ptr = r1, basis_ptr = r2, lattice_ptr = r3, arch_traps_ptr = r4, cached_yaw_ptr = r5
+    register recompiled_flag = r3
+    register cur_yaw, ptr, src_ptr, dst_p, tmp, trap_cnt
+    register b_arg, l_arg, lat_ptr, sin_yaw, cos_yaw
+    register sx_x, sx_y, sz_x, sz_y, c2_x, c2_y
+    register min_x, max_x, min_y, max_y
+    register v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg, fd_arg
+    register cnt, k_idx, k_off, mx, my, rot_r, ik_off, mw_off, me_off
+    register lut_off, entry_p, entry_off, kx, ky
 
     ; 1. Load current yaw from cam_ptr (+0)
-    ldw (r1)            ; r0 = cur_yaw
-    move r6, r0         ; r6 = cur_yaw
+    ldw (cam_ptr)       ; r0 = cur_yaw
+    move cur_yaw, r0
 
     ; 2. Compare against cached_yaw
-    ldw (r5)            ; r0 = cached_yaw
-    from r6
+    ldw (cached_yaw_ptr) ; r0 = cached_yaw
+    from cur_yaw
     sub r0
     bne @do_recompile
     nop
 
     ; Not dirty: zero compilation cycles!
-    iwt r3, #0
+    iwt recompiled_flag, #0
     return
 
 @do_recompile:
     ; Update cached_yaw
-    from r6
-    stw (r5)
+    from cur_yaw
+    stw (cached_yaw_ptr)
 
     ; Default runtime stride_shift to 6 if uninitialized in standalone unit tests
     lm r0, (gsu_v32_shifted)
@@ -3292,36 +3313,36 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
 @stride_ready:
 
     ; Load active archetype mask. If 0 (uninitialized / standalone test), treat as $FFFF (compile all)
-    iwt r7, #gsu_iso_active_arch_mask
-    ldw (r7)
+    iwt ptr, #gsu_iso_active_arch_mask
+    ldw (ptr)
     from r0
     sub #0
     bne :+
     nop
     iwt r0, #$FFFF
 :
-    iwt r7, #gsu_iso_effective_arch_mask
-    stw (r7)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    stw (ptr)
 
     ; Save inputs in frame
-    iwt r7, #gsu_iso_render_frame
-    from r1
-    stw (r7)            ; frame.map_ptr (reused for cam_ptr)
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; basis_ptr
-    inc r7
-    inc r7
-    from r3
-    stw (r7)            ; lattice_ptr
-    inc r7
-    inc r7
-    from r4
-    stw (r7)            ; arch_traps_ptr
+    iwt ptr, #gsu_iso_render_frame
+    from cam_ptr
+    stw (ptr)           ; frame.map_ptr (reused for cam_ptr)
+    inc ptr
+    inc ptr
+    from basis_ptr
+    stw (ptr)           ; basis_ptr
+    inc ptr
+    inc ptr
+    from lattice_ptr
+    stw (ptr)           ; lattice_ptr
+    inc ptr
+    inc ptr
+    from arch_traps_ptr
+    stw (ptr)           ; arch_traps_ptr
 
     ; Compute basis vectors (Sx, Sz, Sy) into basis_ptr
-    call iso_compute_basis r6, r2
+    call iso_compute_basis cur_yaw, basis_ptr
 
     ; --------------------------------------------------------------------------
     ; Re-round the template basis away from zero (ceil of magnitude).
@@ -3331,36 +3352,37 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ;   spacing and leave a crack; ceil(|a|) is never shorter, so neighbors
     ;   overlap by < 1px instead and painter's order resolves the overlap.
     ;     Sx = ( cm(32 cos), cm(16 sin) ),  Sz = ( -cm(32 sin), cm(16 cos) )
+    ;   Note: mg_cover_round is a ca65 macro using raw r3 and clobbering r0, r4.
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)            ; r0 = cam_ptr
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)           ; r0 = cam_ptr
     add #2
-    move r8, r0
+    move ptr, r0
     to r1
-    ldw (r8)            ; r1 = sin_yaw (Q2.14)
-    inc r8
-    inc r8
+    ldw (ptr)           ; r1 = sin_yaw (Q2.14)
+    inc ptr
+    inc ptr
     to r2
-    ldw (r8)            ; r2 = cos_yaw (Q2.14)
-    iwt r7, #gsu_iso_render_frame + 2
+    ldw (ptr)           ; r2 = cos_yaw (Q2.14)
+    iwt ptr, #gsu_iso_render_frame + 2
     to r3
-    ldw (r7)            ; r3 = basis_ptr
+    ldw (ptr)           ; r3 = basis_ptr
     mg_cover_round r2, 1, 0   ; Sx.x = cm(cos >> 9)
     mg_cover_round r1, 2, 0   ; Sx.y = cm(sin >> 10)
     mg_cover_round r1, 1, 1   ; Sz.x = -cm(sin >> 9)
     mg_cover_round r2, 2, 0   ; Sz.y = cm(cos >> 10)
 
     ; Populate 28-point canonical lattice into lattice_ptr
-    iwt r7, #gsu_iso_render_frame
-    inc r7
-    inc r7
-    ldw (r7)            ; r2 = basis_ptr
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)            ; r3 = lattice_ptr
-    move r2, r0
-    call iso_populate_lattice r1, r2
+    iwt ptr, #gsu_iso_render_frame
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; basis_ptr
+    move b_arg, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; lattice_ptr
+    move l_arg, r0
+    call iso_populate_lattice b_arg, l_arg
 
     ; --------------------------------------------------------------------------
     ; 3. Compute Archetype Screen Bounding Box:
@@ -3370,281 +3392,281 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ;      C2 = Sx + Sz
     ;      C3 = Sz
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame
-    inc r7
-    inc r7
-    ldw (r7)            ; r0 = basis_ptr
-    move r7, r0
+    iwt ptr, #gsu_iso_render_frame
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; r0 = basis_ptr
+    move ptr, r0
 
-    to r8
-    ldw (r7)            ; r8 = Sx.x
-    inc r7
-    inc r7
-    to r9
-    ldw (r7)            ; r9 = Sx.y
-    inc r7
-    inc r7
-    to r11
-    ldw (r7)            ; r11 = Sz.x
-    inc r7
-    inc r7
-    to r12
-    ldw (r7)            ; r12 = Sz.y
+    to sx_x
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to sx_y
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to sz_x
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to sz_y
+    ldw (ptr)
 
     ; C2.x = Sx.x + Sz.x, C2.y = Sx.y + Sz.y
-    move r14, r8
-    with r14
-    add r11             ; r14 = C2.x
-    move r6, r9
-    with r6
-    add r12             ; r6 = C2.y
+    move c2_x, sx_x
+    with c2_x
+    add sz_x
+    move c2_y, sx_y
+    with c2_y
+    add sz_y
 
     ; 1. min_x = min(0, Sx.x, Sz.x, C2.x)
-    iwt r1, #0
-    from r8
-    sub r1
+    iwt min_x, #0
+    from sx_x
+    sub min_x
     bge :+
     nop
-    move r1, r8
+    move min_x, sx_x
 :
-    from r11
-    sub r1
+    from sz_x
+    sub min_x
     bge :+
     nop
-    move r1, r11
+    move min_x, sz_x
 :
-    from r14
-    sub r1
+    from c2_x
+    sub min_x
     bge :+
     nop
-    move r1, r14
+    move min_x, c2_x
 :
 
     ; 2. max_x = max(0, Sx.x, Sz.x, C2.x)
-    iwt r2, #0
-    from r8
-    sub r2
+    iwt max_x, #0
+    from sx_x
+    sub max_x
     blt :+
     nop
-    move r2, r8
+    move max_x, sx_x
 :
-    from r11
-    sub r2
+    from sz_x
+    sub max_x
     blt :+
     nop
-    move r2, r11
+    move max_x, sz_x
 :
-    from r14
-    sub r2
+    from c2_x
+    sub max_x
     blt :+
     nop
-    move r2, r14
+    move max_x, c2_x
 :
 
     ; 3. min_y = min(0, Sx.y, Sz.y, C2.y)
-    iwt r3, #0
-    from r9
-    sub r3
+    iwt min_y, #0
+    from sx_y
+    sub min_y
     bge :+
     nop
-    move r3, r9
+    move min_y, sx_y
 :
-    from r12
-    sub r3
+    from sz_y
+    sub min_y
     bge :+
     nop
-    move r3, r12
+    move min_y, sz_y
 :
-    from r6
-    sub r3
+    from c2_y
+    sub min_y
     bge :+
     nop
-    move r3, r6
+    move min_y, c2_y
 :
 
     ; 4. max_y = max(0, Sx.y, Sz.y, C2.y)
-    iwt r4, #0
-    from r9
-    sub r4
+    iwt max_y, #0
+    from sx_y
+    sub max_y
     blt :+
     nop
-    move r4, r9
+    move max_y, sx_y
 :
-    from r12
-    sub r4
+    from sz_y
+    sub max_y
     blt :+
     nop
-    move r4, r12
+    move max_y, sz_y
 :
-    from r6
-    sub r4
+    from c2_y
+    sub max_y
     blt :+
     nop
-    move r4, r6
+    move max_y, c2_y
 :
 
     ; Store all 4 bounding box offsets into arch_traps_ptr + bbox_xmin
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)            ; r0 = arch_traps_ptr
-    iwt r5, #arch_traps_table::bbox_xmin
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)           ; r0 = arch_traps_ptr
+    iwt tmp, #arch_traps_table::bbox_xmin
     with r0
-    add r5
-    move r7, r0
-    from r1
-    stw (r7)            ; bbox_xmin
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; bbox_xmax
-    inc r7
-    inc r7
+    add tmp
+    move ptr, r0
+    from min_x
+    stw (ptr)           ; bbox_xmin
+    inc ptr
+    inc ptr
+    from max_x
+    stw (ptr)           ; bbox_xmax
+    inc ptr
+    inc ptr
     iwt r0, #28
-    with r3
+    with min_y
     sub r0
-    from r3
-    stw (r7)            ; bbox_ymin (includes up to 2h elevation headroom)
-    inc r7
-    inc r7
-    from r4
-    stw (r7)            ; bbox_ymax
+    from min_y
+    stw (ptr)           ; bbox_ymin (includes up to 2h elevation headroom)
+    inc ptr
+    inc ptr
+    from max_y
+    stw (ptr)           ; bbox_ymax
 
     ; --------------------------------------------------------------------------
     ; 4. Compile PRIM_FLAT (Horizontal 32x32 quad at y=0)
     ;    Vertices: C0, C1, C2, C3 (Clockwise)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)            ; r0 = cam_ptr
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)           ; r0 = cam_ptr
     inc r0
     inc r0
-    move r8, r0
-    to r11
-    ldw (r8)            ; r11 = sin_yaw
-    inc r8
-    inc r8
-    to r12
-    ldw (r8)            ; r12 = cos_yaw
+    move src_ptr, r0
+    to sin_yaw
+    ldw (src_ptr)
+    inc src_ptr
+    inc src_ptr
+    to cos_yaw
+    ldw (src_ptr)
 
-    iwt r7, #gsu_iso_render_frame + 4
-    to r14
-    ldw (r7)            ; r14 = lattice_ptr
+    iwt ptr, #gsu_iso_render_frame + 4
+    to lat_ptr
+    ldw (ptr)
 
-    iwt r7, #gsu_iso_face_def
+    iwt ptr, #gsu_iso_face_def
 
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
-    stw (r7)            ; flags (+0)
-    inc r7
-    inc r7
+    stw (ptr)           ; flags (+0)
+    inc ptr
+    inc ptr
     iwt r0, #UV_MODE_HORIZONTAL
-    stw (r7)            ; uv_mode (+2)
-    inc r7
-    inc r7
+    stw (ptr)           ; uv_mode (+2)
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; tex_id (+4)
-    inc r7
-    inc r7
+    stw (ptr)           ; tex_id (+4)
+    inc ptr
+    inc ptr
     lm r0, (gsu_runtime_stride_shift)
-    stw (r7)            ; stride_shift (+6)
-    inc r7
-    inc r7
-    from r12
-    stw (r7)            ; cos_yaw (+8)
-    inc r7
-    inc r7
-    from r11
-    stw (r7)            ; sin_yaw (+10)
-    inc r7
-    inc r7
+    stw (ptr)           ; stride_shift (+6)
+    inc ptr
+    inc ptr
+    from cos_yaw
+    stw (ptr)           ; cos_yaw (+8)
+    inc ptr
+    inc ptr
+    from sin_yaw
+    stw (ptr)           ; sin_yaw (+10)
+    inc ptr
+    inc ptr
 
     ; V0: pointer to LATTICE_C0 (lattice_ptr + 0), u=0, v=0
-    from r14
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    from lat_ptr
+    stw (ptr)           ; v0.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u0 = 0
+    inc ptr
+    inc ptr
+    stw (ptr)           ; v0 = 0
+    inc ptr
+    inc ptr
 
     ; V1: pointer to LATTICE_C1 (lattice_ptr + 4), u=32<<8, v=0
-    move r0, r14
-    iwt r6, #4
+    move r0, lat_ptr
+    iwt tmp, #4
     with r0
-    add r6
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    add tmp
+    stw (ptr)           ; v1.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (ptr)           ; u1
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; v1 = 0
+    inc ptr
+    inc ptr
 
     ; V2: pointer to LATTICE_C2 (lattice_ptr + 8), u=32<<8, v=32<<6 ($0800)
-    move r0, r14
-    iwt r6, #8
+    move r0, lat_ptr
+    iwt tmp, #8
     with r0
-    add r6
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    add tmp
+    stw (ptr)           ; v2.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u2
-    inc r7
-    inc r7
+    stw (ptr)           ; u2
+    inc ptr
+    inc ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v2
-    inc r7
-    inc r7
+    stw (ptr)           ; v2
+    inc ptr
+    inc ptr
 
     ; V3: pointer to LATTICE_C3 (lattice_ptr + 12), u=0, v=32<<6 ($0800)
-    move r0, r14
-    iwt r6, #12
+    move r0, lat_ptr
+    iwt tmp, #12
     with r0
-    add r6
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    add tmp
+    stw (ptr)           ; v3.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u3 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u3 = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_v32_shifted)
-    stw (r7)            ; v3
+    stw (ptr)           ; v3
 
     ; Compile PRIM_FLAT into arch_traps_ptr + flat_traps (+2)
-    iwt r1, #gsu_iso_face_def
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)            ; r0 = arch_traps_ptr
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)           ; r0 = arch_traps_ptr
     inc r0
     inc r0
-    move r2, r0
-    call compile_face_traps r1, r2
+    move dst_p, r0
+    iwt fd_arg, #gsu_iso_face_def
+    call compile_face_traps fd_arg, dst_p : trap_cnt
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)            ; r0 = arch_traps_ptr
-    move r7, r0
-    from r3
-    stw (r7)            ; store flat_count (+0)
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)           ; r0 = arch_traps_ptr
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)           ; store flat_count (+0)
 
     ; --------------------------------------------------------------------------
     ; 5. Compile ARCH_SKIRT_NS (Vertical 1h Skirt)
@@ -3652,157 +3674,152 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ;    If cos_yaw >= 0: South face (C3 -> C2 -> SKIRT_C2 -> SKIRT_C3)
     ;    If cos_yaw < 0:  North face (C1 -> C0 -> SKIRT_C0 -> SKIRT_C1)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)            ; r0 = cam_ptr
-    inc r0
-    inc r0
-    move r8, r0
-    to r11
-    ldw (r8)            ; r11 = sin_yaw
-    inc r8
-    inc r8
-    to r12
-    ldw (r8)            ; r12 = cos_yaw
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)           ; r0 = cam_ptr
+    add #4
+    move src_ptr, r0
+    to cos_yaw
+    ldw (src_ptr)
 
-    iwt r7, #gsu_iso_render_frame + 4
-    to r14
-    ldw (r7)            ; r14 = lattice_ptr
+    iwt ptr, #gsu_iso_render_frame + 4
+    to lat_ptr
+    ldw (ptr)
 
-    iwt r7, #gsu_iso_face_def
-    inc r7
-    inc r7
+    iwt ptr, #gsu_iso_face_def
+    inc ptr
+    inc ptr
     iwt r0, #UV_MODE_WALL_NS
-    stw (r7)            ; uv_mode (+2)
+    stw (ptr)           ; uv_mode (+2)
 
-    with r12
+    with cos_yaw
     add #0
     blt @skirt_north
     nop
 
     ; South Face: V0=C3(12), V1=C2(8), V2=SKIRT_C2(24), V3=SKIRT_C3(28)
-    move r1, r14
-    iwt r6, #12
-    with r1
-    add r6              ; C3
-    move r2, r14
-    iwt r6, #8
-    with r2
-    add r6              ; C2
-    move r4, r14
-    iwt r6, #24
-    with r4
-    add r6              ; SKIRT_C2
-    move r5, r14
-    iwt r6, #28
-    with r5
-    add r6              ; SKIRT_C3
+    move v0_p, lat_ptr
+    iwt tmp, #12
+    with v0_p
+    add tmp             ; C3
+    move v1_p, lat_ptr
+    iwt tmp, #8
+    with v1_p
+    add tmp             ; C2
+    move v2_p, lat_ptr
+    iwt tmp, #24
+    with v2_p
+    add tmp             ; SKIRT_C2
+    move v3_p, lat_ptr
+    iwt tmp, #28
+    with v3_p
+    add tmp             ; SKIRT_C3
     bra @skirt_ns_setup
     nop
 
 @skirt_north:
     ; North Face: V0=C1(4), V1=C0(0), V2=SKIRT_C0(16), V3=SKIRT_C1(20)
-    move r1, r14
-    iwt r6, #4
-    with r1
-    add r6              ; C1
-    move r2, r14        ; C0
-    move r4, r14
-    iwt r6, #16
-    with r4
-    add r6              ; SKIRT_C0
-    move r5, r14
-    iwt r6, #20
-    with r5
-    add r6              ; SKIRT_C1
+    move v0_p, lat_ptr
+    iwt tmp, #4
+    with v0_p
+    add tmp             ; C1
+    move v1_p, lat_ptr  ; C0
+    move v2_p, lat_ptr
+    iwt tmp, #16
+    with v2_p
+    add tmp             ; SKIRT_C0
+    move v3_p, lat_ptr
+    iwt tmp, #20
+    with v3_p
+    add tmp             ; SKIRT_C1
 
 @skirt_ns_setup:
-    iwt r7, #gsu_iso_face_def + 12 ; ptr -> v0
-    from r1
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    iwt ptr, #gsu_iso_face_def + 12 ; ptr -> v0
+    from v0_p
+    stw (ptr)           ; v0.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u0 = 0
+    inc ptr
+    inc ptr
+    stw (ptr)           ; v0 = 0
+    inc ptr
+    inc ptr
 
-    from r2
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    from v1_p
+    stw (ptr)           ; v1.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (ptr)           ; u1
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; v1 = 0
+    inc ptr
+    inc ptr
 
-    from r4
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    from v2_p
+    stw (ptr)           ; v2.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u2
-    inc r7
-    inc r7
-    lm r0, (gsu_v16_shifted)            ; 1h = 16 texels
-    stw (r7)            ; v2
-    inc r7
-    inc r7
+    stw (ptr)           ; u2
+    inc ptr
+    inc ptr
+    lm r0, (gsu_v16_shifted) ; 1h = 16 texels
+    stw (ptr)           ; v2
+    inc ptr
+    inc ptr
 
-    from r5
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    from v3_p
+    stw (ptr)           ; v3.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u3 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u3 = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_v16_shifted)
-    stw (r7)            ; v3
+    stw (ptr)           ; v3
 
     ; Compile ARCH_SKIRT_NS into arch_traps_ptr + skirt_ns_traps (+108)
-    iwt r1, #gsu_iso_face_def
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)            ; r0 = arch_traps_ptr
-    iwt r11, #108
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)           ; r0 = arch_traps_ptr
+    iwt tmp, #108
     with r0
-    add r11
-    move r2, r0
-    call compile_face_traps r1, r2
+    add tmp
+    move dst_p, r0
+    iwt fd_arg, #gsu_iso_face_def
+    call compile_face_traps fd_arg, dst_p : trap_cnt
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r11, #106
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #106
     with r0
-    add r11
-    move r7, r0
-    from r3
-    stw (r7)            ; store skirt_ns_count (+106)
+    add tmp
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)           ; store skirt_ns_count (+106)
 
-    ; Compile merged NS vertical skirt template for drop >= 2 cliffs
+    ; Compile merged NS vertical skirt template for drop >= 2 cliffs (raw ABI)
+    move r5, trap_cnt
     lm r1, (gsu_iso_face_def + 12)  ; v0_ptr
     lm r2, (gsu_iso_face_def + 20)  ; v1_ptr
-    move r5, r3                     ; ref_count
     lm r3, (gsu_iso_render_frame + 6)
     iwt r0, #108
     with r3
@@ -3816,157 +3833,153 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ;    If sin_yaw >= 0: East face (C2 -> C1 -> SKIRT_C1 -> SKIRT_C2)
     ;    If sin_yaw < 0:  West face (C0 -> C3 -> SKIRT_C3 -> SKIRT_C0)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)            ; r0 = cam_ptr
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)           ; r0 = cam_ptr
     inc r0
     inc r0
-    move r8, r0
-    to r11
-    ldw (r8)            ; r11 = sin_yaw
-    inc r8
-    inc r8
-    to r12
-    ldw (r8)            ; r12 = cos_yaw
+    move src_ptr, r0
+    to sin_yaw
+    ldw (src_ptr)
 
-    iwt r7, #gsu_iso_render_frame + 4
-    to r14
-    ldw (r7)            ; r14 = lattice_ptr
+    iwt ptr, #gsu_iso_render_frame + 4
+    to lat_ptr
+    ldw (ptr)
 
-    iwt r7, #gsu_iso_face_def
-    inc r7
-    inc r7
+    iwt ptr, #gsu_iso_face_def
+    inc ptr
+    inc ptr
     iwt r0, #UV_MODE_WALL_EW
-    stw (r7)            ; uv_mode (+2)
+    stw (ptr)           ; uv_mode (+2)
 
-    with r11
+    with sin_yaw
     add #0
     blt @skirt_west
     nop
 
     ; East Face: V0=C2(8), V1=C1(4), V2=SKIRT_C1(20), V3=SKIRT_C2(24)
-    move r1, r14
-    iwt r6, #8
-    with r1
-    add r6              ; C2
-    move r2, r14
-    iwt r6, #4
-    with r2
-    add r6              ; C1
-    move r4, r14
-    iwt r6, #20
-    with r4
-    add r6              ; SKIRT_C1
-    move r5, r14
-    iwt r6, #24
-    with r5
-    add r6              ; SKIRT_C2
+    move v0_p, lat_ptr
+    iwt tmp, #8
+    with v0_p
+    add tmp             ; C2
+    move v1_p, lat_ptr
+    iwt tmp, #4
+    with v1_p
+    add tmp             ; C1
+    move v2_p, lat_ptr
+    iwt tmp, #20
+    with v2_p
+    add tmp             ; SKIRT_C1
+    move v3_p, lat_ptr
+    iwt tmp, #24
+    with v3_p
+    add tmp             ; SKIRT_C2
     bra @skirt_ew_setup
     nop
 
 @skirt_west:
     ; West Face: V0=C0(0), V1=C3(12), V2=SKIRT_C3(28), V3=SKIRT_C0(16)
-    move r1, r14        ; C0
-    move r2, r14
-    iwt r6, #12
-    with r2
-    add r6              ; C3
-    move r4, r14
-    iwt r6, #28
-    with r4
-    add r6              ; SKIRT_C3
-    move r5, r14
-    iwt r6, #16
-    with r5
-    add r6              ; SKIRT_C0
+    move v0_p, lat_ptr  ; C0
+    move v1_p, lat_ptr
+    iwt tmp, #12
+    with v1_p
+    add tmp             ; C3
+    move v2_p, lat_ptr
+    iwt tmp, #28
+    with v2_p
+    add tmp             ; SKIRT_C3
+    move v3_p, lat_ptr
+    iwt tmp, #16
+    with v3_p
+    add tmp             ; SKIRT_C0
 
 @skirt_ew_setup:
-    iwt r7, #gsu_iso_face_def + 12 ; ptr -> v0
-    from r1
-    stw (r7)            ; v0.x_or_ptr
-    inc r7
-    inc r7
+    iwt ptr, #gsu_iso_face_def + 12 ; ptr -> v0
+    from v0_p
+    stw (ptr)           ; v0.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u0 = 0
-    inc r7
-    inc r7
-    stw (r7)            ; v0 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u0 = 0
+    inc ptr
+    inc ptr
+    stw (ptr)           ; v0 = 0
+    inc ptr
+    inc ptr
 
-    from r2
-    stw (r7)            ; v1.x_or_ptr
-    inc r7
-    inc r7
+    from v1_p
+    stw (ptr)           ; v1.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u1
-    inc r7
-    inc r7
+    stw (ptr)           ; u1
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; v1 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; v1 = 0
+    inc ptr
+    inc ptr
 
-    from r4
-    stw (r7)            ; v2.x_or_ptr
-    inc r7
-    inc r7
+    from v2_p
+    stw (ptr)           ; v2.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
     iwt r0, #$2000      ; 32 << 8
-    stw (r7)            ; u2
-    inc r7
-    inc r7
+    stw (ptr)           ; u2
+    inc ptr
+    inc ptr
     lm r0, (gsu_v16_shifted)
-    stw (r7)            ; v2
-    inc r7
-    inc r7
+    stw (ptr)           ; v2
+    inc ptr
+    inc ptr
 
-    from r5
-    stw (r7)            ; v3.x_or_ptr
-    inc r7
-    inc r7
+    from v3_p
+    stw (ptr)           ; v3.x_or_ptr
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; pad
-    inc r7
-    inc r7
-    stw (r7)            ; u3 = 0
-    inc r7
-    inc r7
+    stw (ptr)           ; pad
+    inc ptr
+    inc ptr
+    stw (ptr)           ; u3 = 0
+    inc ptr
+    inc ptr
     lm r0, (gsu_v16_shifted)
-    stw (r7)            ; v3
+    stw (ptr)           ; v3
 
     ; Compile ARCH_SKIRT_EW into arch_traps_ptr + skirt_ew_traps (+214)
-    iwt r1, #gsu_iso_face_def
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)            ; r0 = arch_traps_ptr
-    iwt r11, #214
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)           ; r0 = arch_traps_ptr
+    iwt tmp, #214
     with r0
-    add r11
-    move r2, r0
-    call compile_face_traps r1, r2
+    add tmp
+    move dst_p, r0
+    iwt fd_arg, #gsu_iso_face_def
+    call compile_face_traps fd_arg, dst_p : trap_cnt
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r11, #212
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #212
     with r0
-    add r11
-    move r7, r0
-    from r3
-    stw (r7)            ; store skirt_ew_count (+212)
+    add tmp
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)           ; store skirt_ew_count (+212)
 
-    ; Compile merged EW vertical skirt template for drop >= 2 cliffs
+    ; Compile merged EW vertical skirt template for drop >= 2 cliffs (raw ABI)
+    move r5, trap_cnt
     lm r1, (gsu_iso_face_def + 12)  ; v0_ptr
     lm r2, (gsu_iso_face_def + 20)  ; v1_ptr
-    move r5, r3                     ; ref_count
     lm r3, (gsu_iso_render_frame + 6)
     iwt r0, #214
     with r3
@@ -3978,112 +3991,112 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ; 7. Initialize Dynamic Archetype Lookup Table (arch_lut at +326):
     ; --------------------------------------------------------------------------
     ; Offset 0..3: PRIM_FLAT (all rotations point to flat_count at offset 0)
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r1, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r1
-    move r7, r0         ; r7 = &arch_lut[0]
+    add tmp
+    move ptr, r0        ; ptr = &arch_lut[0]
     iwt r0, #0
-    stw (r7)            ; lut[0] = 0 (PRIM_FLAT rot 0)
-    inc r7
-    inc r7
-    stw (r7)            ; lut[1] = 0 (rot 1)
-    inc r7
-    inc r7
-    stw (r7)            ; lut[2] = 0 (rot 2)
-    inc r7
-    inc r7
-    stw (r7)            ; lut[3] = 0 (rot 3)
-    inc r7
-    inc r7
+    stw (ptr)           ; lut[0] = 0 (PRIM_FLAT rot 0)
+    inc ptr
+    inc ptr
+    stw (ptr)           ; lut[1] = 0 (rot 1)
+    inc ptr
+    inc ptr
+    stw (ptr)           ; lut[2] = 0 (rot 2)
+    inc ptr
+    inc ptr
+    stw (ptr)           ; lut[3] = 0 (rot 3)
+    inc ptr
+    inc ptr
 
     ; Initialize remaining 60 entries (4..63) to 0 (default: 0 traps)
-    iwt r12, #60
+    iwt cnt, #60
 @init_lut_loop:
     iwt r0, #0
-    stw (r7)
-    inc r7
-    inc r7
-    dec r12
+    stw (ptr)
+    inc ptr
+    inc ptr
+    dec cnt
     bne @init_lut_loop
     nop
 
     ; Initialize compile_out_ptr (+64) = arch_traps_ptr + arch_traps_table::arch_buf
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r1, #arch_traps_table::arch_buf
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #arch_traps_table::arch_buf
     with r0
-    add r1
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 64
-    from r1
-    stw (r7)
+    add tmp
+    move dst_p, r0
+    iwt ptr, #gsu_iso_render_frame + 64
+    from dst_p
+    stw (ptr)
 
     ; --------------------------------------------------------------------------
     ; 8. Precompute Elevated Midpoints at +1h and +2h in frame (+68):
     ;    MN (64), ME (68), MS (72), MW (76) in lattice_ptr (frame + 4)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r11, r0        ; r11 = lattice_ptr
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move src_ptr, r0    ; src_ptr = lattice_ptr
     iwt r0, #64
-    with r11
-    add r0              ; r11 = &lattice_ptr[16] (MN)
+    with src_ptr
+    add r0              ; src_ptr = &lattice_ptr[16] (MN)
 
-    iwt r12, #0         ; k = 0..3
+    iwt k_idx, #0       ; k = 0..3
 @elev_mid_loop:
     ; Read M_k.x
-    ldw (r11)
-    move r1, r0         ; r1 = x
-    inc r11
-    inc r11
+    ldw (src_ptr)
+    move mx, r0
+    inc src_ptr
+    inc src_ptr
     ; Read M_k.y
-    ldw (r11)
-    move r2, r0         ; r2 = y
-    inc r11
-    inc r11
+    ldw (src_ptr)
+    move my, r0
+    inc src_ptr
+    inc src_ptr
 
     ; k * 4:
-    move r3, r12
-    with r3
-    add r3
-    with r3
-    add r3              ; r3 = k * 4
+    move k_off, k_idx
+    with k_off
+    add k_off
+    with k_off
+    add k_off           ; k_off = k * 4
 
     ; Store M_k at +1h (x, y - 14) in frame + 68 + k * 4:
-    iwt r7, #gsu_iso_render_frame + 68
-    with r7
-    add r3
-    from r1
-    stw (r7)            ; x
-    inc r7
-    inc r7
-    move r0, r2
-    iwt r6, #14
+    iwt ptr, #gsu_iso_render_frame + 68
+    with ptr
+    add k_off
+    from mx
+    stw (ptr)           ; x
+    inc ptr
+    inc ptr
+    move r0, my
+    iwt tmp, #14
     with r0
-    sub r6              ; y - 14
+    sub tmp             ; y - 14
     from r0
-    stw (r7)            ; y - 14
+    stw (ptr)           ; y - 14
 
     ; Store M_k at +2h (x, y - 28) in frame + 84 + k * 4:
-    iwt r7, #gsu_iso_render_frame + 84
-    with r7
-    add r3
-    from r1
-    stw (r7)            ; x
-    inc r7
-    inc r7
-    move r0, r2
-    iwt r6, #28
+    iwt ptr, #gsu_iso_render_frame + 84
+    with ptr
+    add k_off
+    from mx
+    stw (ptr)           ; x
+    inc ptr
+    inc ptr
+    move r0, my
+    iwt tmp, #28
     with r0
-    sub r6              ; y - 28
+    sub tmp             ; y - 28
     from r0
-    stw (r7)            ; y - 28
+    stw (ptr)           ; y - 28
 
-    inc r12
+    inc k_idx
     iwt r0, #4
-    from r12
+    from k_idx
     sub r0
     blt @elev_mid_loop
     nop
@@ -4091,33 +4104,32 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ; --------------------------------------------------------------------------
     ; 9. Compile Wedge & Stair Archetypes across Rotations R = 0..3:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #$00FE
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #$00FE
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@compile_universal_archetypes
-    jmp r13
+    iwt r15, #@compile_universal_archetypes
     nop
 :
 
-    iwt r7, #gsu_iso_render_frame + 140
+    iwt ptr, #gsu_iso_render_frame + 140
     iwt r0, #0
     from r0
-    stw (r7)            ; frame::cur_rot = 0
+    stw (ptr)           ; frame::cur_rot = 0
 
 @rot_compile_loop:
     ; Load lattice_ptr from frame + 4
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r14, r0        ; r14 = lattice_ptr
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move lat_ptr, r0
 
     ; Read R from frame + 140
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    move r12, r0        ; r12 = R (0..3)
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    move rot_r, r0      ; R (0..3)
 
     ; Setup corner vertex pointers in frame::v_ptrs (+100..+123):
     ; For corner k in 0..3:
@@ -4125,1261 +4137,1246 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ;   B_k  = lattice_ptr + ik * 4
     ;   E1_k = lattice_ptr + (ik + 8) * 4
     ;   E2_k = lattice_ptr + (ik + 12) * 4
-    iwt r9, #0          ; k = 0..3
+    iwt k_idx, #0       ; k = 0..3
 @corner_setup_loop:
-    from r9
-    add r12
-    move r8, r0
-    iwt r6, #3
-    with r8
-    and r6              ; r8 = ik = (k + R) & 3
+    from k_idx
+    add rot_r
+    move ik_off, r0
+    iwt tmp, #3
+    with ik_off
+    and tmp             ; ik = (k + R) & 3
 
     ; ik * 4:
-    with r8
-    add r8
-    with r8
-    add r8              ; r8 = ik * 4
+    with ik_off
+    add ik_off
+    with ik_off
+    add ik_off          ; ik * 4
 
     ; B_k = lattice_ptr + ik * 4:
-    move r1, r14
-    with r1
-    add r8              ; r1 = &B_k
+    move v0_p, lat_ptr
+    with v0_p
+    add ik_off          ; &B_k
 
     ; E1_k = B_k + 32 (8 * 4):
-    move r2, r1
+    move v1_p, v0_p
     iwt r0, #32
-    with r2
-    add r0              ; r2 = &E1_k
+    with v1_p
+    add r0              ; &E1_k
 
     ; E2_k = B_k + 48 (12 * 4):
-    move r3, r1
+    move v2_p, v0_p
     iwt r0, #48
-    with r3
-    add r0              ; r3 = &E2_k
+    with v2_p
+    add r0              ; &E2_k
 
     ; Store in frame::v_ptrs:
     ; B_k at +100 + k * 2:
-    move r6, r9
-    with r6
-    add r6              ; k * 2
-    iwt r7, #gsu_iso_render_frame + 100
-    with r7
-    add r6
-    from r1
-    stw (r7)            ; &B_k
+    move k_off, k_idx
+    with k_off
+    add k_off           ; k * 2
+    iwt ptr, #gsu_iso_render_frame + 100
+    with ptr
+    add k_off
+    from v0_p
+    stw (ptr)           ; &B_k
 
     ; E1_k at +108 + k * 2:
-    iwt r7, #gsu_iso_render_frame + 108
-    with r7
-    add r6
-    from r2
-    stw (r7)            ; &E1_k
+    iwt ptr, #gsu_iso_render_frame + 108
+    with ptr
+    add k_off
+    from v1_p
+    stw (ptr)           ; &E1_k
 
     ; E2_k at +116 + k * 2:
-    iwt r7, #gsu_iso_render_frame + 116
-    with r7
-    add r6
-    from r3
-    stw (r7)            ; &E2_k
+    iwt ptr, #gsu_iso_render_frame + 116
+    with ptr
+    add k_off
+    from v2_p
+    stw (ptr)           ; &E2_k
 
-    inc r9
+    inc k_idx
     iwt r0, #4
-    from r9
+    from k_idx
     sub r0
     blt @corner_setup_loop
     nop
 
     ; Setup midpoint pointers for PRIM_STAIRS in frame::m_ptrs (+124..+139):
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    move r12, r0
-
     ; mW:
-    move r0, r12
-    iwt r6, #3
+    move r0, rot_r
+    iwt tmp, #3
     with r0
-    add r6
-    iwt r6, #3
+    add tmp
     with r0
-    and r6              ; r0 = mW = (R + 3) & 3
+    and tmp             ; r0 = mW = (R + 3) & 3
     with r0
     add r0
     with r0
     add r0              ; r0 = mW * 4
-    move r8, r0         ; r8 = mW * 4
+    move mw_off, r0
 
     ; mE:
-    move r0, r12
+    move r0, rot_r
     inc r0
-    iwt r6, #3
     with r0
-    and r6              ; r0 = mE = (R + 1) & 3
+    and tmp             ; r0 = mE = (R + 1) & 3
     with r0
     add r0
     with r0
     add r0              ; r0 = mE * 4
-    move r9, r0         ; r9 = mE * 4
+    move me_off, r0
 
     ; MB_W = lattice_ptr + 64 + mW * 4
-    move r1, r14
+    move v0_p, lat_ptr
     iwt r0, #64
-    with r1
+    with v0_p
     add r0
-    with r1
-    add r8
-    iwt r7, #gsu_iso_render_frame + 124
-    from r1
-    stw (r7)            ; MB_W (+124)
+    with v0_p
+    add mw_off
+    iwt ptr, #gsu_iso_render_frame + 124
+    from v0_p
+    stw (ptr)           ; MB_W (+124)
 
     ; MB_E = lattice_ptr + 64 + mE * 4
-    move r1, r14
+    move v0_p, lat_ptr
     iwt r0, #64
-    with r1
+    with v0_p
     add r0
-    with r1
-    add r9
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; MB_E (+126)
+    with v0_p
+    add me_off
+    inc ptr
+    inc ptr
+    from v0_p
+    stw (ptr)           ; MB_E (+126)
 
     ; M1_W = frame + 68 + mW * 4
-    iwt r1, #gsu_iso_render_frame + 68
-    with r1
-    add r8
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; M1_W (+128)
+    iwt v0_p, #gsu_iso_render_frame + 68
+    with v0_p
+    add mw_off
+    inc ptr
+    inc ptr
+    from v0_p
+    stw (ptr)           ; M1_W (+128)
 
     ; M1_E = frame + 68 + mE * 4
-    iwt r1, #gsu_iso_render_frame + 68
-    with r1
-    add r9
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; M1_E (+130)
+    iwt v0_p, #gsu_iso_render_frame + 68
+    with v0_p
+    add me_off
+    inc ptr
+    inc ptr
+    from v0_p
+    stw (ptr)           ; M1_E (+130)
 
     ; M2_W = frame + 84 + mW * 4
-    iwt r1, #gsu_iso_render_frame + 84
-    with r1
-    add r8
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; M2_W (+132)
+    iwt v0_p, #gsu_iso_render_frame + 84
+    with v0_p
+    add mw_off
+    inc ptr
+    inc ptr
+    from v0_p
+    stw (ptr)           ; M2_W (+132)
 
     ; M2_E = frame + 84 + mE * 4
-    iwt r1, #gsu_iso_render_frame + 84
-    with r1
-    add r9
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; M2_E (+134)
+    iwt v0_p, #gsu_iso_render_frame + 84
+    with v0_p
+    add me_off
+    inc ptr
+    inc ptr
+    from v0_p
+    stw (ptr)           ; M2_E (+134)
 
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_STRAIGHT (1h: arch=1) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_STRAIGHT)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_STRAIGHT)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_straight
-    jmp r13
+    iwt r15, #@skip_wedge_straight
     nop
 :
     ; lut index = (1 << 2) | R = 4 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #4
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0         ; r9 = lut byte offset for arch 1
+    move lut_off, r0    ; lut byte offset for arch 1
 
     ; entry_ptr = compile_out_ptr (+64)
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0         ; r8 = entry_ptr
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)            ; cur_entry_ptr = entry_ptr
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)           ; cur_entry_ptr = entry_ptr
 
     ; entry_offset = entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0         ; r2 = entry_offset
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)            ; arch_lut[(1 << 2) | R] = entry_offset
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)           ; arch_lut[(1 << 2) | R] = entry_offset
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Face 1: Top sloped quad: E1_0, E1_1, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0         ; E1_0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0         ; E1_1
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0         ; B_2
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0         ; B_3
-    iwt r5, #UV_MODE_SLOPE
-    iwt r6, #0          ; top_tex
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0       ; E1_0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0       ; E1_1
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0       ; B_2
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0       ; B_3
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Face 2: Back quad: E1_1, E1_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 110
-    ldw (r7)
-    move r1, r0         ; E1_1
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r2, r0         ; E1_0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0         ; B_0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0         ; B_1
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1          ; skirt_tex
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 110
+    ldw (ptr)
+    move v0_p, r0       ; E1_1
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v1_p, r0       ; E1_0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0       ; B_0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0       ; B_1
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Face 3: Left (west-side) cheek tri: E1_0, B_3, B_0
     ;   Wound like every other vertical face (top-near, bottom-far, bottom-near)
     ;   so it survives backface culling when it faces the camera.
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0         ; E1_0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r2, r0         ; B_3
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0         ; B_0
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1          ; skirt_tex
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0       ; E1_0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v1_p, r0       ; B_3
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0       ; B_0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Face 4: Right (east-side) cheek tri: E1_1, B_1, B_2 (same winding as other walls)
-    iwt r7, #gsu_iso_render_frame + 110
-    ldw (r7)
-    move r1, r0         ; E1_1
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0         ; B_1
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0         ; B_2
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1          ; skirt_tex
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 110
+    ldw (ptr)
+    move v0_p, r0       ; E1_1
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0       ; B_1
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0       ; B_2
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count at (entry_ptr):
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_straight:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_STRAIGHT_2H (2h: arch=2) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_STRAIGHT_2H)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_STRAIGHT_2H)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_straight_2h
-    jmp r13
+    iwt r15, #@skip_wedge_straight_2h
     nop
 :
     ; lut index = (2 << 2) | R = 8 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #8
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #8
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Top sloped quad: E2_0, E2_1, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_SLOPE
-    iwt r6, #0
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Back quad: E2_1, E2_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Left (west-side) cheek tri: E2_0, B_3, B_0
     ;   Wound like every other vertical face (top-near, bottom-far, bottom-near)
     ;   so it survives backface culling when it faces the camera.
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0         ; E2_0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r2, r0         ; B_3
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0         ; B_0
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0       ; E2_0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v1_p, r0       ; B_3
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0       ; B_0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Right (east-side) cheek tri: E2_1, B_1, B_2 (same winding as other walls)
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_straight_2h:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_OUTER (1h: arch=3) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_OUTER)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_OUTER)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_outer
-    jmp r13
+    iwt r15, #@skip_wedge_outer
     nop
 :
     ; lut index = (3 << 2) | R = 12 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #12
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #12
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Tri 1 (sloped): E1_0, B_1, B_3
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_SLOPE
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Tri 2 (low base): B_1, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_HORIZONTAL
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Cheek 1: E1_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r2, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_WALL_NS
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v1_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Cheek 2: E1_0, B_3, B_0
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_outer:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_OUTER_2H (2h: arch=4) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_OUTER_2H)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_OUTER_2H)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_outer_2h
-    jmp r13
+    iwt r15, #@skip_wedge_outer_2h
     nop
 :
     ; lut index = (4 << 2) | R = 16 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #16
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #16
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Tri 1 (sloped): E2_0, B_1, B_3
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_SLOPE
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Tri 2 (low base): B_1, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_HORIZONTAL
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Cheek 1: E2_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r2, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_WALL_NS
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v1_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Cheek 2: E2_0, B_3, B_0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_outer_2h:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_INNER (1h: arch=5) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_INNER)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_INNER)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_inner
-    jmp r13
+    iwt r15, #@skip_wedge_inner
     nop
 :
     ; lut index = (5 << 2) | R = 20 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #20
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #20
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Tri 1 (high horizontal): E1_0, E1_1, E1_3
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_HORIZONTAL
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Tri 2 (sloped down): E1_1, B_2, E1_3
-    iwt r7, #gsu_iso_render_frame + 110
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_SLOPE
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 110
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Back wall 1: E1_1, E1_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 110
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 110
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Back wall 2: E1_0, E1_3, B_3, B_0
-    iwt r7, #gsu_iso_render_frame + 108
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 108
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Low-side cheek (south face, corner 3 high -> corner 2 low): E1_3, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r1, r0         ; E1_3
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0         ; B_2
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0         ; B_3
-    iwt r4, #UV_MODE_WALL_NS
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v0_p, r0       ; E1_3
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0       ; B_2
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0       ; B_3
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Low-side cheek (east face, corner 1 high -> corner 2 low): E1_1, B_1, B_2
-    iwt r7, #gsu_iso_render_frame + 110
-    ldw (r7)
-    move r1, r0         ; E1_1
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0         ; B_1
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0         ; B_2
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 110
+    ldw (ptr)
+    move v0_p, r0       ; E1_1
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0       ; B_1
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0       ; B_2
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_inner:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_WEDGE_INNER_2H (2h: arch=6) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_WEDGE_INNER_2H)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_WEDGE_INNER_2H)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_wedge_inner_2h
-    jmp r13
+    iwt r15, #@skip_wedge_inner_2h
     nop
 :
     ; lut index = (6 << 2) | R = 24 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #24
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #24
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Tri 1 (high horizontal): E2_0, E2_1, E2_3
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 122
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_HORIZONTAL
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 122
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Tri 2 (sloped down): E2_1, B_2, E2_3
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 122
-    ldw (r7)
-    move r3, r0
-    iwt r4, #UV_MODE_SLOPE
-    iwt r5, #0
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 122
+    ldw (ptr)
+    move v2_p, r0
+    iwt uv_arg, #UV_MODE_SLOPE
+    ibt tex_arg, #0
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Back wall 1: E2_1, E2_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Back wall 2: E2_0, E2_3, B_3, B_0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 122
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 122
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Low-side cheek (south face, corner 3 high -> corner 2 low): E2_3, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 122
-    ldw (r7)
-    move r1, r0         ; E2_3
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r2, r0         ; B_2
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0         ; B_3
-    iwt r4, #UV_MODE_WALL_NS
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 122
+    ldw (ptr)
+    move v0_p, r0       ; E2_3
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v1_p, r0       ; B_2
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0       ; B_3
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Low-side cheek (east face, corner 1 high -> corner 2 low): E2_1, B_1, B_2
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0         ; E2_1
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0         ; B_1
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0         ; B_2
-    iwt r4, #UV_MODE_WALL_EW
-    iwt r5, #1
-    call gsu_iso_compile_tri_face r1, r2, r3, r4, r5
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0       ; E2_1
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0       ; B_1
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0       ; B_2
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_arg, tex_arg
 
     ; Store trap count
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_wedge_inner_2h:
     ; --------------------------------------------------------------------------
     ; Compile PRIM_STAIRS (arch=7) for rotation R:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_STAIRS)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_STAIRS)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_stairs
-    jmp r13
+    iwt r15, #@skip_stairs
     nop
 :
     ; lut index = (7 << 2) | R = 28 + R
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
-    iwt r6, #28
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
+    iwt tmp, #28
     with r0
-    add r6
+    add tmp
     with r0
     add r0
-    move r9, r0
+    move lut_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #326
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #326
     with r0
-    add r6
+    add tmp
     with r0
-    add r9
-    move r7, r0
-    from r2
-    stw (r7)
+    add lut_off
+    move ptr, r0
+    from entry_off
+    stw (ptr)
 
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Step 1 Lower Tread (+1h): M1_W, M1_E, E1_2, E1_3
-    iwt r7, #gsu_iso_render_frame + 128
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 112
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #0
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 128
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 112
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Riser 1 (0 to +1h): E1_3, E1_2, B_2, B_3
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 112
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 112
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Step 2 Upper Tread (+2h): E2_0, E2_1, M2_E, M2_W
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 134
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 132
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #0
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 134
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 132
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Riser 2 (+1h to +2h): M2_W, M2_E, M1_E, M1_W
-    iwt r7, #gsu_iso_render_frame + 132
-    ldw (r7)
-    move r1, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 130
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 128
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 132
+    ldw (ptr)
+    move v0_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 130
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 128
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Back Wall (0 to +2h): E2_1, E2_0, B_0, B_1
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r3, r0
-    inc r7
-    inc r7
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v2_p, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; West Cheek Lower Quad: M1_W, E1_3, B_3, MB_W
     ;   (full rectangle under the lower tread; a triangle left half of it open)
-    iwt r7, #gsu_iso_render_frame + 128
-    ldw (r7)
-    move r1, r0         ; M1_W
-    iwt r7, #gsu_iso_render_frame + 114
-    ldw (r7)
-    move r2, r0         ; E1_3
-    iwt r7, #gsu_iso_render_frame + 106
-    ldw (r7)
-    move r3, r0         ; B_3
-    iwt r7, #gsu_iso_render_frame + 124
-    ldw (r7)
-    move r4, r0         ; MB_W
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 128
+    ldw (ptr)
+    move v0_p, r0       ; M1_W
+    iwt ptr, #gsu_iso_render_frame + 114
+    ldw (ptr)
+    move v1_p, r0       ; E1_3
+    iwt ptr, #gsu_iso_render_frame + 106
+    ldw (ptr)
+    move v2_p, r0       ; B_3
+    iwt ptr, #gsu_iso_render_frame + 124
+    ldw (ptr)
+    move v3_p, r0       ; MB_W
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; West Cheek Upper Quad: E2_0, M2_W, MB_W, B_0
-    iwt r7, #gsu_iso_render_frame + 116
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 132
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 124
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 100
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 116
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 132
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 124
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 100
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; East Cheek Lower Quad: E1_2, M1_E, MB_E, B_2
-    iwt r7, #gsu_iso_render_frame + 112
-    ldw (r7)
-    move r1, r0         ; E1_2
-    iwt r7, #gsu_iso_render_frame + 130
-    ldw (r7)
-    move r2, r0         ; M1_E
-    iwt r7, #gsu_iso_render_frame + 126
-    ldw (r7)
-    move r3, r0         ; MB_E
-    iwt r7, #gsu_iso_render_frame + 104
-    ldw (r7)
-    move r4, r0         ; B_2
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 112
+    ldw (ptr)
+    move v0_p, r0       ; E1_2
+    iwt ptr, #gsu_iso_render_frame + 130
+    ldw (ptr)
+    move v1_p, r0       ; M1_E
+    iwt ptr, #gsu_iso_render_frame + 126
+    ldw (ptr)
+    move v2_p, r0       ; MB_E
+    iwt ptr, #gsu_iso_render_frame + 104
+    ldw (ptr)
+    move v3_p, r0       ; B_2
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; East Cheek Upper Quad: E2_1, B_1, MB_E, M2_E
-    iwt r7, #gsu_iso_render_frame + 118
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 102
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 126
-    ldw (r7)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + 134
-    ldw (r7)
-    move r4, r0
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt ptr, #gsu_iso_render_frame + 118
+    ldw (ptr)
+    move v0_p, r0
+    iwt ptr, #gsu_iso_render_frame + 102
+    ldw (ptr)
+    move v1_p, r0
+    iwt ptr, #gsu_iso_render_frame + 126
+    ldw (ptr)
+    move v2_p, r0
+    iwt ptr, #gsu_iso_render_frame + 134
+    ldw (ptr)
+    move v3_p, r0
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Store trap count for PRIM_STAIRS:
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    ldw (r7)
-    move r7, r0
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    ldw (ptr)
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_stairs:
     ; Next rotation R = R + 1
-    iwt r7, #gsu_iso_render_frame + 140
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + 140
+    ldw (ptr)
     inc r0
     from r0
-    stw (r7)
-    iwt r6, #4
+    stw (ptr)
+    iwt tmp, #4
     from r0
-    sub r6
+    sub tmp
     blt @rot_loop_cont
     nop
-    iwt r13, #@compile_universal_archetypes
-    jmp r13
+    iwt r15, #@compile_universal_archetypes
     nop
 @rot_loop_cont:
-    iwt r13, #@rot_compile_loop
-    jmp r13
+    iwt r15, #@rot_compile_loop
     nop
 
 @compile_universal_archetypes:
@@ -5387,651 +5384,647 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     ; ==========================================================================
     ; 10. Compile PRIM_LIQUID_SHALLOW (arch=8):
     ; ==========================================================================
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_LIQUID_SHALLOW)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_LIQUID_SHALLOW)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_liquid_shallow
-    jmp r13
+    iwt r15, #@skip_liquid_shallow
     nop
 :
     ; entry_ptr = compile_out_ptr (+64)
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0         ; r8 = entry_ptr
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)            ; cur_entry_ptr = entry_ptr
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)           ; cur_entry_ptr = entry_ptr
 
     ; entry_offset = entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0         ; r2 = entry_offset
+    move entry_off, r0
 
     ; Store entry_offset in arch_lut for all 4 rotations (A=8: 8 * 4 * 2 = 64)
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 8 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 8 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    from r2
-    stw (r7)            ; rot 0
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 1
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 2
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 3
+    add tmp
+    move ptr, r0
+    from entry_off
+    stw (ptr)           ; rot 0
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 1
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 2
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 3
 
     ; Reserve word for trap_count:
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
     ; Reset arch_trap_count = 0
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Submerged Riverbed Quad at y=0 (C0, C1, C2, C3, uv_mode=0, tex_id=1 [skirt_tex_id])
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r1, r0         ; C0 (lattice_ptr + 0)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move v0_p, r0       ; C0 (lattice_ptr + 0)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r2, r0         ; C1 (lattice_ptr + 4)
+    move v1_p, r0       ; C1 (lattice_ptr + 4)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r3, r0         ; C2 (lattice_ptr + 8)
+    move v2_p, r0       ; C2 (lattice_ptr + 8)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r4, r0         ; C3 (lattice_ptr + 12)
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #1          ; skirt_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    move v3_p, r0       ; C3 (lattice_ptr + 12)
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Translucent Water Surface Quad at +1h (ELEV1_C0..C3, uv_mode=0, tex_id=0 [top_tex_id])
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #32         ; LATTICE_ELEV1_C0 = 8 * 4 = 32
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt tmp, #32        ; LATTICE_ELEV1_C0 = 8 * 4 = 32
     with r0
-    add r6
-    move r1, r0         ; ELEV1_C0
+    add tmp
+    move v0_p, r0       ; ELEV1_C0
     inc r0
     inc r0
     inc r0
     inc r0
-    move r2, r0         ; ELEV1_C1
+    move v1_p, r0       ; ELEV1_C1
     inc r0
     inc r0
     inc r0
     inc r0
-    move r3, r0         ; ELEV1_C2
+    move v2_p, r0       ; ELEV1_C2
     inc r0
     inc r0
     inc r0
     inc r0
-    move r4, r0         ; ELEV1_C3
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #0          ; top_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    move v3_p, r0       ; ELEV1_C3
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Store trap count for PRIM_LIQUID_SHALLOW:
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0         ; r1 = trap_count
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 8 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 8 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)
-    move r2, r0         ; r2 = entry_offset
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
+    add tmp
+    move ptr, r0
+    ldw (ptr)
+    move entry_off, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
     with r0
-    add r2
-    move r7, r0
-    from r1
-    stw (r7)            ; store trap count at entry_ptr
+    add entry_off
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)           ; store trap count at entry_ptr
 
 @skip_liquid_shallow:
     ; ==========================================================================
     ; 11. Compile PRIM_LIQUID_DEEP (arch=9):
     ; ==========================================================================
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_LIQUID_DEEP)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_LIQUID_DEEP)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_liquid_deep
-    jmp r13
+    iwt r15, #@skip_liquid_deep
     nop
 :
     ; entry_ptr = compile_out_ptr (+64)
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0         ; r8 = entry_ptr
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)            ; cur_entry_ptr = entry_ptr
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)           ; cur_entry_ptr = entry_ptr
 
     ; entry_offset = entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0         ; r2 = entry_offset
+    move entry_off, r0
 
     ; Store entry_offset in arch_lut for all 4 rotations (A=9: 9 * 4 * 2 = 72)
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 9 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 9 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    from r2
-    stw (r7)            ; rot 0
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 1
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 2
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 3
+    add tmp
+    move ptr, r0
+    from entry_off
+    stw (ptr)           ; rot 0
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 1
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 2
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 3
 
     ; Reserve word for trap_count:
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
     ; Reset arch_trap_count = 0
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Submerged Riverbed Quad at y=0 (C0, C1, C2, C3, uv_mode=0, tex_id=1 [skirt_tex_id])
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r1, r0         ; C0 (lattice_ptr + 0)
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move v0_p, r0       ; C0 (lattice_ptr + 0)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r2, r0         ; C1 (lattice_ptr + 4)
+    move v1_p, r0       ; C1 (lattice_ptr + 4)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r3, r0         ; C2 (lattice_ptr + 8)
+    move v2_p, r0       ; C2 (lattice_ptr + 8)
     inc r0
     inc r0
     inc r0
     inc r0
-    move r4, r0         ; C3 (lattice_ptr + 12)
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #1          ; skirt_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    move v3_p, r0       ; C3 (lattice_ptr + 12)
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Translucent Water Surface Quad at +2h (ELEV2_C0..C3, uv_mode=0, tex_id=0 [top_tex_id])
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #48         ; LATTICE_ELEV2_C0 = 12 * 4 = 48
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt tmp, #48        ; LATTICE_ELEV2_C0 = 12 * 4 = 48
     with r0
-    add r6
-    move r1, r0         ; ELEV2_C0
+    add tmp
+    move v0_p, r0       ; ELEV2_C0
     inc r0
     inc r0
     inc r0
     inc r0
-    move r2, r0         ; ELEV2_C1
+    move v1_p, r0       ; ELEV2_C1
     inc r0
     inc r0
     inc r0
     inc r0
-    move r3, r0         ; ELEV2_C2
+    move v2_p, r0       ; ELEV2_C2
     inc r0
     inc r0
     inc r0
     inc r0
-    move r4, r0         ; ELEV2_C3
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #0          ; top_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    move v3_p, r0       ; ELEV2_C3
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Store trap count for PRIM_LIQUID_DEEP:
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 9 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 9 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
+    add tmp
+    move ptr, r0
+    ldw (ptr)
+    move entry_off, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
     with r0
-    add r2
-    move r7, r0
-    from r1
-    stw (r7)
+    add entry_off
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_liquid_deep:
     ; ==========================================================================
     ; 12. Compile PRIM_PILLAR (arch=10):
     ; ==========================================================================
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_PILLAR)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_PILLAR)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_pillar
-    jmp r13
+    iwt r15, #@skip_pillar
     nop
 :
     ; entry_ptr = compile_out_ptr (+64)
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
     ; entry_offset = entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; Store entry_offset in arch_lut for all 4 rotations (A=10: 10 * 4 * 2 = 80)
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 10 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 10 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    from r2
-    stw (r7)            ; rot 0
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 1
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 2
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 3
+    add tmp
+    move ptr, r0
+    from entry_off
+    stw (ptr)           ; rot 0
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 1
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 2
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 3
 
     ; Reserve word for trap_count:
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
     ; Reset arch_trap_count = 0
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; 2. Camera-Facing NS Column Wall:
     ; P0 = lat + 80 (20*4), P1 = +84, P2 = +88, P3 = +92
     ; T0 = lat + 96 (24*4), T1 = +100, T2 = +104, T3 = +108
     ; Read cos_yaw from cam_ptr (frame + 0) + 4
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
+    iwt tmp, #4
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)            ; r0 = cos_yaw
+    add tmp
+    move ptr, r0
+    ldw (ptr)           ; r0 = cos_yaw
     with r0
     add #0
     blt @pillar_wall_north
     nop
 
     ; South Wall: T3(108), T2(104), P2(88), P3(92)
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r14, r0
-    iwt r6, #108
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move lat_ptr, r0
+    iwt tmp, #108
     with r0
-    add r6
-    move r1, r0         ; T3
-    move r0, r14
-    iwt r6, #104
+    add tmp
+    move v0_p, r0       ; T3
+    move r0, lat_ptr
+    iwt tmp, #104
     with r0
-    add r6
-    move r2, r0         ; T2
-    move r0, r14
-    iwt r6, #88
+    add tmp
+    move v1_p, r0       ; T2
+    move r0, lat_ptr
+    iwt tmp, #88
     with r0
-    add r6
-    move r3, r0         ; P2
-    move r0, r14
-    iwt r6, #92
+    add tmp
+    move v2_p, r0       ; P2
+    move r0, lat_ptr
+    iwt tmp, #92
     with r0
-    add r6
-    move r4, r0         ; P3
+    add tmp
+    move v3_p, r0       ; P3
     bra @pillar_ns_wall_done
     nop
 
 @pillar_wall_north:
     ; North Wall: T1(100), T0(96), P0(80), P1(84)
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r14, r0
-    iwt r6, #100
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move lat_ptr, r0
+    iwt tmp, #100
     with r0
-    add r6
-    move r1, r0         ; T1
-    move r0, r14
-    iwt r6, #96
+    add tmp
+    move v0_p, r0       ; T1
+    move r0, lat_ptr
+    iwt tmp, #96
     with r0
-    add r6
-    move r2, r0         ; T0
-    move r0, r14
-    iwt r6, #80
+    add tmp
+    move v1_p, r0       ; T0
+    move r0, lat_ptr
+    iwt tmp, #80
     with r0
-    add r6
-    move r3, r0         ; P0
-    move r0, r14
-    iwt r6, #84
+    add tmp
+    move v2_p, r0       ; P0
+    move r0, lat_ptr
+    iwt tmp, #84
     with r0
-    add r6
-    move r4, r0         ; P1
+    add tmp
+    move v3_p, r0       ; P1
 
 @pillar_ns_wall_done:
-    iwt r5, #UV_MODE_WALL_NS
-    iwt r6, #1          ; skirt_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt uv_arg, #UV_MODE_WALL_NS
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; 3. Camera-Facing EW Column Wall:
     ; Read sin_yaw from cam_ptr (frame + 0) + 2
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; r0 = sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; r0 = sin_yaw
     with r0
     add #0
     blt @pillar_wall_west
     nop
 
     ; East Wall: T2(104), T1(100), P1(84), P2(88)
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r14, r0
-    iwt r6, #104
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move lat_ptr, r0
+    iwt tmp, #104
     with r0
-    add r6
-    move r1, r0         ; T2
-    move r0, r14
-    iwt r6, #100
+    add tmp
+    move v0_p, r0       ; T2
+    move r0, lat_ptr
+    iwt tmp, #100
     with r0
-    add r6
-    move r2, r0         ; T1
-    move r0, r14
-    iwt r6, #84
+    add tmp
+    move v1_p, r0       ; T1
+    move r0, lat_ptr
+    iwt tmp, #84
     with r0
-    add r6
-    move r3, r0         ; P1
-    move r0, r14
-    iwt r6, #88
+    add tmp
+    move v2_p, r0       ; P1
+    move r0, lat_ptr
+    iwt tmp, #88
     with r0
-    add r6
-    move r4, r0         ; P2
+    add tmp
+    move v3_p, r0       ; P2
     bra @pillar_ew_wall_done
     nop
 
 @pillar_wall_west:
     ; West Wall: T0(96), T3(108), P3(92), P0(80)
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    move r14, r0
-    iwt r6, #96
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    move lat_ptr, r0
+    iwt tmp, #96
     with r0
-    add r6
-    move r1, r0         ; T0
-    move r0, r14
-    iwt r6, #108
+    add tmp
+    move v0_p, r0       ; T0
+    move r0, lat_ptr
+    iwt tmp, #108
     with r0
-    add r6
-    move r2, r0         ; T3
-    move r0, r14
-    iwt r6, #92
+    add tmp
+    move v1_p, r0       ; T3
+    move r0, lat_ptr
+    iwt tmp, #92
     with r0
-    add r6
-    move r3, r0         ; P3
-    move r0, r14
-    iwt r6, #80
+    add tmp
+    move v2_p, r0       ; P3
+    move r0, lat_ptr
+    iwt tmp, #80
     with r0
-    add r6
-    move r4, r0         ; P0
+    add tmp
+    move v3_p, r0       ; P0
 
 @pillar_ew_wall_done:
-    iwt r5, #UV_MODE_WALL_EW
-    iwt r6, #1          ; skirt_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    iwt uv_arg, #UV_MODE_WALL_EW
+    ibt tex_arg, #1
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; 4. Column Top Cap (16x16) at +2h: T0(96), T1(100), T2(104), T3(108)
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #96
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt tmp, #96
     with r0
-    add r6
-    move r1, r0         ; T0
+    add tmp
+    move v0_p, r0       ; T0
     inc r0
     inc r0
     inc r0
     inc r0
-    move r2, r0         ; T1
+    move v1_p, r0       ; T1
     inc r0
     inc r0
     inc r0
     inc r0
-    move r3, r0         ; T2
+    move v2_p, r0       ; T2
     inc r0
     inc r0
     inc r0
     inc r0
-    move r4, r0         ; T3
-    iwt r5, #UV_MODE_HORIZONTAL
-    iwt r6, #0          ; top_tex_id
-    call gsu_iso_compile_quad_face r1, r2, r3, r4, r5, r6
+    move v3_p, r0       ; T3
+    iwt uv_arg, #UV_MODE_HORIZONTAL
+    ibt tex_arg, #0
+    call gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg
 
     ; Store trap count for PRIM_PILLAR:
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 10 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 10 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
+    add tmp
+    move ptr, r0
+    ldw (ptr)
+    move entry_off, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
     with r0
-    add r2
-    move r7, r0
-    from r1
-    stw (r7)
+    add entry_off
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_pillar:
     ; ==========================================================================
     ; 13. Compile PRIM_FOLIAGE_CROSS (arch=11):
     ; ==========================================================================
-    iwt r7, #gsu_iso_effective_arch_mask
-    ldw (r7)
-    iwt r6, #(1 << PRIM_FOLIAGE_CROSS)
+    iwt ptr, #gsu_iso_effective_arch_mask
+    ldw (ptr)
+    iwt tmp, #(1 << PRIM_FOLIAGE_CROSS)
     from r0
-    and r6
+    and tmp
     bne :+
     nop
-    iwt r13, #@skip_foliage_cross
-    jmp r13
+    iwt r15, #@skip_foliage_cross
     nop
 :
     ; Precompute Center points K_bot and K_top:
     ; K_bot.x = MN.x + MW.x
     ; K_bot.y = MN.y + MW.y
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #64
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt tmp, #64
     with r0
-    add r6
-    move r8, r0         ; &MN
-    ldw (r8)            ; MN.x
-    move r1, r0
-    inc r8
-    inc r8
-    ldw (r8)            ; MN.y
-    move r2, r0
+    add tmp
+    move src_ptr, r0    ; &MN
+    ldw (src_ptr)       ; MN.x
+    move kx, r0
+    inc src_ptr
+    inc src_ptr
+    ldw (src_ptr)       ; MN.y
+    move ky, r0
 
-    iwt r7, #gsu_iso_render_frame + 4
-    ldw (r7)
-    iwt r6, #76
+    iwt ptr, #gsu_iso_render_frame + 4
+    ldw (ptr)
+    iwt tmp, #76
     with r0
-    add r6
-    move r8, r0         ; &MW
-    ldw (r8)            ; MW.x
-    with r1
-    add r0              ; r1 = K_bot.x = MN.x + MW.x
-    inc r8
-    inc r8
-    ldw (r8)            ; MW.y
-    with r2
-    add r0              ; r2 = K_bot.y = MN.y + MW.y
+    add tmp
+    move src_ptr, r0    ; &MW
+    ldw (src_ptr)       ; MW.x
+    with kx
+    add r0              ; K_bot.x = MN.x + MW.x
+    inc src_ptr
+    inc src_ptr
+    ldw (src_ptr)       ; MW.y
+    with ky
+    add r0              ; K_bot.y = MN.y + MW.y
 
     ; Store K_bot at frame + 144
-    iwt r7, #gsu_iso_render_frame + 144
-    from r1
-    stw (r7)            ; K_bot.x
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; K_bot.y
+    iwt ptr, #gsu_iso_render_frame + 144
+    from kx
+    stw (ptr)           ; K_bot.x
+    inc ptr
+    inc ptr
+    from ky
+    stw (ptr)           ; K_bot.y
 
     ; Store K_top at frame + 148: (K_bot.x, K_bot.y - 28)
-    inc r7
-    inc r7
-    from r1
-    stw (r7)            ; K_top.x
-    inc r7
-    inc r7
-    move r0, r2
-    iwt r6, #28
+    inc ptr
+    inc ptr
+    from kx
+    stw (ptr)           ; K_top.x
+    inc ptr
+    inc ptr
+    move r0, ky
+    iwt tmp, #28
     with r0
-    sub r6
+    sub tmp
     from r0
-    stw (r7)            ; K_top.y
+    stw (ptr)           ; K_top.y
 
     ; entry_ptr = compile_out_ptr (+64)
-    iwt r7, #gsu_iso_render_frame + 64
-    ldw (r7)
-    move r8, r0
-    iwt r7, #gsu_iso_render_frame + 152
-    from r8
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + 64
+    ldw (ptr)
+    move entry_p, r0
+    iwt ptr, #gsu_iso_render_frame + 152
+    from entry_p
+    stw (ptr)
 
     ; entry_offset = entry_ptr - arch_traps_ptr
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    from r8
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    from entry_p
     sub r0
-    move r2, r0
+    move entry_off, r0
 
     ; Store entry_offset in arch_lut for all 4 rotations (A=11: 11 * 4 * 2 = 88)
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 11 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 11 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    from r2
-    stw (r7)            ; rot 0
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 1
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 2
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; rot 3
+    add tmp
+    move ptr, r0
+    from entry_off
+    stw (ptr)           ; rot 0
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 1
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 2
+    inc ptr
+    inc ptr
+    from entry_off
+    stw (ptr)           ; rot 3
 
     ; Reserve word for trap_count:
-    inc r8
-    inc r8
-    iwt r7, #gsu_iso_render_frame + 64
-    from r8
-    stw (r7)
+    inc entry_p
+    inc entry_p
+    iwt ptr, #gsu_iso_render_frame + 64
+    from entry_p
+    stw (ptr)
 
     ; Reset arch_trap_count = 0
-    iwt r7, #gsu_iso_render_frame + 66
+    iwt ptr, #gsu_iso_render_frame + 66
     iwt r0, #0
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; 2. Emit 4 fins in Yaw-Quadrant Back-to-Front order:
     ; (The 2 receding fins first, then the 2 camera-facing fins)
     ; Step A: Receding NS fin (Fin_N if cos_yaw >= 0, else Fin_S)
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
+    iwt tmp, #4
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    add tmp
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @foliage_fin_step_a_alt
@@ -6044,12 +6037,12 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
 @foliage_fin_step_a_done:
 
     ; Step B: Receding EW fin (Fin_W if sin_yaw >= 0, else Fin_E)
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @foliage_fin_step_b_alt
@@ -6062,13 +6055,13 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
 @foliage_fin_step_b_done:
 
     ; Step C: Camera-facing NS fin (Fin_S if cos_yaw >= 0, else Fin_N)
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
-    iwt r6, #4
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
+    iwt tmp, #4
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)            ; cos_yaw
+    add tmp
+    move ptr, r0
+    ldw (ptr)           ; cos_yaw
     with r0
     add #0
     blt @foliage_fin_step_c_alt
@@ -6081,12 +6074,12 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
 @foliage_fin_step_c_done:
 
     ; Step D: Camera-facing EW fin (Fin_E if sin_yaw >= 0, else Fin_W)
-    iwt r7, #gsu_iso_render_frame
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame
+    ldw (ptr)
     inc r0
     inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
+    move ptr, r0
+    ldw (ptr)           ; sin_yaw
     with r0
     add #0
     blt @foliage_fin_step_d_alt
@@ -6099,24 +6092,24 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
 @foliage_fin_step_d_done:
 
     ; Store trap count for PRIM_FOLIAGE_CROSS:
-    iwt r7, #gsu_iso_render_frame + 66
-    ldw (r7)
-    move r1, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
-    iwt r6, #(arch_traps_table::arch_lut + 11 * 4 * 2)
+    iwt ptr, #gsu_iso_render_frame + 66
+    ldw (ptr)
+    move trap_cnt, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
+    iwt tmp, #(arch_traps_table::arch_lut + 11 * 4 * 2)
     with r0
-    add r6
-    move r7, r0
-    ldw (r7)
-    move r2, r0
-    iwt r7, #gsu_iso_render_frame + 6
-    ldw (r7)
+    add tmp
+    move ptr, r0
+    ldw (ptr)
+    move entry_off, r0
+    iwt ptr, #gsu_iso_render_frame + 6
+    ldw (ptr)
     with r0
-    add r2
-    move r7, r0
-    from r1
-    stw (r7)
+    add entry_off
+    move ptr, r0
+    from trap_cnt
+    stw (ptr)
 
 @skip_foliage_cross:
     ; Compile 8 canonical Edge Panel templates into arch_buf:
@@ -6128,7 +6121,7 @@ function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_
     romb
 
     ; Return 1 (recompiled)
-    iwt r3, #1
+    iwt recompiled_flag, #1
     return
 endfunction
 
@@ -6145,128 +6138,127 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_prebake_map map_ptr
-    register map_ptr = r1
+    register map_ptr = r1, cell_ptr = r14, ret_pc = r12
+    register cols, rows, active_mask, j_idx, i_idx
+    register ptr, cell_solid_h, j_nb, i_nb, drop_lo
 
     ; cols = ldb(map_ptr + 0)
-    move r7, map_ptr
-    ldb (r7)
+    move ptr, map_ptr
+    ldb (ptr)
     lob
-    move r2, r0         ; r2 = cols
+    move cols, r0
 
     ; rows = ldb(map_ptr + 1)
-    inc r7
-    ldb (r7)
+    inc ptr
+    ldb (ptr)
     lob
-    move r3, r0         ; r3 = rows
+    move rows, r0
 
     ; active_mask = 1 (PRIM_FLAT is always active)
-    iwt r4, #1          ; r4 = active_mask
+    iwt active_mask, #1
 
     ; cell_ptr = map_ptr + 8
-    move r14, map_ptr
+    move cell_ptr, map_ptr
     iwt r0, #8
-    with r14
-    add r0              ; r14 = current cell_ptr
+    with cell_ptr
+    add r0
 
     ; Outer loop: j = 0..rows-1
-    iwt r5, #0          ; r5 = j
+    iwt j_idx, #0
 @j_loop:
     ; Inner loop: i = 0..cols-1
-    iwt r6, #0          ; r6 = i
+    iwt i_idx, #0
 @i_loop:
     ; Read cell base_height (cell_ptr + 0)
-    move r7, r14
-    ldb (r7)
+    move ptr, cell_ptr
+    ldb (ptr)
     lob
-    move r8, r0         ; r8 = base_height
+    move cell_solid_h, r0   ; base_height
 
     ; Read cell archetype_id (cell_ptr + 1)
-    inc r7
-    ldb (r7)
+    inc ptr
+    ldb (ptr)
     lob
-    iwt r7, #$001F
+    iwt j_nb, #$001F
     with r0
-    and r7
-    move r7, r0         ; r7 = arch (0..31)
+    and j_nb
+    move j_nb, r0           ; arch (0..31)
 
     ; Accumulate into active_mask: active_mask |= (1 << arch)
-    iwt r11, #1
-    from r7
+    iwt ptr, #1
+    from j_nb
     sub #0
     beq @shift_done
     nop
-    move r0, r7
+    move r0, j_nb
 @shift_loop:
-    with r11
-    add r11
+    with ptr
+    add ptr
     dec r0
     bne @shift_loop
     nop
 @shift_done:
-    with r4
-    or r11              ; r4 = active_mask |= (1 << arch)
+    with active_mask
+    or ptr                  ; active_mask |= (1 << arch)
 
-    ; cell_solid_h: if arch == PRIM_LIQUID_SHALLOW or PRIM_LIQUID_DEEP -> 0, else base_height (r8)
-    move r9, r8         ; r9 = cell_solid_h
+    ; cell_solid_h: if arch == PRIM_LIQUID_SHALLOW or PRIM_LIQUID_DEEP -> 0, else base_height
     iwt r0, #PRIM_LIQUID_SHALLOW
-    from r7
+    from j_nb
     cmp r0
     beq @cell_is_liquid
     nop
     iwt r0, #PRIM_LIQUID_DEEP
-    from r7
+    from j_nb
     cmp r0
     bne @cell_not_liquid
     nop
 @cell_is_liquid:
-    iwt r9, #0
+    iwt cell_solid_h, #0
 @cell_not_liquid:
 
     ; 1. South neighbor (j + 1, i): drop_s
-    move r7, r5
-    inc r7              ; j_nb = j + 1
-    move r8, r6         ; i_nb = i
-    iwt r12, #@ret_s
-    iwt r11, #@get_nb_height
-    jmp r11
+    move j_nb, j_idx
+    inc j_nb                ; j_nb = j + 1
+    move i_nb, i_idx        ; i_nb = i
+    iwt ret_pc, #@ret_s
+    iwt r15, #@get_nb_height
     nop
 @ret_s:
-    from r9
-    sub r0              ; cell_solid_h - nb_h
+    from cell_solid_h
+    sub r0                  ; cell_solid_h - nb_h
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #15
-    from r7
+    iwt ptr, #15
+    from ptr
     cmp r0
     bge :+
     nop
-    move r0, r7
+    move r0, ptr
 :
-    move r13, r0        ; r13 = drop_s (0..15)
+    move drop_lo, r0        ; drop_s (0..15)
 
     ; 2. North neighbor (j - 1, i): drop_n
-    move r7, r5
-    dec r7              ; j_nb = j - 1
-    move r8, r6         ; i_nb = i
-    iwt r12, #@ret_n
-    iwt r11, #@get_nb_height
-    jmp r11
+    move j_nb, j_idx
+    dec j_nb                ; j_nb = j - 1
+    move i_nb, i_idx        ; i_nb = i
+    iwt ret_pc, #@ret_n
+    iwt r15, #@get_nb_height
     nop
 @ret_n:
-    from r9
-    sub r0              ; cell_solid_h - nb_h
+    from cell_solid_h
+    sub r0                  ; cell_solid_h - nb_h
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #15
-    from r7
+    iwt ptr, #15
+    from ptr
     cmp r0
     bge :+
     nop
-    move r0, r7
+    move r0, ptr
 :
     ; pack drop_ns = drop_s | (drop_n << 4)
     with r0
@@ -6276,60 +6268,58 @@ function gsu_iso_prebake_map map_ptr
     with r0
     add r0
     with r0
-    add r0              ; drop_n << 4
+    add r0                  ; drop_n << 4
     with r0
-    or r13              ; r0 = drop_s | (drop_n << 4)
-    from r14
-    to r7
+    or drop_lo              ; r0 = drop_s | (drop_n << 4)
+    from cell_ptr
+    to ptr
     add #6
     from r0
-    stb (r7)            ; cell_ptr + 6 = drop_ns
+    stb (ptr)               ; cell_ptr + 6 = drop_ns
 
     ; 3. East neighbor (j, i + 1): drop_e
-    move r7, r5         ; j_nb = j
-    move r8, r6
-    inc r8              ; i_nb = i + 1
-    iwt r12, #@ret_e
-    iwt r11, #@get_nb_height
-    jmp r11
+    move j_nb, j_idx        ; j_nb = j
+    move i_nb, i_idx
+    inc i_nb                ; i_nb = i + 1
+    iwt ret_pc, #@ret_e
+    iwt r15, #@get_nb_height
     nop
 @ret_e:
-    from r9
-    sub r0              ; cell_solid_h - nb_h
+    from cell_solid_h
+    sub r0                  ; cell_solid_h - nb_h
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #15
-    from r7
+    iwt ptr, #15
+    from ptr
     cmp r0
     bge :+
     nop
-    move r0, r7
+    move r0, ptr
 :
-    move r13, r0        ; r13 = drop_e (0..15)
+    move drop_lo, r0        ; drop_e (0..15)
 
     ; 4. West neighbor (j, i - 1): drop_w
-    move r7, r5         ; j_nb = j
-    move r8, r6
-    dec r8              ; i_nb = i - 1
-    iwt r12, #@ret_w
-    iwt r11, #@get_nb_height
-    jmp r11
+    move j_nb, j_idx        ; j_nb = j
+    move i_nb, i_idx
+    dec i_nb                ; i_nb = i - 1
+    iwt ret_pc, #@ret_w
+    iwt r15, #@get_nb_height
     nop
 @ret_w:
-    from r9
-    sub r0              ; cell_solid_h - nb_h
+    from cell_solid_h
+    sub r0                  ; cell_solid_h - nb_h
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #15
-    from r7
+    iwt ptr, #15
+    from ptr
     cmp r0
     bge :+
     nop
-    move r0, r7
+    move r0, ptr
 :
     ; pack drop_ew = drop_e | (drop_w << 4)
     with r0
@@ -6339,122 +6329,120 @@ function gsu_iso_prebake_map map_ptr
     with r0
     add r0
     with r0
-    add r0              ; drop_w << 4
+    add r0                  ; drop_w << 4
     with r0
-    or r13              ; r0 = drop_e | (drop_w << 4)
-    from r14
-    to r7
+    or drop_lo              ; r0 = drop_e | (drop_w << 4)
+    from cell_ptr
+    to ptr
     add #7
     from r0
-    stb (r7)            ; cell_ptr + 7 = drop_ew
+    stb (ptr)               ; cell_ptr + 7 = drop_ew
 
     ; Advance cell_ptr += 8
     iwt r0, #8
-    with r14
+    with cell_ptr
     add r0
 
     ; Advance i:
-    inc r6
-    from r6
-    cmp r2              ; i < cols?
+    inc i_idx
+    from i_idx
+    cmp cols                ; i < cols?
     bge :+
     nop
-    iwt r11, #@i_loop
-    jmp r11
+    iwt r15, #@i_loop
     nop
 :
 
     ; Advance j:
-    inc r5
-    from r5
-    cmp r3              ; j < rows?
+    inc j_idx
+    from j_idx
+    cmp rows                ; j < rows?
     bge :+
     nop
-    iwt r11, #@j_loop
-    jmp r11
+    iwt r15, #@j_loop
     nop
 :
 
     ; Store accumulated active_mask into gsu_iso_active_arch_mask:
-    iwt r7, #gsu_iso_active_arch_mask
-    from r4
-    stw (r7)
+    iwt ptr, #gsu_iso_active_arch_mask
+    from active_mask
+    stw (ptr)
 
     ; Mark map as pre-baked: store $BACE in map_header::reserved (map_ptr + 6)
     from map_ptr
-    to r7
+    to ptr
     add #6
     iwt r0, #$BACE
-    stw (r7)
+    stw (ptr)
 
     return
 
-; Internal helper: reads neighbor surface elevation at (r8=i_nb, r7=j_nb)
-; Returns surface height in r0 (0 if OOB). Returns via jmp r12.
+; Internal helper: reads neighbor surface elevation at (i_nb, j_nb)
+; Returns surface height in r0 (0 if OOB). Returns via jmp ret_pc.
 @get_nb_height:
-    from r7
+    from j_nb
     add #0
     bmi @nb_oob
     nop
-    from r7
-    cmp r3              ; j_nb >= rows?
+    from j_nb
+    cmp rows                ; j_nb >= rows?
     bge @nb_oob
     nop
-    from r8
+    from i_nb
     add #0
     bmi @nb_oob
     nop
-    from r8
-    cmp r2              ; i_nb >= cols?
+    from i_nb
+    cmp cols                ; i_nb >= cols?
     bge @nb_oob
     nop
 
     ; in bounds: offset = (j_nb * cols + i_nb) * 8
-    from r7
-    mult r2             ; r0 = j_nb * cols
-    add r8              ; + i_nb
+    from j_nb
+    mult cols               ; r0 = j_nb * cols
+    add i_nb                ; + i_nb
     add r0
     add r0
-    add r0              ; * 8
-    move r11, map_ptr
-    with r11
-    add #8              ; skip header
-    with r11
-    add r0              ; r11 = nb cell_ptr
+    add r0                  ; * 8
+    move ptr, map_ptr
+    with ptr
+    add #8                  ; skip header
+    with ptr
+    add r0                  ; nb cell_ptr
 
-    ldb (r11)           ; nb base_height
+    ldb (ptr)               ; nb base_height
     lob
-    move r8, r0         ; r8 = nb base_height
-    inc r11
-    ldb (r11)           ; nb arch
+    move i_nb, r0           ; nb base_height
+    inc ptr
+    ldb (ptr)               ; nb arch
     lob
-    iwt r11, #$001F
+    iwt ptr, #$001F
     with r0
-    and r11             ; r0 = nb arch
-    iwt r11, #PRIM_LIQUID_SHALLOW
+    and ptr                 ; r0 = nb arch
+    iwt ptr, #PRIM_LIQUID_SHALLOW
     from r0
-    cmp r11
+    cmp ptr
     bne :+
     nop
-    inc r8              ; shallow liquid surface = base_height + 1
+    inc i_nb                ; shallow liquid surface = base_height + 1
     bra @nb_ret
     nop
 :
-    iwt r11, #PRIM_LIQUID_DEEP
+    iwt ptr, #PRIM_LIQUID_DEEP
     from r0
-    cmp r11
+    cmp ptr
     bne @nb_ret
     nop
-    inc r8
-    inc r8              ; deep liquid surface = base_height + 2
+    inc i_nb
+    inc i_nb                ; deep liquid surface = base_height + 2
 @nb_ret:
-    move r0, r8
-    jmp r12
+    move r0, i_nb
+    jmp ret_pc
     nop
 
 @nb_oob:
     iwt r0, #0
-    jmp r12
+    jmp ret_pc
     nop
 endfunction
 
@@ -6468,58 +6456,59 @@ endfunction
 ; ==============================================================================
 function gsu_iso_stamp_edge_panel edge_idx
     register edge_idx = r1
+    register ptr, is_2h, panel_off, entry_off, trap_cnt, trap_ptr
+    register u_off, v_off, shift_tmp
 
     ; Determine is_2h (0 for 1h, 1 for 2h):
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_flags
-    ldw (r7)
-    iwt r2, #PANEL_TALL_2H
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    ldw (ptr)
+    iwt is_2h, #PANEL_TALL_2H
     with r0
-    and r2
+    and is_2h
     beq :+
     nop
-    iwt r2, #1          ; is_2h = 1
+    iwt is_2h, #1           ; is_2h = 1
     bra :++
     nop
 :
-    iwt r2, #0          ; is_2h = 0
+    iwt is_2h, #0           ; is_2h = 0
 :
 
     ; panel_idx = (edge_idx << 1) | is_2h
     from edge_idx
-    to r8
-    add edge_idx        ; edge_idx << 1
-    with r8
-    or r2               ; panel_idx (0..7)
-    with r8
-    add r8              ; byte offset in panel_lut (panel_idx * 2)
+    to panel_off
+    add edge_idx            ; edge_idx << 1
+    with panel_off
+    or is_2h                ; panel_idx (0..7)
+    with panel_off
+    add panel_off           ; byte offset in panel_lut (panel_idx * 2)
 
     ; Read entry_offset from panel_lut:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_lut
-    with r7
-    add r8
-    ldw (r7)
-    move r2, r0         ; r2 = entry_offset
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_lut
+    with ptr
+    add panel_off
+    ldw (ptr)
+    move entry_off, r0
 
     ; Read trap_count from arch_traps_ptr + entry_offset:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
     with r0
-    add r2
-    move r1, r0         ; r1 = entry_ptr
-    ldw (r1)
-    move r9, r0         ; r9 = trap_count
-    with r9
-    add #0
+    add entry_off
+    move trap_ptr, r0       ; entry_ptr
+    ldw (trap_ptr)
+    move trap_cnt, r0
+    moves trap_cnt, trap_cnt
     bne @panel_has_traps
     nop
     return
 @panel_has_traps:
-    inc r1
-    inc r1              ; r1 = pointer to first cached_trap
+    inc trap_ptr
+    inc trap_ptr            ; pointer to first cached_trap
 
-    ; Determine UV offsets (u_offset, v_offset):
-    ; If edge_idx & 1 == 0 (North=0, South=2): u_offset = i_cur << 13
-    ; If edge_idx & 1 != 0 (East=1, West=3):   u_offset = j_cur << 13
+    ; Determine UV offsets (u_off, v_off):
+    ; If edge_idx & 1 == 0 (North=0, South=2): u_off = i_cur << 13
+    ; If edge_idx & 1 != 0 (East=1, West=3):   u_off = j_cur << 13
     from edge_idx
     to r0
     and #1
@@ -6527,8 +6516,8 @@ function gsu_iso_stamp_edge_panel edge_idx
     nop
 
     ; NS UV:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    ldw (ptr)
     swap
     with r0
     add r0
@@ -6540,13 +6529,13 @@ function gsu_iso_stamp_edge_panel edge_idx
     add r0
     with r0
     add r0
-    move r5, r0         ; r5 = u_offset
+    move u_off, r0
     bra @panel_v_uv
     nop
 
 @panel_ew_uv:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    ldw (ptr)
     swap
     with r0
     add r0
@@ -6558,20 +6547,24 @@ function gsu_iso_stamp_edge_panel edge_idx
     add r0
     with r0
     add r0
-    move r5, r0         ; r5 = u_offset
+    move u_off, r0
 
 @panel_v_uv:
-    ; v_offset = (base_height * 16) << gsu_runtime_stride_shift:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::base_height
-    ldw (r7)
-    _gsu_iso_v_offset_16 r6, r2
+    ; v_off = (base_height * 16) << gsu_runtime_stride_shift:
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::base_height
+    ldw (ptr)
+    _gsu_iso_v_offset_16 v_off, shift_tmp
 
-    ; Read panel_tex_id, anchor_x, anchor_y once for all panel traps:
+    ; Hand off all symbolic results to raw gsu_iso_queue_trap ABI regs (r1..r7, r14)
+    ; in a single conflict-free block immediately before the trap loop.
+    move r14, trap_cnt
+    move r5, u_off
+    move r6, v_off
+    move r1, trap_ptr
     lm r7, (gsu_iso_render_frame + map_render_frame::panel_tex_id)
     lm r3, (gsu_iso_render_frame + map_render_frame::anchor_x)
     lm r4, (gsu_iso_render_frame + map_render_frame::anchor_y)
     ibt r2, #0
-    move r14, r9        ; r14 = trap counter
 @panel_trap_loop:
     call gsu_iso_queue_trap
     iwt r0, #.sizeof(cached_trap)
@@ -6651,6 +6644,8 @@ gsu_iso_quadrant_tables:
 ; ==============================================================================
 function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color_idx
     register trap_ptr = r1, anchor_x = r2, anchor_y = r3, frame_half = r4, color_idx = r5
+    register ptr, line_cnt, skip_lines, limit_val, anchor_x_eff
+    register dxL_val, dxR_val, xL_val, xR_val, mask_ff
 
     ; Set normal opaque color plotting and highlight color
     ibt r0, #0
@@ -6661,31 +6656,31 @@ function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color
     ; y = anchor_y + dy_start (+0)
     ldw (trap_ptr)
     with anchor_y
-    add r0                      ; r3 = y
+    add r0
 
     ; line_count (+2)
     from trap_ptr
-    to r7
+    to ptr
     add #2
-    to r8
-    ldw (r7)                    ; r8 = line_count
+    to line_cnt
+    ldw (ptr)
 
     ; Early exit if line_count <= 0
-    from r8
+    from line_cnt
     sub #1
     blt @hl_early_exit
     nop
 
     ; Vertical bounds check against [0 .. GSU_ISO_SCREEN_H - 1]
     from anchor_y
-    add r8
+    add line_cnt
     sub #1
     blt @hl_early_exit
     nop
 
-    iwt r11, #GSU_ISO_SCREEN_H
+    iwt limit_val, #GSU_ISO_SCREEN_H
     from anchor_y
-    cmp r11
+    cmp limit_val
     bge @hl_early_exit
     nop
 
@@ -6695,31 +6690,31 @@ function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color
     nop
     ibt r0, #0
     sub anchor_y
-    move r9, r0                 ; r9 = skip
-    from r9
-    cmp r8
+    move skip_lines, r0
+    from skip_lines
+    cmp line_cnt
     bge @hl_early_exit
     nop
-    with r8
-    sub r9
+    with line_cnt
+    sub skip_lines
     ibt anchor_y, #0
     bra @hl_top_clip_done
     nop
 @hl_no_top_clip:
-    ibt r9, #0
+    ibt skip_lines, #0
 @hl_top_clip_done:
     ; Bottom clipping: if y + line_count > GSU_ISO_SCREEN_H, clamp
     from anchor_y
-    add r8
-    from r11
+    add line_cnt
+    from limit_val
     cmp r0
     bge @hl_bottom_ok
     nop
-    from r11
-    to r8
+    from limit_val
+    to line_cnt
     sub anchor_y
 @hl_bottom_ok:
-    from r8
+    from line_cnt
     sub #1
     bge @hl_bounds_ok
     nop
@@ -6727,16 +6722,16 @@ function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color
     return
 
 @hl_bounds_ok:
-    sm (gsu_hl_lines_left), r8
+    sm (gsu_hl_lines_left), line_cnt
     sm (gsu_hl_trap_ptr), trap_ptr
 
     ; Compute anchor_x_eff in Q8.8 (matches draw_cached_trap.i) and max_x
-    move r11, anchor_x
+    move anchor_x_eff, anchor_x
     moves frame_half, frame_half
     beq @hl_pass0_x
     nop
     ibt r0, #$80
-    with r11
+    with anchor_x_eff
     add r0                      ; anchor_x - 128
     iwt r0, #(GSU_ISO_VIEWPORT_W - 128)
     bra @hl_store_max_x
@@ -6745,137 +6740,137 @@ function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color
     iwt r0, #128
 @hl_store_max_x:
     sm (gsu_hl_max_x), r0
-    with r11
+    with anchor_x_eff
     lob
-    with r11
-    swap                        ; r11 = anchor_x_eff << 8 (Q8.8)
+    with anchor_x_eff
+    swap                        ; anchor_x_eff << 8 (Q8.8)
 
     ; Initialize xL (+4) and xR (+6)
     from trap_ptr
-    to r7
+    to ptr
     add #4
-    ldw (r7)
-    add r11
+    ldw (ptr)
+    add anchor_x_eff
     sm (gsu_hl_xL), r0
 
-    inc r7
-    inc r7
-    ldw (r7)
-    add r11
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    add anchor_x_eff
     sm (gsu_hl_xR), r0
 
-    ; Advance xL, xR by top-clip skip lines if r9 > 0
-    moves r9, r9
+    ; Advance xL, xR by top-clip skip lines if skip_lines > 0
+    moves skip_lines, skip_lines
     beq @hl_skip_done
     nop
-    move r12, r9
+    move r12, skip_lines
     from trap_ptr
-    to r7
-    add #8                      ; r7 = &dxL_dy (+8)
-    to r5
-    ldw (r7)                    ; r5 = dxL_dy
-    inc r7
-    inc r7
-    to r6
-    ldw (r7)                    ; r6 = dxR_dy
-    lm r8, (gsu_hl_xL)
-    lm r9, (gsu_hl_xR)
+    to ptr
+    add #8                      ; &dxL_dy (+8)
+    to dxL_val
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to dxR_val
+    ldw (ptr)
+    lm xL_val, (gsu_hl_xL)
+    lm xR_val, (gsu_hl_xR)
     iwt r13, #@hl_skip_loop
 @hl_skip_loop:
-    with r8
-    add r5
-    with r9
-    add r6
+    with xL_val
+    add dxL_val
+    with xR_val
+    add dxR_val
     loop
     nop
-    sm (gsu_hl_xL), r8
-    sm (gsu_hl_xR), r9
+    sm (gsu_hl_xL), xL_val
+    sm (gsu_hl_xR), xR_val
 @hl_skip_done:
 
-    ; r2 = PLOT Y coordinate (anchor_y)
+    ; r2 = hardware PLOT Y coordinate (anchor_y)
     move r2, anchor_y
 
 @hl_scanline_loop:
-    lm r3, (gsu_hl_xL)
-    lm r4, (gsu_hl_xR)
+    lm xL_val, (gsu_hl_xL)
+    lm xR_val, (gsu_hl_xR)
 
     ; If both xL and xR have bit 15 set (both < 0 or both >= 128): skip
-    from r3
-    and r4
+    from xL_val
+    and xR_val
     bmi @hl_skip_scanline
     nop
 
-    iwt r11, #$00FF
+    iwt mask_ff, #$00FF
 
-    ; Extract integer xR in r4 (clamped to 128 if bit 15 set)
-    moves r4, r4
+    ; Extract integer xR (clamped to 128 if bit 15 set)
+    moves xR_val, xR_val
     bpl @hl_xR_pos
     nop
-    iwt r4, #128
+    iwt xR_val, #128
     bra @hl_xR_ready
     nop
 @hl_xR_pos:
-    with r4
+    with xR_val
     swap
-    with r4
-    and r11
+    with xR_val
+    and mask_ff
 @hl_xR_ready:
 
-    ; Extract signed integer xL in r3
-    moves r3, r3
+    ; Extract signed integer xL
+    moves xL_val, xL_val
     bpl @hl_xL_pos
     nop
-    with r3
+    with xL_val
     swap
-    with r3
+    with xL_val
     sex
     bra @hl_xL_ready
     nop
 @hl_xL_pos:
-    with r3
+    with xL_val
     swap
-    with r3
-    and r11
+    with xL_val
+    and mask_ff
 @hl_xL_ready:
 
     ; Clamp xR against active half's max_x
     lm r0, (gsu_hl_max_x)
-    from r4
+    from xR_val
     cmp r0
     blt @hl_xR_clamped
     nop
-    move r4, r0
+    move xR_val, r0
 @hl_xR_clamped:
 
     ; Clamp xL against 0
-    moves r3, r3
+    moves xL_val, xL_val
     bpl @hl_xL_clamped
     nop
-    ibt r3, #0
+    ibt xL_val, #0
 @hl_xL_clamped:
 
     ; Align xL to 1x1 checkerboard parity: plot where (x ^ y) & 1 == 0
-    from r3
+    from xL_val
     xor r2
     and #1
     beq @hl_parity_ok
     nop
-    inc r3
+    inc xL_val
 @hl_parity_ok:
 
     ; Skip if xL >= xR
-    from r3
-    cmp r4
+    from xL_val
+    cmp xR_val
     bge @hl_skip_scanline
     nop
 
     ; count = ((xR - xL) + 1) >> 1
-    from r4
-    sub r3
+    from xR_val
+    sub xL_val
     add #1
     lsr
     move r12, r0
-    move r1, r3                 ; PLOT X = xL
+    move r1, xL_val             ; hardware PLOT X = xL
     iwt r13, #@hl_px_loop
 @hl_px_loop:
     plot                        ; plots color_idx at (r1, r2), r1 += 1
@@ -6884,22 +6879,22 @@ function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color
 
 @hl_skip_scanline:
     ; Advance xL += dxL_dy, xR += dxR_dy
-    lm r7, (gsu_hl_trap_ptr)
-    with r7
+    lm ptr, (gsu_hl_trap_ptr)
+    with ptr
     add #8
-    to r5
-    ldw (r7)                    ; dxL_dy
-    inc r7
-    inc r7
-    to r6
-    ldw (r7)                    ; dxR_dy
+    to dxL_val
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to dxR_val
+    ldw (ptr)
 
     lm r0, (gsu_hl_xL)
-    add r5
+    add dxL_val
     sm (gsu_hl_xL), r0
 
     lm r0, (gsu_hl_xR)
-    add r6
+    add dxR_val
     sm (gsu_hl_xR), r0
 
     inc r2                      ; y++
@@ -6928,6 +6923,8 @@ endfunction
 ; ==============================================================================
 function gsu_iso_stamp_cell_highlight hl_code
     register hl_code = r1
+    register ptr, arch_id, mask_val, arch_idx, arch_base
+    register trap_ptr, trap_rem, ax_val, ay_val, cur_half, hl_col
 
     ; Map highlight code (1..3) -> BG1 palette color index
     from hl_code
@@ -6958,23 +6955,23 @@ function gsu_iso_stamp_cell_highlight hl_code
     sm (gsu_hl_color), r0
 
     ; Inspect cell archetype_id
-    iwt r7, #gsu_iso_render_frame + map_render_frame::archetype_id
-    ldw (r7)
-    move r8, r0                 ; r8 = archetype_id
-    iwt r2, #$001F
-    from r8
-    to r1
-    and r2                      ; r1 = base archetype A
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::archetype_id
+    ldw (ptr)
+    move arch_id, r0
+    iwt mask_val, #$001F
+    from arch_id
+    to arch_idx
+    and mask_val                ; base archetype A
 
     ; PRIM_FLAT (0), PRIM_PILLAR (10), PRIM_FOLIAGE_CROSS (11) highlight flat_traps
-    moves r1, r1
+    moves arch_idx, arch_idx
     bne @hl_chk_pillar
     nop
     iwt r15, #@hl_use_flat
     nop
 @hl_chk_pillar:
     iwt r0, #PRIM_PILLAR
-    from r1
+    from arch_idx
     cmp r0
     bne @hl_chk_foliage
     nop
@@ -6982,7 +6979,7 @@ function gsu_iso_stamp_cell_highlight hl_code
     nop
 @hl_chk_foliage:
     iwt r0, #PRIM_FOLIAGE_CROSS
-    from r1
+    from arch_idx
     cmp r0
     bne @hl_non_flat
     nop
@@ -6991,130 +6988,119 @@ function gsu_iso_stamp_cell_highlight hl_code
 @hl_non_flat:
 
     ; Non-flat archetype (Wedge, Stairs, Liquid): lookup arch_lut[(A << 2) | R]
-    with r1
-    add r1
-    with r1
-    add r1                      ; r1 = A << 2
-    move r0, r8
+    with arch_idx
+    add arch_idx
+    with arch_idx
+    add arch_idx                ; A << 2
+    move r0, arch_id
     with r0
     add r0
     with r0
     add r0
     swap
-    iwt r2, #3
+    iwt mask_val, #3
     with r0
-    and r2                      ; r0 = R (0..3)
-    with r1
+    and mask_val                ; r0 = R (0..3)
+    with arch_idx
     add r0                      ; (A << 2) | R
-    with r1
-    add r1                      ; byte offset (* 2)
+    with arch_idx
+    add arch_idx                ; byte offset (* 2)
 
     iwt r0, #128
-    from r1
+    from arch_idx
     cmp r0
     blt @hl_lut_ok
     nop
     return
 @hl_lut_ok:
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    move r6, r0                 ; r6 = arch_traps_ptr
-    iwt r2, #326                ; offset of arch_lut
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    move arch_base, r0
+    iwt mask_val, #326          ; offset of arch_lut
     with r0
-    add r2
+    add mask_val
     with r0
-    add r1
-    move r7, r0
-    ldw (r7)                    ; r0 = entry_offset
+    add arch_idx
+    move ptr, r0
+    ldw (ptr)                   ; r0 = entry_offset
     with r0
-    add r6
-    move r1, r0                 ; r1 = &trap_count
-    ldw (r1)
-    move r9, r0                 ; r9 = trap_count
-    moves r9, r9
+    add arch_base
+    move trap_ptr, r0           ; &trap_count
+    ldw (trap_ptr)
+    move trap_rem, r0
+    moves trap_rem, trap_rem
     bne @hl_arch_has_traps
     nop
     return
 @hl_arch_has_traps:
-    inc r1
-    inc r1                      ; r1 = first cached_trap
+    inc trap_ptr
+    inc trap_ptr                ; first cached_trap
 
     ; Loop over archetype traps, stamping only top-surface traps (tex_id == 0)
+    ; (sfx-optimizer automatically saves live trap_ptr & trap_rem across call)
 @hl_arch_loop:
-    move r7, r1
-    iwt r2, #24
-    with r7
-    add r2
-    ldw (r7)                    ; original template surface type (0=top, 1=skirt, 2=panel)
+    move ptr, trap_ptr
+    iwt mask_val, #24
+    with ptr
+    add mask_val
+    ldw (ptr)                   ; original template surface type (0=top, 1=skirt, 2=panel)
     moves r0, r0
     bne @hl_arch_next
     nop
 
-    gsu_stack_push r9
-    gsu_stack_push r1
-
-    iwt r7, #gsu_iso_render_frame + map_render_frame::anchor_x
-    to r2
-    ldw (r7)
-    inc r7
-    inc r7
-    to r3
-    ldw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::frame_half
-    to r4
-    ldw (r7)
-    lm r5, (gsu_hl_color)
-    call gsu_draw_highlight_trap r1, r2, r3, r4, r5
-
-    gsu_stack_pop r1
-    gsu_stack_pop r9
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::anchor_x
+    to ax_val
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to ay_val
+    ldw (ptr)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::frame_half
+    to cur_half
+    ldw (ptr)
+    lm hl_col, (gsu_hl_color)
+    call gsu_draw_highlight_trap trap_ptr, ax_val, ay_val, cur_half, hl_col
 
 @hl_arch_next:
-    iwt r7, #.sizeof(cached_trap)
-    with r1
-    add r7
-    dec r9
+    iwt ptr, #.sizeof(cached_trap)
+    with trap_ptr
+    add ptr
+    dec trap_rem
     bne @hl_arch_loop
     nop
     return
 
 @hl_use_flat:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    move r1, r0
-    ldw (r1)
-    move r9, r0                 ; r9 = flat_count
-    moves r9, r9
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    move trap_ptr, r0
+    ldw (trap_ptr)
+    move trap_rem, r0           ; flat_count
+    moves trap_rem, trap_rem
     beq @hl_done
     nop
-    inc r1
-    inc r1                      ; r1 = &flat_traps[0]
+    inc trap_ptr
+    inc trap_ptr                ; &flat_traps[0]
 
 @hl_flat_loop:
-    gsu_stack_push r9
-    gsu_stack_push r1
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::anchor_x
+    to ax_val
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to ay_val
+    ldw (ptr)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::frame_half
+    to cur_half
+    ldw (ptr)
+    lm hl_col, (gsu_hl_color)
+    call gsu_draw_highlight_trap trap_ptr, ax_val, ay_val, cur_half, hl_col
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::anchor_x
-    to r2
-    ldw (r7)
-    inc r7
-    inc r7
-    to r3
-    ldw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::frame_half
-    to r4
-    ldw (r7)
-    lm r5, (gsu_hl_color)
-    call gsu_draw_highlight_trap r1, r2, r3, r4, r5
-
-    gsu_stack_pop r1
-    gsu_stack_pop r9
-
-    iwt r7, #.sizeof(cached_trap)
-    with r1
-    add r7
-    dec r9
+    iwt ptr, #.sizeof(cached_trap)
+    with trap_ptr
+    add ptr
+    dec trap_rem
     bne @hl_flat_loop
     nop
 
@@ -7163,6 +7149,19 @@ endfunction
 ; ==============================================================================
 function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half, debug_order_ptr
     register map_ptr = r1, cam_ptr = r2, basis_ptr = r3, arch_traps_ptr = r4, frame_half = r5, debug_order_ptr = r6
+    register mul_b = r6, mul_lo = r4
+    register ptr, frame_ptr, cell_ptr, tmp, acc
+    register cols_v, rows_v, orig_x, orig_z, sin_yaw, cos_yaw
+    register start_v, step_v, cnt_v, back_m, back_e, front_m, front_e
+    register q5_val, quad_idx, cell_idx, packed_idx
+    register i_cur, j_cur, i_rem, j_rem
+    register drop_ns_b, drop_ew_b, solid_h, nb_coord, nb_h
+    register ax, ay, h_sh6, h_sh9
+    register xmin, xmax, ymin, ymax, max_drop, drop_ew_v
+    register dbg_ptr, packed_ij
+    register drop_val, trap_cnt, trap_ptr, u_off, v_off, tex_id
+    register arch_id, arch_a, lut_off, entry_off, panel_f, edge_arg
+    register desc_p, hl_code, ent_slot
 
     ; Ensure ROMBR is bank 4 for texture atlas and TEXTURE_TABLE
     ibt r0, #4
@@ -7174,104 +7173,101 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     iwt r0, #gsu_trap_batch_buf
     sm (gsu_trap_batch_ptr), r0
 
-    iwt r7, #gsu_iso_render_frame
+    iwt ptr, #gsu_iso_render_frame
 
     ; Store function arguments in frame
     from map_ptr
-    stw (r7)            ; frame.map_ptr (+0)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.map_ptr (+0)
+    inc ptr
+    inc ptr
     from cam_ptr
-    stw (r7)            ; frame.cam_ptr (+2)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.cam_ptr (+2)
+    inc ptr
+    inc ptr
     from basis_ptr
-    stw (r7)            ; frame.basis_ptr (+4)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.basis_ptr (+4)
+    inc ptr
+    inc ptr
     from arch_traps_ptr
-    stw (r7)            ; frame.arch_traps_ptr (+6)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.arch_traps_ptr (+6)
+    inc ptr
+    inc ptr
     from frame_half
-    stw (r7)            ; frame.frame_half (+8)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.frame_half (+8)
+    inc ptr
+    inc ptr
     from debug_order_ptr
-    stw (r7)            ; frame.debug_order_ptr (+10)
-    inc r7
-    inc r7
+    stw (ptr)           ; frame.debug_order_ptr (+10)
+    inc ptr
+    inc ptr
     iwt r0, #0
-    stw (r7)            ; frame.debug_count (+12) = 0
+    stw (ptr)           ; frame.debug_count (+12) = 0
 
     ; 1. Read header fields: cols (+0), rows (+1), origin_x (+2), origin_z (+4)
-    move r7, map_ptr
-    ldb (r7)
+    move ptr, map_ptr
+    ldb (ptr)
     lob
-    move r8, r0         ; r8 = cols
-    inc r7
-    ldb (r7)
+    move cols_v, r0
+    inc ptr
+    ldb (ptr)
     lob
-    move r9, r0         ; r9 = rows
-    inc r7
-    ldw (r7)
-    move r11, r0        ; r11 = origin_x
-    inc r7
-    inc r7
-    ldw (r7)
-    move r12, r0        ; r12 = origin_z
-    inc r7
-    inc r7
-    ldw (r7)            ; r0 = reserved (+6)
-    iwt r14, #$BACE
+    move rows_v, r0
+    inc ptr
+    ldw (ptr)
+    move orig_x, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move orig_z, r0
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; r0 = reserved (+6)
+    iwt tmp, #$BACE
     from r0
-    cmp r14
+    cmp tmp
     beq :+
     nop
     iwt r0, #0
 :
-    move r14, r7
-    iwt r7, #gsu_iso_is_prebaked
-    stw (r7)
-    move r7, r14
+    iwt frame_ptr, #gsu_iso_is_prebaked
+    stw (frame_ptr)
 
     ; Store cols, rows, origin_x, origin_z in frame
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    from r8
-    stw (r7)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)
-    inc r7
-    inc r7
-    from r11
-    stw (r7)
-    inc r7
-    inc r7
-    from r12
-    stw (r7)
+    iwt frame_ptr, #gsu_iso_render_frame + map_render_frame::cols
+    from cols_v
+    stw (frame_ptr)
+    inc frame_ptr
+    inc frame_ptr
+    from rows_v
+    stw (frame_ptr)
+    inc frame_ptr
+    inc frame_ptr
+    from orig_x
+    stw (frame_ptr)
+    inc frame_ptr
+    inc frame_ptr
+    from orig_z
+    stw (frame_ptr)
 
 .ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
     ; Sync Scene Render Descriptor per-frame hooks (#34 entity LUT + #35 highlights)
-    lm r1, (gsu_iso_active_desc_ptr)
-    moves r1, r1
+    lm desc_p, (gsu_iso_active_desc_ptr)
+    moves desc_p, desc_p
     beq @desc_hooks_inactive
     nop
     ; Cache highlights_enabled (+12)
-    from r1
-    to r7
+    from desc_p
+    to ptr
     add #gsu_scene_descriptor::highlights_enabled
-    ldw (r7)
+    ldw (ptr)
     sm (gsu_iso_hl_enabled), r0
     ; On Pass 0 (frame_half == 0), rebuild O(1) cell_entity_lut and clear entity_out[].visible
-    iwt r7, #gsu_iso_render_frame + map_render_frame::frame_half
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::frame_half
+    ldw (ptr)
     moves r0, r0
     bne @desc_hooks_ready
     nop
-    move r2, r8                 ; r2 = cols
-    call gsu_sprite_mask_build_lut r1, r2
+    call gsu_sprite_mask_build_lut desc_p, cols_v
     bra @desc_hooks_ready
     nop
 @desc_hooks_inactive:
@@ -7279,177 +7275,169 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     sm (gsu_iso_hl_enabled), r0
     sm (gsu_entity_lut_active), r0
 @desc_hooks_ready:
-    ; Reload cam_ptr from frame (clobbered if gsu_sprite_mask_build_lut ran)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cam_ptr
-    to cam_ptr
-    ldw (r7)
 .endif
 
     ; 2. Determine Yaw Quadrant loop directions from cos_yaw (+4) and sin_yaw (+2)
-    move r7, cam_ptr         ; cam_ptr
-    inc r7
-    inc r7
-    to r11
-    ldw (r7)            ; r11 = sin_yaw
-    inc r7
-    inc r7
-    to r12
-    ldw (r7)            ; r12 = cos_yaw
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cam_ptr
+    to ptr
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to sin_yaw
+    ldw (ptr)
+    inc ptr
+    inc ptr
+    to cos_yaw
+    ldw (ptr)
 
     ; Determine j loop parameters (North/South depth axis):
     ; If cos_yaw >= 0: j goes 0 .. rows-1 (start=0, step=1)
     ; If cos_yaw < 0:  j goes rows-1 .. 0 (start=rows-1, step=-1)
-    with r12
+    with cos_yaw
     add #0
     blt @j_decreasing
     nop
-    iwt r8, #0          ; j_start = 0
-    iwt r9, #1          ; j_step = 1
+    iwt start_v, #0     ; j_start = 0
+    iwt step_v, #1      ; j_step = 1
     bra @j_done
     nop
 @j_decreasing:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::rows
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::rows
+    ldw (ptr)
     dec r0
-    move r8, r0         ; j_start = rows - 1
-    iwt r9, #$FFFF      ; j_step = -1
+    move start_v, r0    ; j_start = rows - 1
+    iwt step_v, #$FFFF  ; j_step = -1
 @j_done:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::rows
-    ldw (r7)
-    move r14, r0        ; r14 = j_count = rows
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::rows
+    ldw (ptr)
+    move cnt_v, r0      ; j_count = rows
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_start
-    from r8
-    stw (r7)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)
-    inc r7
-    inc r7
-    from r14
-    stw (r7)           ; j_count = rows
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_start
+    from start_v
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from step_v
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from cnt_v
+    stw (ptr)           ; j_count = rows
 
     ; Determine i loop parameters (East/West width axis):
     ; If sin_yaw >= 0: i goes 0 .. cols-1 (start=0, step=1)
     ; If sin_yaw < 0:  i goes cols-1 .. 0 (start=cols-1, step=-1)
-    with r11
+    with sin_yaw
     add #0
     blt @i_decreasing
     nop
-    iwt r8, #0          ; i_start = 0
-    iwt r9, #1          ; i_step = 1
+    iwt start_v, #0     ; i_start = 0
+    iwt step_v, #1      ; i_step = 1
     bra @i_done
     nop
 @i_decreasing:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)
     dec r0
-    move r8, r0         ; i_start = cols - 1
-    iwt r9, #$FFFF      ; i_step = -1
+    move start_v, r0    ; i_start = cols - 1
+    iwt step_v, #$FFFF  ; i_step = -1
 @i_done:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
-    move r11, r0        ; r11 = i_count = cols
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)
+    move cnt_v, r0      ; i_count = cols
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_start
-    from r8
-    stw (r7)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)
-    inc r7
-    inc r7
-    from r11
-    stw (r7)           ; i_count = cols
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_start
+    from start_v
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from step_v
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from cnt_v
+    stw (ptr)           ; i_count = cols
 
     ; --------------------------------------------------------------------------
     ; 2B. Partition compass edges by camera yaw quadrant:
     ;     Step 2: Back Edge Panels (receding edges)
     ;     Step 5: Front Edge Panels (camera-facing edges)
     ; --------------------------------------------------------------------------
-    ; Check cos_yaw (r12)
-    with r12
+    ; Check cos_yaw
+    with cos_yaw
     add #0
     blt @cos_quad_neg
     nop
     ; cos_yaw >= 0:
     ; Back NS: North (PANEL_N = $01, edge = 0)
     ; Front NS: South (PANEL_S = $04, edge = 2)
-    iwt r8, #PANEL_N
-    iwt r9, #0
-    iwt r1, #PANEL_S
-    iwt r2, #2
+    iwt back_m, #PANEL_N
+    iwt back_e, #0
+    iwt front_m, #PANEL_S
+    iwt front_e, #2
     bra @cos_quad_done
     nop
 @cos_quad_neg:
     ; cos_yaw < 0:
     ; Back NS: South (PANEL_S = $04, edge = 2)
     ; Front NS: North (PANEL_N = $01, edge = 0)
-    iwt r8, #PANEL_S
-    iwt r9, #2
-    iwt r1, #PANEL_N
-    iwt r2, #0
+    iwt back_m, #PANEL_S
+    iwt back_e, #2
+    iwt front_m, #PANEL_N
+    iwt front_e, #0
 @cos_quad_done:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ns_mask
-    from r8
-    stw (r7)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; back_ns_edge
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ns_mask
-    from r1
-    stw (r7)
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; front_ns_edge
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ns_mask
+    from back_m
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from back_e
+    stw (ptr)           ; back_ns_edge
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ns_mask
+    from front_m
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from front_e
+    stw (ptr)           ; front_ns_edge
 
     ; Check sin_yaw
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cam_ptr
-    ldw (r7)
-    inc r0
-    inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
-    with r0
+    with sin_yaw
     add #0
     blt @sin_quad_neg
     nop
     ; sin_yaw >= 0:
     ; Back EW: West (PANEL_W = $08, edge = 3)
     ; Front EW: East (PANEL_E = $02, edge = 1)
-    iwt r8, #PANEL_W
-    iwt r9, #3
-    iwt r1, #PANEL_E
-    iwt r2, #1
+    iwt back_m, #PANEL_W
+    iwt back_e, #3
+    iwt front_m, #PANEL_E
+    iwt front_e, #1
     bra @sin_quad_done
     nop
 @sin_quad_neg:
     ; sin_yaw < 0:
     ; Back EW: East (PANEL_E = $02, edge = 1)
     ; Front EW: West (PANEL_W = $08, edge = 3)
-    iwt r8, #PANEL_E
-    iwt r9, #1
-    iwt r1, #PANEL_W
-    iwt r2, #3
+    iwt back_m, #PANEL_E
+    iwt back_e, #1
+    iwt front_m, #PANEL_W
+    iwt front_e, #3
 @sin_quad_done:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ew_mask
-    from r8
-    stw (r7)
-    inc r7
-    inc r7
-    from r9
-    stw (r7)            ; back_ew_edge
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ew_mask
-    from r1
-    stw (r7)
-    inc r7
-    inc r7
-    from r2
-    stw (r7)            ; front_ew_edge
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ew_mask
+    from back_m
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from back_e
+    stw (ptr)           ; back_ew_edge
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ew_mask
+    from front_m
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from front_e
+    stw (ptr)           ; front_ew_edge
 
     ; --------------------------------------------------------------------------
     ; 2C. Compute Q11.5 basis vectors and screen origins:
@@ -7457,156 +7445,144 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ;     Sz.x_q5 = -(sin_yaw >> 4), Sz.y_q5 = cos_yaw >> 5
     ;     origin_x_q5 = origin_x << 5, origin_z_q5 = origin_z << 5
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cam_ptr
-    ldw (r7)
-    inc r0
-    inc r0
-    move r7, r0
-    ldw (r7)            ; sin_yaw
-    move r11, r0        ; r11 = sin_yaw
-    inc r7
-    inc r7
-    ldw (r7)            ; cos_yaw
-    move r12, r0        ; r12 = cos_yaw
-
     ; Sx.x_q5 = cos_yaw >> 4
-    move r1, r12
-    with r1
+    move q5_val, cos_yaw
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sx_x_q5
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sx_x_q5
+    from q5_val
+    stw (ptr)
 
     ; Sx.y_q5 = sin_yaw >> 5
-    move r1, r11
-    with r1
+    move q5_val, sin_yaw
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    inc r7
-    inc r7
-    from r1
-    stw (r7)
+    inc ptr
+    inc ptr
+    from q5_val
+    stw (ptr)
 
     ; Sz.x_q5 = - (sin_yaw >> 4)
-    move r1, r11
-    with r1
+    move q5_val, sin_yaw
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     not
-    inc r1
-    inc r7
-    inc r7
-    from r1
-    stw (r7)
+    inc q5_val
+    inc ptr
+    inc ptr
+    from q5_val
+    stw (ptr)
 
     ; Sz.y_q5 = cos_yaw >> 5
-    move r1, r12
-    with r1
+    move q5_val, cos_yaw
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    with r1
+    with q5_val
     asr
-    inc r7
-    inc r7
-    from r1
-    stw (r7)
+    inc ptr
+    inc ptr
+    from q5_val
+    stw (ptr)
 
     ; origin_x_q5 = origin_x << 5
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_x
-    ldw (r7)
-    move r1, r0
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_x_q5
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_x
+    ldw (ptr)
+    move q5_val, r0
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_x_q5
+    from q5_val
+    stw (ptr)
 
     ; origin_z_q5 = origin_z << 5
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_z
-    ldw (r7)
-    move r1, r0
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    with r1
-    add r1
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_z_q5
-    from r1
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_z
+    ldw (ptr)
+    move q5_val, r0
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    with q5_val
+    add q5_val
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_z_q5
+    from q5_val
+    stw (ptr)
 
     ; Check if map is 8x8:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)
     with r0
     sub #8
     bne @setup_generic_loops
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::rows
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::rows
+    ldw (ptr)
     with r0
     sub #8
     bne @setup_generic_loops
     nop
 
     ; --- 8x8 Grid Fast Path: Setup 64-byte diagonal quadrant table ---
-    iwt r7, #gsu_iso_render_frame + map_render_frame::is_8x8
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::is_8x8
     iwt r0, #1
     from r0
-    stw (r7)
+    stw (ptr)
 
     ; Determine quad_idx = (cos_neg << 1) | sin_neg
-    iwt r8, #0          ; r8 = quad_idx
-    with r12            ; cos_yaw
+    iwt quad_idx, #0
+    with cos_yaw
     add #0
     bge :+
     nop
-    iwt r8, #2          ; bit 1 = 1
+    iwt quad_idx, #2    ; bit 1 = 1
 :
-    with r11            ; sin_yaw
+    with sin_yaw
     add #0
     bge :+
     nop
-    inc r8              ; bit 0 = 1
+    inc quad_idx        ; bit 0 = 1
 :
     ; Table ROM address = gsu_iso_quadrant_tables + (quad_idx << 6)
-    move r0, r8
+    move r0, quad_idx
     with r0
     add r0              ; << 1
     with r0
@@ -7623,255 +7599,252 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     with r14
     add r0              ; r14 = table source in ROM (bank 4)
 
-    iwt r1, #gsu_iso_render_frame + map_render_frame::quad_table
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::quad_table
     iwt r12, #64
     cache
     move r13, r15
     getb
     inc r14
     from r0
-    stb (r1)
+    stb (ptr)
     nop
     loop
-    inc r1
+    inc ptr
     nop
 
     ; Reset cell_idx = 0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cell_idx
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cell_idx
     iwt r0, #0
     from r0
-    stw (r7)
-    iwt r13, #@loop_8x8_top
-    jmp r13
+    stw (ptr)
+    iwt r15, #@loop_8x8_top
     nop
 
 @setup_generic_loops:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::is_8x8
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::is_8x8
     iwt r0, #0
     from r0
-    stw (r7)
-    iwt r13, #@generic_loops_start
-    jmp r13
+    stw (ptr)
+    iwt r15, #@generic_loops_start
     nop
 
 @loop_8x8_top:
     ; Read cell_idx (0..63)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cell_idx
-    ldw (r7)
-    move r8, r0         ; r8 = cell_idx
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cell_idx
+    ldw (ptr)
+    move cell_idx, r0
 
     ; Read packed_index from quad_table + cell_idx
-    iwt r7, #gsu_iso_render_frame + map_render_frame::quad_table
-    with r7
-    add r8
-    ldb (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::quad_table
+    with ptr
+    add cell_idx
+    ldb (ptr)
     lob
-    move r14, r0        ; r14 = packed_index = (j << 3) | i
+    move packed_idx, r0 ; packed_index = (j << 3) | i
 
     ; i_cur = packed_index & 7
-    move r12, r14
-    with r12
-    and #7              ; r12 = i_cur
+    move i_cur, packed_idx
+    with i_cur
+    and #7
 
     ; j_cur = packed_index >> 3
-    move r9, r14
-    with r9
+    move j_cur, packed_idx
+    with j_cur
     asr
-    with r9
+    with j_cur
     asr
-    with r9
-    asr                 ; r9 = j_cur
+    with j_cur
+    asr
 
     ; Save i_cur and j_cur in frame
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    from r12
-    stw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    from r9
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    from i_cur
+    stw (ptr)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    from j_cur
+    stw (ptr)
 
     ; cell_offset = packed_index << 3
-    move r8, r14
-    with r8
-    add r8
-    with r8
-    add r8
-    with r8
-    add r8              ; r8 = packed_index << 3
+    move tmp, packed_idx
+    with tmp
+    add tmp
+    with tmp
+    add tmp
+    with tmp
+    add tmp             ; tmp = packed_index << 3
 
-    ; cell_ptr = map_ptr + 8 + r8
-    iwt r7, #gsu_iso_render_frame + map_render_frame::map_ptr
-    ldw (r7)
+    ; cell_ptr = map_ptr + 8 + tmp
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::map_ptr
+    ldw (ptr)
     with r0
     add #8
     with r0
-    add r8
-    move r7, r0         ; r7 = cell_ptr
-    iwt r13, #@read_cell_fields
-    jmp r13
+    add tmp
+    move cell_ptr, r0
+    iwt r15, #@read_cell_fields
     nop
 
     ; --------------------------------------------------------------------------
     ; 3. Outer J Loop (Rows)
     ; --------------------------------------------------------------------------
 @generic_loops_start:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_start
-    ldw (r7)
-    move r9, r0         ; r9 = j_cur = j_start
-    inc r7
-    inc r7
-    inc r7
-    inc r7
-    ldw (r7)
-    move r11, r0        ; r11 = j_rem = j_count
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_start
+    ldw (ptr)
+    move j_cur, r0      ; j_cur = j_start
+    inc ptr
+    inc ptr
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move j_rem, r0      ; j_rem = j_count
 
 @j_loop_top:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    from r9
-    stw (r7)
-    inc r7
-    inc r7
-    from r11
-    stw (r7)            ; save j_rem
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    from j_cur
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from j_rem
+    stw (ptr)           ; save j_rem
 
-    ; Load i_start into r12 and i_count into r14 for row initialization:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_start
-    ldw (r7)
-    move r12, r0        ; r12 = i_cur = i_start
-    inc r7
-    inc r7
-    inc r7
-    inc r7
-    ldw (r7)
-    move r14, r0        ; r14 = i_rem = i_count
+    ; Load i_start into i_cur and i_count into i_rem for row initialization:
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_start
+    ldw (ptr)
+    move i_cur, r0      ; i_cur = i_start
+    inc ptr
+    inc ptr
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    move i_rem, r0      ; i_rem = i_count
 
     ; Initialize cur_cell_ptr = map_ptr + 8 + ((j * cols + i_start) << 3)
-    move r6, r9         ; mul_b = j_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)            ; r0 = cols
-    to r8
-    lmult               ; r4 = j * cols
-    from r4
-    to r8
-    add r12             ; r8 = j * cols + i_start
-    with r8
-    add r8
-    with r8
-    add r8
-    with r8
-    add r8              ; r8 = (j * cols + i_start) << 3
-    iwt r7, #gsu_iso_render_frame + map_render_frame::map_ptr
-    ldw (r7)
+    move mul_b, j_cur   ; mul_b (r6) = j_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)           ; r0 = cols
+    to tmp
+    lmult               ; mul_lo (r4) = j * cols
+    from mul_lo
+    to tmp
+    add i_cur           ; tmp = j * cols + i_start
+    with tmp
+    add tmp
+    with tmp
+    add tmp
+    with tmp
+    add tmp             ; tmp = (j * cols + i_start) << 3
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::map_ptr
+    ldw (ptr)
     add #8
-    add r8              ; r0 = map_ptr + 8 + ((j * cols + i_start) << 3)
-    iwt r7, #gsu_iso_row_cell_offset
-    stw (r7)
+    add tmp             ; r0 = map_ptr + 8 + ((j * cols + i_start) << 3)
+    iwt ptr, #gsu_iso_row_cell_offset
+    stw (ptr)
 
     ; Initialize cur_anchor_x_q5 = origin_x_q5 + j * sz_x_q5 + i_start * sx_x_q5
-    move r6, r9
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sz_x_q5
-    ldw (r7)
-    to r8
+    move mul_b, j_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sz_x_q5
+    ldw (ptr)
+    to tmp
     lmult
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_x_q5
-    ldw (r7)
-    to r1
-    add r4              ; r1 = origin_x_q5 + j * sz_x_q5
-    move r6, r12        ; mul_b = i_start
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sx_x_q5
-    ldw (r7)
-    to r8
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_x_q5
+    ldw (ptr)
+    to acc
+    add mul_lo          ; acc = origin_x_q5 + j * sz_x_q5
+    move mul_b, i_cur   ; mul_b = i_start
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sx_x_q5
+    ldw (ptr)
+    to tmp
     lmult
-    from r1
-    add r4              ; r0 = origin_x_q5 + j * sz_x_q5 + i_start * sx_x_q5
-    iwt r7, #gsu_iso_row_anchor_x_q5
-    stw (r7)
+    from acc
+    add mul_lo          ; r0 = origin_x_q5 + j * sz_x_q5 + i_start * sx_x_q5
+    iwt ptr, #gsu_iso_row_anchor_x_q5
+    stw (ptr)
 
     ; Initialize cur_anchor_z_q5 = origin_z_q5 + j * sz_y_q5 + i_start * sx_y_q5
-    move r6, r9
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sz_y_q5
-    ldw (r7)
-    to r8
+    move mul_b, j_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sz_y_q5
+    ldw (ptr)
+    to tmp
     lmult
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_z_q5
-    ldw (r7)
-    to r1
-    add r4              ; r1 = origin_z_q5 + j * sz_y_q5
-    move r6, r12        ; mul_b = i_start
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sx_y_q5
-    ldw (r7)
-    to r8
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_z_q5
+    ldw (ptr)
+    to acc
+    add mul_lo          ; acc = origin_z_q5 + j * sz_y_q5
+    move mul_b, i_cur   ; mul_b = i_start
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sx_y_q5
+    ldw (ptr)
+    to tmp
     lmult
-    from r1
-    add r4              ; r0 = origin_z_q5 + j * sz_y_q5 + i_start * sx_y_q5
-    iwt r7, #gsu_iso_row_anchor_z_q5
-    stw (r7)
+    from acc
+    add mul_lo          ; r0 = origin_z_q5 + j * sz_y_q5 + i_start * sx_y_q5
+    iwt ptr, #gsu_iso_row_anchor_z_q5
+    stw (ptr)
 
     ; --------------------------------------------------------------------------
     ; 4. Inner I Loop (Cols)
     ; --------------------------------------------------------------------------
 @i_loop_top:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    from r12
-    stw (r7)
-    inc r7
-    inc r7
-    from r14
-    stw (r7)            ; save i_rem
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    from i_cur
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from i_rem
+    stw (ptr)           ; save i_rem
 
     ; --------------------------------------------------------------------------
     ; 5. Read Map Cell Record from stepped gsu_iso_row_cell_offset
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_row_cell_offset
-    to r7
-    ldw (r7)            ; r7 = cell_ptr
+    iwt ptr, #gsu_iso_row_cell_offset
+    to cell_ptr
+    ldw (ptr)
 
 @read_cell_fields:
 
     ; Read cell fields:
     ; base_height (+0)
-    ldb (r7)
+    ldb (cell_ptr)
     lob
-    iwt r11, #gsu_iso_render_frame + map_render_frame::base_height
-    stw (r11)
+    iwt frame_ptr, #gsu_iso_render_frame + map_render_frame::base_height
+    stw (frame_ptr)
 
     ; archetype_id (+1)
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    inc r11
-    inc r11
-    stw (r11)
+    inc frame_ptr
+    inc frame_ptr
+    stw (frame_ptr)
 
     ; top_tex_id (+2)
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    inc r11
-    inc r11
-    stw (r11)
+    inc frame_ptr
+    inc frame_ptr
+    stw (frame_ptr)
 
     ; skirt_tex_id (+3)
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    inc r11
-    inc r11
-    stw (r11)
+    inc frame_ptr
+    inc frame_ptr
+    stw (frame_ptr)
 
     ; panel_tex_id (+4)
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    iwt r8, #gsu_iso_render_frame + map_render_frame::panel_tex_id
-    stw (r8)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_tex_id
+    stw (ptr)
 
     ; panel_flags (+5)
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    iwt r8, #gsu_iso_render_frame + map_render_frame::panel_flags
-    stw (r8)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    stw (ptr)
 
     ; --------------------------------------------------------------------------
     ; Derive camera-facing skirt drops from neighbor floor heights.
@@ -7880,41 +7853,41 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ;   drop must be measured against the neighbor on that same face:
     ;     drop = max(0, base_height - neighbor.surface_height)
     ;   If pre-baked drops are present ($BACE), read them directly from cell_ptr + 6
-    ;   and cell_ptr + 7 (r7 is currently cell_ptr + 5).
+    ;   and cell_ptr + 7 (cell_ptr is currently cell_ptr + 5).
     ; --------------------------------------------------------------------------
-    iwt r8, #gsu_iso_is_prebaked
-    ldw (r8)
+    iwt ptr, #gsu_iso_is_prebaked
+    ldw (ptr)
     from r0
     sub #0
     beq @fallback_calc_skirt_drops
     nop
 
     ; Fast path: read prebaked drop_ns from cell_ptr + 6
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    move r1, r0         ; r1 = drop_ns byte: drop_s | (drop_n << 4)
+    move drop_ns_b, r0  ; drop_s | (drop_n << 4)
 
     ; Read prebaked drop_ew from cell_ptr + 7
-    inc r7
-    ldb (r7)
+    inc cell_ptr
+    ldb (cell_ptr)
     lob
-    move r2, r0         ; r2 = drop_ew byte: drop_e | (drop_w << 4)
+    move drop_ew_b, r0  ; drop_e | (drop_w << 4)
 
     ; Determine camera-facing NS drop:
-    iwt r8, #gsu_iso_render_frame + map_render_frame::front_ns_edge
-    ldw (r8)            ; 2 = South, 0 = North
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ns_edge
+    ldw (ptr)           ; 2 = South, 0 = North
     from r0
     sub #0
     beq @read_drop_north
     nop
     ; South: byte6 & $0F
-    from r1
+    from drop_ns_b
     and #$0F
     bra @store_drop_ns
     nop
 @read_drop_north:
-    from r1
+    from drop_ns_b
     to r0
     lsr
     with r0
@@ -7925,22 +7898,22 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     lsr
     and #$0F
 @store_drop_ns:
-    iwt r8, #gsu_iso_render_frame + map_render_frame::drop_ns
-    stw (r8)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ns
+    stw (ptr)
 
     ; Determine camera-facing EW drop:
-    iwt r8, #gsu_iso_render_frame + map_render_frame::front_ew_edge
-    ldw (r8)            ; 1 = East, 3 = West
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ew_edge
+    ldw (ptr)           ; 1 = East, 3 = West
     sub #1
     bne @read_drop_west
     nop
     ; East: byte7 & $0F
-    from r2
+    from drop_ew_b
     and #$0F
     bra @store_drop_ew
     nop
 @read_drop_west:
-    from r2
+    from drop_ew_b
     to r0
     lsr
     with r0
@@ -7951,178 +7924,177 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     lsr
     and #$0F
 @store_drop_ew:
-    iwt r8, #gsu_iso_render_frame + map_render_frame::drop_ew
-    stw (r8)
-    iwt r13, #@skirt_drops_done
-    jmp r13
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ew
+    stw (ptr)
+    iwt r15, #@skirt_drops_done
     nop
 
 @fallback_calc_skirt_drops:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::base_height
-    to r1
-    ldw (r7)            ; r1 = h
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::base_height
+    to solid_h
+    ldw (ptr)           ; solid_h = h
 
     ; If current cell is a liquid archetype, liquid has no side walls / skirts (force h=0):
-    iwt r7, #gsu_iso_render_frame + map_render_frame::archetype_id
-    ldw (r7)
-    iwt r8, #$001F
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::archetype_id
+    ldw (ptr)
+    iwt tmp, #$001F
     with r0
-    and r8
-    iwt r8, #PRIM_LIQUID_SHALLOW
+    and tmp
+    iwt tmp, #PRIM_LIQUID_SHALLOW
     from r0
-    cmp r8
+    cmp tmp
     beq @cell_is_liquid
     nop
-    iwt r8, #PRIM_LIQUID_DEEP
+    iwt tmp, #PRIM_LIQUID_DEEP
     from r0
-    cmp r8
+    cmp tmp
     bne :+
     nop
 @cell_is_liquid:
-    iwt r1, #0          ; liquid cells have 0 solid height for skirts
+    iwt solid_h, #0     ; liquid cells have 0 solid height for skirts
 :
 
     ; --- NS neighbor: j_nb = j + 1 (front = South) or j - 1 (front = North) ---
-    move r2, r9         ; r2 = j_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ns_edge
-    ldw (r7)            ; 2 = South, 0 = North
+    move nb_coord, j_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ns_edge
+    ldw (ptr)           ; 2 = South, 0 = North
     add #0
     bne :+
     nop
-    dec r2
-    dec r2
+    dec nb_coord
+    dec nb_coord
 :
-    inc r2              ; r2 = j_nb
-    iwt r3, #0          ; r3 = neighbor height (0 when out of bounds)
-    from r2
+    inc nb_coord        ; nb_coord = j_nb
+    iwt nb_h, #0        ; neighbor height (0 when out of bounds)
+    from nb_coord
     add #0
     bmi @ns_nb_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::rows
-    ldw (r7)
-    from r2
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::rows
+    ldw (ptr)
+    from nb_coord
     sub r0              ; j_nb - rows
     bge @ns_nb_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)            ; r0 = cols
-    mult r2             ; r0 = cols * j_nb
-    add r12             ; + i_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)           ; r0 = cols
+    mult nb_coord       ; r0 = cols * j_nb
+    add i_cur           ; + i_cur
     add r0
     add r0
     add r0              ; * 8 (sizeof map_cell)
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::map_ptr
-    ldw (r7)
+    move nb_h, r0
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::map_ptr
+    ldw (ptr)
     add #8              ; skip map_header
-    add r3
-    move r7, r0
-    ldb (r7)            ; neighbor base_height
+    add nb_h
+    move ptr, r0
+    ldb (ptr)           ; neighbor base_height
     lob
-    move r3, r0
-    inc r7
-    ldb (r7)            ; neighbor archetype_id
+    move nb_h, r0
+    inc ptr
+    ldb (ptr)           ; neighbor archetype_id
     lob
-    iwt r8, #$001F
+    iwt tmp, #$001F
     with r0
-    and r8
-    iwt r8, #PRIM_LIQUID_SHALLOW
+    and tmp
+    iwt tmp, #PRIM_LIQUID_SHALLOW
     from r0
-    cmp r8
+    cmp tmp
     bne :+
     nop
-    inc r3              ; shallow liquid surface is base_height + 1
+    inc nb_h            ; shallow liquid surface is base_height + 1
     bra @ns_nb_done
     nop
 :
-    iwt r8, #PRIM_LIQUID_DEEP
+    iwt tmp, #PRIM_LIQUID_DEEP
     from r0
-    cmp r8
+    cmp tmp
     bne :+
     nop
-    inc r3
-    inc r3              ; deep liquid surface is base_height + 2
+    inc nb_h
+    inc nb_h            ; deep liquid surface is base_height + 2
 :
 @ns_nb_done:
-    from r1
-    sub r3              ; h - h_nb
+    from solid_h
+    sub nb_h            ; h - h_nb
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #gsu_iso_render_frame + map_render_frame::drop_ns
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ns
+    stw (ptr)
 
     ; --- EW neighbor: i_nb = i + 1 (front = East) or i - 1 (front = West) ---
-    move r2, r12        ; r2 = i_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ew_edge
-    ldw (r7)            ; 1 = East, 3 = West
+    move nb_coord, i_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ew_edge
+    ldw (ptr)           ; 1 = East, 3 = West
     sub #1
     beq :+
     nop
-    dec r2
-    dec r2
+    dec nb_coord
+    dec nb_coord
 :
-    inc r2              ; r2 = i_nb
-    iwt r3, #0
-    from r2
+    inc nb_coord        ; nb_coord = i_nb
+    iwt nb_h, #0
+    from nb_coord
     add #0
     bmi @ew_nb_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
-    from r2
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)
+    from nb_coord
     sub r0              ; i_nb - cols
     bge @ew_nb_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)            ; r0 = cols
-    mult r9             ; r0 = cols * j_cur
-    add r2              ; + i_nb
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)           ; r0 = cols
+    mult j_cur          ; r0 = cols * j_cur
+    add nb_coord        ; + i_nb
     add r0
     add r0
     add r0              ; * 8
-    move r3, r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::map_ptr
-    ldw (r7)
+    move nb_h, r0
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::map_ptr
+    ldw (ptr)
     add #8
-    add r3
-    move r7, r0
-    ldb (r7)
+    add nb_h
+    move ptr, r0
+    ldb (ptr)
     lob
-    move r3, r0
-    inc r7
-    ldb (r7)            ; neighbor archetype_id
+    move nb_h, r0
+    inc ptr
+    ldb (ptr)           ; neighbor archetype_id
     lob
-    iwt r8, #$001F
+    iwt tmp, #$001F
     with r0
-    and r8
-    iwt r8, #PRIM_LIQUID_SHALLOW
+    and tmp
+    iwt tmp, #PRIM_LIQUID_SHALLOW
     from r0
-    cmp r8
+    cmp tmp
     bne :+
     nop
-    inc r3              ; shallow liquid surface is base_height + 1
+    inc nb_h            ; shallow liquid surface is base_height + 1
     bra @ew_nb_done
     nop
 :
-    iwt r8, #PRIM_LIQUID_DEEP
+    iwt tmp, #PRIM_LIQUID_DEEP
     from r0
-    cmp r8
+    cmp tmp
     bne :+
     nop
-    inc r3
-    inc r3              ; deep liquid surface is base_height + 2
+    inc nb_h
+    inc nb_h            ; deep liquid surface is base_height + 2
 :
 @ew_nb_done:
-    from r1
-    sub r3
+    from solid_h
+    sub nb_h
     bpl :+
     nop
     iwt r0, #0
 :
-    iwt r7, #gsu_iso_render_frame + map_render_frame::drop_ew
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ew
+    stw (ptr)
 
 @skirt_drops_done:
 
@@ -8131,305 +8103,300 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ;    Anchor.x = (origin_x_q5 + i * sx_x_q5 + j * sz_x_q5 + 16) >> 5
     ;    Anchor.y = (origin_z_q5 + i * sx_y_q5 + j * sz_y_q5 + base_height * (-448) + 16) >> 5
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::is_8x8
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::is_8x8
+    ldw (ptr)
     from r0
     sub #0
     bne @calc_anchor_8x8
     nop
 
     ; Generic loop anchor: gsu_row_anchor_x/z_q5 is already stepped across i!
-    iwt r7, #gsu_iso_row_anchor_x_q5
-    to r1
-    ldw (r7)            ; r1 = cur_anchor_x_q5
-    inc r7
-    inc r7
-    to r2
-    ldw (r7)            ; r2 = cur_anchor_z_q5
+    iwt ptr, #gsu_iso_row_anchor_x_q5
+    to ax
+    ldw (ptr)           ; ax = cur_anchor_x_q5
+    inc ptr
+    inc ptr
+    to ay
+    ldw (ptr)           ; ay = cur_anchor_z_q5
     bra @add_height_to_anchor
     nop
 
 @calc_anchor_8x8:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::origin_x_q5
-    to r1
-    ldw (r7)            ; r1 = anchor_x_q5
-    inc r7
-    inc r7
-    to r2
-    ldw (r7)            ; r2 = anchor_y_q5
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::origin_x_q5
+    to ax
+    ldw (ptr)           ; ax = anchor_x_q5
+    inc ptr
+    inc ptr
+    to ay
+    ldw (ptr)           ; ay = anchor_y_q5
 
     ; + i * sx:
-    move r6, r12        ; mul_b = i_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::sx_x_q5
-    ldw (r7)            ; sx_x_q5
-    to r8
+    move mul_b, i_cur   ; mul_b (r6) = i_cur
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::sx_x_q5
+    ldw (ptr)           ; sx_x_q5
+    to tmp
     lmult
-    with r1
-    add r4
+    with ax
+    add mul_lo
 
-    inc r7
-    inc r7
-    ldw (r7)            ; sx_y_q5
-    to r8
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; sx_y_q5
+    to tmp
     lmult
-    with r2
-    add r4
+    with ay
+    add mul_lo
 
     ; + j * sz:
-    move r6, r9         ; mul_b = j_cur
-    inc r7
-    inc r7
-    ldw (r7)            ; sz_x_q5
-    to r8
+    move mul_b, j_cur   ; mul_b (r6) = j_cur
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; sz_x_q5
+    to tmp
     lmult
-    with r1
-    add r4
+    with ax
+    add mul_lo
 
-    inc r7
-    inc r7
-    ldw (r7)            ; sz_y_q5
-    to r8
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; sz_y_q5
+    to tmp
     lmult
-    with r2
-    add r4
+    with ay
+    add mul_lo
 
 @add_height_to_anchor:
     ; + base_height * (-448) = (h << 6) - (h << 9) without lmult
-    iwt r7, #gsu_iso_render_frame + map_render_frame::base_height
-    ldw (r7)            ; r0 = base_height
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::base_height
+    ldw (ptr)           ; r0 = base_height
     from r0
     sub #0
     beq @height_offset_done
     nop
-    move r6, r0
-    with r6
-    add r6
-    with r6
-    add r6
-    with r6
-    add r6
-    with r6
-    add r6
-    with r6
-    add r6
-    with r6
-    add r6              ; r6 = h << 6
-    move r4, r6
-    with r4
-    add r4
-    with r4
-    add r4
-    with r4
-    add r4              ; r4 = h << 9
-    from r6
-    sub r4              ; r0 = (h << 6) - (h << 9) = -448 * h
-    with r2
+    move h_sh6, r0
+    with h_sh6
+    add h_sh6
+    with h_sh6
+    add h_sh6
+    with h_sh6
+    add h_sh6
+    with h_sh6
+    add h_sh6
+    with h_sh6
+    add h_sh6
+    with h_sh6
+    add h_sh6           ; h_sh6 = h << 6
+    move h_sh9, h_sh6
+    with h_sh9
+    add h_sh9
+    with h_sh9
+    add h_sh9
+    with h_sh9
+    add h_sh9           ; h_sh9 = h << 9
+    from h_sh6
+    sub h_sh9           ; r0 = (h << 6) - (h << 9) = -448 * h
+    with ay
     add r0
 @height_offset_done:
 
     ; Round to integer screen pixels (+16, asr 5):
     iwt r0, #16
-    with r1
+    with ax
     add r0
-    with r1
+    with ax
     asr
-    with r1
+    with ax
     asr
-    with r1
+    with ax
     asr
-    with r1
+    with ax
     asr
-    with r1
+    with ax
     asr
 
-    with r2
+    with ay
     add r0
-    with r2
+    with ay
     asr
-    with r2
+    with ay
     asr
-    with r2
+    with ay
     asr
-    with r2
+    with ay
     asr
-    with r2
+    with ay
     asr
 
     ; Save anchor_x and anchor_y in frame
-    iwt r7, #gsu_iso_render_frame + map_render_frame::anchor_x
-    from r1
-    stw (r7)
-    inc r7
-    inc r7
-    from r2
-    stw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::anchor_x
+    from ax
+    stw (ptr)
+    inc ptr
+    inc ptr
+    from ay
+    stw (ptr)
 
     ; --------------------------------------------------------------------------
     ; 7. Per-Cell Bounding-Box Culling:
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    iwt r11, #318
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    iwt tmp, #318
     with r0
-    add r11
-    move r7, r0         ; r7 = arch_traps_ptr + bbox_xmin
+    add tmp
+    move ptr, r0        ; ptr = arch_traps_ptr + bbox_xmin
 
     ; cell_xmin = anchor_x + bbox_xmin (+318)
-    ldw (r7)            ; r0 = bbox_xmin
+    ldw (ptr)           ; r0 = bbox_xmin
     with r0
-    add r1              ; r0 = bbox_xmin + anchor_x
-    move r3, r0         ; r3 = xmin
+    add ax              ; r0 = bbox_xmin + anchor_x
+    move xmin, r0
 
     ; cell_xmax = anchor_x + bbox_xmax (+320)
-    inc r7
-    inc r7
-    ldw (r7)            ; r0 = bbox_xmax
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; r0 = bbox_xmax
     with r0
-    add r1              ; r0 = bbox_xmax + anchor_x
-    move r4, r0         ; r4 = xmax
+    add ax              ; r0 = bbox_xmax + anchor_x
+    move xmax, r0
 
     ; cell_ymin = anchor_y + bbox_ymin (+322)
-    inc r7
-    inc r7
-    ldw (r7)            ; r0 = bbox_ymin
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; r0 = bbox_ymin
     with r0
-    add r2              ; r0 = bbox_ymin + anchor_y
-    move r5, r0         ; r5 = ymin
+    add ay              ; r0 = bbox_ymin + anchor_y
+    move ymin, r0
 
     ; max_drop = max(drop_ns, drop_ew)
-    iwt r8, #gsu_iso_render_frame + map_render_frame::drop_ns
-    to r6
-    ldw (r8)            ; r6 = max_drop
-    inc r8
-    inc r8
-    to r14
-    ldw (r8)            ; r14 = drop_ew
-    from r14
-    sub r6
+    iwt frame_ptr, #gsu_iso_render_frame + map_render_frame::drop_ns
+    to max_drop
+    ldw (frame_ptr)
+    inc frame_ptr
+    inc frame_ptr
+    to drop_ew_v
+    ldw (frame_ptr)
+    from drop_ew_v
+    sub max_drop
     blt @skip_max_drop
     nop
-    move r6, r14
+    move max_drop, drop_ew_v
 @skip_max_drop:
     ; drop_px = max_drop * 14 = (max_drop << 4) - (max_drop << 1)
-    move r8, r6
-    with r8
-    add r8              ; r8 = max_drop * 2
-    move r14, r8
-    with r8
-    add r8              ; * 4
-    with r8
-    add r8              ; * 8
-    with r8
-    add r8              ; * 16
-    with r8
-    sub r14             ; * 14
+    with max_drop
+    add max_drop        ; max_drop * 2
+    move tmp, max_drop
+    with max_drop
+    add max_drop        ; * 4
+    with max_drop
+    add max_drop        ; * 8
+    with max_drop
+    add max_drop        ; * 16
+    with max_drop
+    sub tmp             ; * 14
 
     ; cell_ymax = anchor_y + bbox_ymax (+324) + drop_px
-    inc r7
-    inc r7
-    ldw (r7)            ; r0 = bbox_ymax
+    inc ptr
+    inc ptr
+    ldw (ptr)           ; r0 = bbox_ymax
     with r0
-    add r2
+    add ay
     with r0
-    add r8
-    move r6, r0         ; r6 = ymax
+    add max_drop
+    move ymax, r0
 
     ; --- Vertical Screen Culling [0, 160) ---
     ; If ymax < 0: cull
-    with r6
+    with ymax
     add #0
     blt :+
     nop
     bra @vert_y_ok
     nop
 :
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 
 @vert_y_ok:
     ; If ymin >= GSU_ISO_SCREEN_H: cull
-    iwt r14, #GSU_ISO_SCREEN_H
-    from r5
-    sub r14
+    iwt tmp, #GSU_ISO_SCREEN_H
+    from ymin
+    sub tmp
     blt :+
     nop
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 :
     ; --- Horizontal Frame Half Culling ---
-    iwt r7, #gsu_iso_render_frame + map_render_frame::frame_half
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::frame_half
+    ldw (ptr)
     with r0
     add #0
-    bmi @cell_visible
+    bpl :+
     nop
+    iwt r15, #@cell_visible
+    nop
+:
     bne @check_half_1
     nop
 
     ; Pass 0 (Half 0): screen X in [0, 128)
     ; If xmax < 0: cull
-    with r4
+    with xmax
     add #0
     blt :+
     nop
     bra @pass0_xmax_ok
     nop
 :
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 
 @pass0_xmax_ok:
     ; If xmin >= 128: cull
-    iwt r14, #128
-    from r3
-    sub r14
+    iwt tmp, #128
+    from xmin
+    sub tmp
     blt :+
     nop
 .ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
     ; Pass-1-only cell [128..VIEWPORT_W-1]: project entity_out[] during Pass 0
     ; so 65816 can stage Tier-1 OAM before Pass 1 completes.
-    iwt r14, #GSU_ISO_VIEWPORT_W
-    from r3
-    cmp r14
+    iwt tmp, #GSU_ISO_VIEWPORT_W
+    from xmin
+    cmp tmp
     bge @pass0_cull
     nop
     _gsu_iso_lookup_cell_entity @pass0_cull
-    move r2, r0
-    lm r1, (gsu_iso_active_desc_ptr)
-    call gsu_sprite_mask_project_cell r1, r2
+    move ent_slot, r0
+    lm desc_p, (gsu_iso_active_desc_ptr)
+    call gsu_sprite_mask_project_cell desc_p, ent_slot
 @pass0_cull:
 .endif
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 :
-    iwt r13, #@cell_visible
-    jmp r13
+    iwt r15, #@cell_visible
     nop
 
 @check_half_1:
     ; Pass 1 (Half 1): screen X in [128, GSU_ISO_VIEWPORT_W)
     ; If xmax < 128: cull
-    iwt r14, #128
-    from r4
-    sub r14
+    iwt tmp, #128
+    from xmax
+    sub tmp
     bge :+
     nop
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 :
     ; If xmin >= GSU_ISO_VIEWPORT_W: cull
-    iwt r14, #GSU_ISO_VIEWPORT_W
-    from r3
-    sub r14
+    iwt tmp, #GSU_ISO_VIEWPORT_W
+    from xmin
+    sub tmp
     blt :+
     nop
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 :
 
@@ -8437,42 +8404,41 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
     ; 8. Optional Trace Recording for Traversal & Culling Verification
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::debug_order_ptr
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::debug_order_ptr
+    ldw (ptr)
     with r0
     add #0
     beq @do_stamping
     nop
-    move r11, r0        ; r11 = debug_order_ptr
+    move dbg_ptr, r0
 
     ; Write (i_cur << 8) | j_cur to debug_order_ptr
-    from r12
-    to r14
+    from i_cur
+    to packed_ij
     swap
-    iwt r7, #$00FF
-    from r9
-    to r8
-    and r7
-    with r14
-    or r8
-    from r14
-    stw (r11)
-    inc r11
-    inc r11
-    iwt r7, #gsu_iso_render_frame + map_render_frame::debug_order_ptr
-    from r11
-    stw (r7)           ; update debug_order_ptr in frame
+    iwt tmp, #$00FF
+    from j_cur
+    to acc
+    and tmp
+    with packed_ij
+    or acc
+    from packed_ij
+    stw (dbg_ptr)
+    inc dbg_ptr
+    inc dbg_ptr
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::debug_order_ptr
+    from dbg_ptr
+    stw (ptr)           ; update debug_order_ptr in frame
 
     ; Increment debug_count (+12)
-    inc r7
-    inc r7
-    ldw (r7)
+    inc ptr
+    inc ptr
+    ldw (ptr)
     inc r0
-    stw (r7)
+    stw (ptr)
 
     ; When debug_order_ptr is non-zero, skip trapezoid stamping for pure traversal tests
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 
 @do_stamping:
@@ -8483,40 +8449,38 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
 
     ; --- 9A: Stamp ARCH_SKIRT_NS (drop_ns steps) ---
-    iwt r7, #gsu_iso_render_frame + map_render_frame::drop_ns
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ns
+    ldw (ptr)
     with r0
     add #0
     bne @skirt_ns_drop_nonzero
     nop
-    iwt r13, #@skirt_ns_done
-    jmp r13
+    iwt r15, #@skirt_ns_done
     nop
 @skirt_ns_drop_nonzero:
-    move r8, r0         ; r8 = drop_ns (camera-facing NS face, derived above)
+    move drop_val, r0   ; drop_ns (camera-facing NS face, derived above)
 
 @skirt_ns_drop_ok:
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    iwt r11, #106
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    iwt tmp, #106
     with r0
-    add r11             ; skirt_ns_count
-    move r7, r0
-    ldw (r7)
+    add tmp             ; skirt_ns_count
+    move ptr, r0
+    ldw (ptr)
     with r0
     add #0
     bne @skirt_ns_count_ok
     nop
-    iwt r13, #@skirt_ns_done
-    jmp r13
+    iwt r15, #@skirt_ns_done
     nop
 @skirt_ns_count_ok:
-    move r9, r0         ; r9 = skirt_ns_count
+    move trap_cnt, r0   ; skirt_ns_count
 
     ; U offset for NS skirt = (i_cur * 32) << 8 = i_cur << 13:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    ldw (ptr)
     swap                ; r0 = i_cur << 8
     with r0
     add r0              ; << 9
@@ -8528,25 +8492,31 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     add r0              ; << 12
     with r0
     add r0              ; << 13
-    move r5, r0         ; r5 = u_offset in Q8.8
+    move u_off, r0      ; u_offset in Q8.8
 
     ; Skirt texture ID
-    iwt r7, #gsu_iso_render_frame + map_render_frame::skirt_tex_id
-    to r11
-    ldw (r7)            ; r11 = skirt_tex_id
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::skirt_tex_id
+    to tex_id
+    ldw (ptr)
 
     ; Fast path: merged vertical skirt for drop_ns >= 2 (<= 3 traps total!)
-    from r8
+    from drop_val
     sub #2
     blt @ns_1h_fallback
     nop
+    ; Hand off to gsu_iso_stamp_merged_skirt raw ABI (r1, r2, r3, r5)
+    move r5, u_off
+    move r2, drop_val
+    move r3, tex_id
     iwt r1, #gsu_merged_skirt_ns
-    move r2, r8
-    move r3, r11
     call gsu_iso_stamp_merged_skirt
     iwt r15, #@skirt_ns_done
     nop
 @ns_1h_fallback:
+    ; Hand off to raw loop/queue-trap ABI (r8=drop, r9=trap_cnt, r5=u_off; preserved by gsu_iso_queue_trap)
+    move r8, drop_val
+    move r9, trap_cnt
+    move r5, u_off
 
     ; Loop over vertical steps s = 0 .. drop_ns - 1
     iwt r12, #0         ; r12 = s = 0
@@ -8597,47 +8567,44 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     sub r8
     bge @skirt_ns_done
     nop
-    iwt r13, #@ns_step_loop
-    jmp r13
+    iwt r15, #@ns_step_loop
     nop
 
 @skirt_ns_done:
 
     ; --- 9B: Stamp ARCH_SKIRT_EW (drop_ew steps) ---
-    iwt r7, #gsu_iso_render_frame + map_render_frame::drop_ew
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::drop_ew
+    ldw (ptr)
     with r0
     add #0
     bne @skirt_ew_drop_nonzero
     nop
-    iwt r13, #@skirt_ew_done
-    jmp r13
+    iwt r15, #@skirt_ew_done
     nop
 @skirt_ew_drop_nonzero:
-    move r8, r0         ; r8 = drop_ew (camera-facing EW face, derived above)
+    move drop_val, r0   ; drop_ew (camera-facing EW face, derived above)
 
 @skirt_ew_drop_ok:
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    iwt r11, #212
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    iwt tmp, #212
     with r0
-    add r11             ; skirt_ew_count
-    move r7, r0
-    ldw (r7)
+    add tmp             ; skirt_ew_count
+    move ptr, r0
+    ldw (ptr)
     with r0
     add #0
     bne @skirt_ew_count_ok
     nop
-    iwt r13, #@skirt_ew_done
-    jmp r13
+    iwt r15, #@skirt_ew_done
     nop
 @skirt_ew_count_ok:
-    move r9, r0         ; r9 = skirt_ew_count
+    move trap_cnt, r0   ; skirt_ew_count
 
     ; U offset for EW skirt = (j_cur * 32) << 8 = j_cur << 13:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    ldw (ptr)
     swap                ; r0 = j_cur << 8
     with r0
     add r0              ; << 9
@@ -8649,25 +8616,31 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     add r0              ; << 12
     with r0
     add r0              ; << 13
-    move r5, r0         ; r5 = u_offset in Q8.8
+    move u_off, r0      ; u_offset in Q8.8
 
     ; Skirt texture ID
-    iwt r7, #gsu_iso_render_frame + map_render_frame::skirt_tex_id
-    to r11
-    ldw (r7)            ; r11 = skirt_tex_id
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::skirt_tex_id
+    to tex_id
+    ldw (ptr)
 
     ; Fast path: merged vertical skirt for drop_ew >= 2 (<= 3 traps total!)
-    from r8
+    from drop_val
     sub #2
     blt @ew_1h_fallback
     nop
+    ; Hand off to gsu_iso_stamp_merged_skirt raw ABI (r1, r2, r3, r5)
+    move r5, u_off
+    move r2, drop_val
+    move r3, tex_id
     iwt r1, #gsu_merged_skirt_ew
-    move r2, r8
-    move r3, r11
     call gsu_iso_stamp_merged_skirt
     iwt r15, #@skirt_ew_done
     nop
 @ew_1h_fallback:
+    ; Hand off to raw loop/queue-trap ABI (r8=drop, r9=trap_cnt, r5=u_off; preserved by gsu_iso_queue_trap)
+    move r8, drop_val
+    move r9, trap_cnt
+    move r5, u_off
 
     ; Loop over vertical steps s = 0 .. drop_ew - 1
     iwt r12, #0         ; r12 = s = 0
@@ -8718,8 +8691,7 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     sub r8
     bge @skirt_ew_done
     nop
-    iwt r13, #@ew_step_loop
-    jmp r13
+    iwt r15, #@ew_step_loop
     nop
 
 @skirt_ew_done:
@@ -8727,51 +8699,48 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
     ; Step 1B: Flat Cell Floor (PRIM_FLAT, PRIM_PILLAR, PRIM_FOLIAGE_CROSS)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::archetype_id
-    ldw (r7)
-    iwt r1, #$001F
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::archetype_id
+    ldw (ptr)
+    iwt tmp, #$001F
     with r0
-    and r1              ; r0 = base archetype A
+    and tmp             ; r0 = base archetype A
     beq @stamp_step_1b_floor
     nop
-    move r8, r0         ; preserve base archetype A in r8 for non-destructive comparisons
-    iwt r1, #PRIM_PILLAR
-    from r8
-    sub r1
+    move arch_a, r0     ; preserve base archetype A for non-destructive comparisons
+    iwt tmp, #PRIM_PILLAR
+    from arch_a
+    sub tmp
     beq @stamp_step_1b_floor
     nop
-    iwt r1, #PRIM_FOLIAGE_CROSS
-    from r8
-    sub r1
+    iwt tmp, #PRIM_FOLIAGE_CROSS
+    from arch_a
+    sub tmp
     beq @stamp_step_1b_floor
     nop
-    iwt r13, #@step_1b_done
-    jmp r13
+    iwt r15, #@step_1b_done
     nop
 
 @stamp_step_1b_floor:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    move r2, r0         ; r2 = arch_traps_ptr
-    ldw (r2)
-    move r9, r0         ; r9 = flat_count
-    with r9
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    move trap_ptr, r0   ; trap_ptr = arch_traps_ptr
+    ldw (trap_ptr)
+    move trap_cnt, r0   ; trap_cnt = flat_count
+    with trap_cnt
     add #0
     bne @flat_count_ok
     nop
-    iwt r13, #@step_1b_done
-    jmp r13
+    iwt r15, #@step_1b_done
     nop
 @flat_count_ok:
 
     ; Pointer to first cached_trap in flat_traps:
-    inc r2
-    inc r2
-    move r1, r2         ; r1 = arch_traps_ptr + flat_traps (+2)
+    inc trap_ptr
+    inc trap_ptr        ; trap_ptr = arch_traps_ptr + flat_traps (+2)
 
     ; u_offset = (i_cur * 32) << 8 = i_cur << 13:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    ldw (ptr)
     swap                ; r0 = i_cur << 8
     with r0
     add r0              ; << 9
@@ -8783,19 +8752,22 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     add r0              ; << 12
     with r0
     add r0              ; << 13
-    move r5, r0         ; r5 = u_offset in Q8.8
+    move u_off, r0      ; u_offset in Q8.8
 
     ; v_offset = (j_cur * 32) << gsu_runtime_stride_shift:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    ldw (r7)
-    _gsu_iso_v_offset_32 r6, r2
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    ldw (ptr)
+    _gsu_iso_v_offset_32 v_off, ptr
 
-    ; Load cell top_tex_id, anchor_x, anchor_y once for all flat traps:
+    ; Hand off to raw gsu_iso_queue_trap ABI (r1..r7, r14)
+    move r1, trap_ptr
+    move r5, u_off
+    move r6, v_off
+    move r14, trap_cnt
     lm r7, (gsu_iso_render_frame + map_render_frame::top_tex_id)
     lm r3, (gsu_iso_render_frame + map_render_frame::anchor_x)
     lm r4, (gsu_iso_render_frame + map_render_frame::anchor_y)
     ibt r2, #0
-    move r14, r9        ; r14 = trap counter
 @flat_trap_loop:
     call gsu_iso_queue_trap
     iwt r0, #.sizeof(cached_trap)
@@ -8810,131 +8782,129 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
     ; Step 2: Back Edge Panels (receding edges in current yaw quadrant)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_flags
-    ldw (r7)
-    move r8, r0         ; r8 = panel_flags
-    iwt r1, #$000F
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    ldw (ptr)
+    move panel_f, r0
+    iwt tmp, #$000F
     with r0
-    and r1
+    and tmp
     beq @step_2_done
     nop
 
     ; Check Back NS edge:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ns_mask
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ns_mask
+    ldw (ptr)
     with r0
-    and r8
+    and panel_f
     beq @check_back_ew
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ns_edge
-    ldw (r7)
-    move r1, r0
-    call gsu_iso_stamp_edge_panel r1
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ns_edge
+    ldw (ptr)
+    move edge_arg, r0
+    call gsu_iso_stamp_edge_panel edge_arg
 
 @check_back_ew:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_flags
-    ldw (r7)
-    move r8, r0         ; reload panel_flags (clobbered by gsu_iso_stamp_edge_panel)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ew_mask
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    ldw (ptr)
+    move panel_f, r0    ; reload panel_flags (not kept live across call)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ew_mask
+    ldw (ptr)
     with r0
-    and r8
+    and panel_f
     beq @step_2_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::back_ew_edge
-    ldw (r7)
-    move r1, r0
-    call gsu_iso_stamp_edge_panel r1
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::back_ew_edge
+    ldw (ptr)
+    move edge_arg, r0
+    call gsu_iso_stamp_edge_panel edge_arg
 
 @step_2_done:
 
     ; --- Step 3: Stamp Archetype (Top Cap & Faces) ---
-    iwt r7, #gsu_iso_render_frame + map_render_frame::archetype_id
-    ldw (r7)
-    move r8, r0         ; r8 = archetype_id
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::archetype_id
+    ldw (ptr)
+    move arch_id, r0
 
-    ; base archetype A = r8 & $1F
-    move r1, r8
-    iwt r2, #$001F
-    with r1
-    and r2              ; r1 = A
+    ; base archetype A = arch_id & $1F
+    move arch_a, arch_id
+    iwt tmp, #$001F
+    with arch_a
+    and tmp
 
     ; If PRIM_FLAT (A == 0), skip Step 3 (already stamped in Step 1B before Step 2)
-    with r1
+    with arch_a
     add #0
     bne @step_3_not_flat
     nop
-    iwt r13, #@step_3b_cell_highlight
-    jmp r13
+    iwt r15, #@step_3b_cell_highlight
     nop
 @step_3_not_flat:
 
-    with r1
-    add r1
-    with r1
-    add r1              ; r1 = A << 2
+    move lut_off, arch_a
+    with lut_off
+    add lut_off
+    with lut_off
+    add lut_off         ; lut_off = A << 2
 
-    ; rot R = (r8 >> 6) & 3
-    move r0, r8
+    ; rot R = (arch_id >> 6) & 3
+    move r0, arch_id
     with r0
     add r0
     with r0
     add r0
     swap
-    iwt r2, #3
+    iwt tmp, #3
     with r0
-    and r2              ; r0 = R
+    and tmp             ; r0 = R
 
-    with r1
-    add r0              ; r1 = lut_index = (A << 2) | R
-    with r1
-    add r1              ; r1 = lut_byte_offset = lut_index * 2
+    with lut_off
+    add r0              ; lut_index = (A << 2) | R
+    with lut_off
+    add lut_off         ; lut_byte_offset = lut_index * 2
 
     ; Check bounds: lut_byte_offset < 128 (64 entries * 2)
     iwt r0, #128
-    from r1
+    from lut_off
     sub r0
     blt @arch_lut_bounds_ok
     nop
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 @arch_lut_bounds_ok:
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
-    iwt r2, #326        ; offset of arch_lut
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
+    iwt tmp, #326       ; offset of arch_lut
     with r0
-    add r2
+    add tmp
     with r0
-    add r1
-    move r7, r0
-    ldw (r7)
-    move r2, r0         ; r2 = entry_offset from arch_traps_ptr
+    add lut_off
+    move ptr, r0
+    ldw (ptr)
+    move entry_off, r0  ; entry_offset from arch_traps_ptr
 
-    iwt r7, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::arch_traps_ptr
+    ldw (ptr)
     with r0
-    add r2
-    move r1, r0         ; r1 = &arch_traps_ptr[entry_offset] = ptr to trap_count
-    ldw (r1)
-    move r9, r0         ; r9 = trap_count
-    with r9
+    add entry_off
+    move trap_ptr, r0   ; &arch_traps_ptr[entry_offset] = ptr to trap_count
+    ldw (trap_ptr)
+    move trap_cnt, r0
+    with trap_cnt
     add #0
     bne @arch_trap_count_ok
     nop
-    iwt r13, #@step_3b_cell_highlight
-    jmp r13
+    iwt r15, #@step_3b_cell_highlight
     nop
 @arch_trap_count_ok:
 
     ; Pointer to first cached_trap
-    inc r1
-    inc r1              ; r1 = &first cached_trap
+    inc trap_ptr
+    inc trap_ptr
 
     ; u_offset = (i_cur * 32) << 8 = i_cur << 13:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    ldw (ptr)
     swap                ; r0 = i_cur << 8
     with r0
     add r0              ; << 9
@@ -8946,20 +8916,23 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     add r0              ; << 12
     with r0
     add r0              ; << 13
-    move r5, r0         ; r5 = u_offset in Q8.8
+    move u_off, r0      ; u_offset in Q8.8
 
     ; v_offset = (j_cur * 32) << gsu_runtime_stride_shift:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    ldw (r7)
-    _gsu_iso_v_offset_32 r6, r2
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    ldw (ptr)
+    _gsu_iso_v_offset_32 v_off, ptr
 
-    ; Load cell top_tex_id, skirt_tex_id, anchor_x, anchor_y once:
+    ; Hand off to raw gsu_iso_queue_trap ABI (r1..r8, r12, r14)
+    move r1, trap_ptr
+    move r5, u_off
+    move r6, v_off
+    move r14, trap_cnt
     lm r8, (gsu_iso_render_frame + map_render_frame::top_tex_id)
     lm r12, (gsu_iso_render_frame + map_render_frame::skirt_tex_id)
     lm r3, (gsu_iso_render_frame + map_render_frame::anchor_x)
     lm r4, (gsu_iso_render_frame + map_render_frame::anchor_y)
     ibt r2, #0
-    move r14, r9
 @archetype_trap_loop:
     ; Read compiled surface type (+24) without mutating ARCH_TRAPS!
     iwt r0, #24
@@ -9004,32 +8977,31 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     beq @step_4_unit_hook
     nop
     ; Compute cell_idx = j_cur * cols + i_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    to r1
-    ldw (r7)
-    umult r1                    ; r0 = j_cur * cols
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    to r1
-    ldw (r7)
-    add r1                      ; r0 = cell_idx
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (ptr)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    to tmp
+    ldw (ptr)
+    umult tmp                   ; r0 = j_cur * cols
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    to tmp
+    ldw (ptr)
+    add tmp                     ; r0 = cell_idx
     ; Read desc->cell_highlights[cell_idx] (+208)
-    iwt r1, #gsu_scene_descriptor::cell_highlights
-    lm r7, (gsu_iso_active_desc_ptr)
-    with r7
-    add r1
-    with r7
+    iwt tmp, #gsu_scene_descriptor::cell_highlights
+    lm ptr, (gsu_iso_active_desc_ptr)
+    with ptr
+    add tmp
+    with ptr
     add r0
-    ldb (r7)
+    ldb (ptr)
     lob
     moves r0, r0
     beq @step_4_unit_hook
     nop
-    gsu_stack_push r0
+    move hl_code, r0            ; live across flush call (auto caller-saved)
     call gsu_iso_flush_trap_batch
-    gsu_stack_pop r1            ; r1 = highlight code (1..3)
-    call gsu_iso_stamp_cell_highlight r1
+    call gsu_iso_stamp_cell_highlight hl_code
 .endif
 
 @step_4_unit_hook:
@@ -9041,11 +9013,10 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
 @unit_hook:
 .ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
     _gsu_iso_lookup_cell_entity @step_4_unit_done
-    gsu_stack_push r0
+    move ent_slot, r0           ; live across flush call (auto caller-saved)
     call gsu_iso_flush_trap_batch
-    gsu_stack_pop r2            ; r2 = entity slot index (0..7)
-    lm r1, (gsu_iso_active_desc_ptr)
-    call gsu_sprite_mask_stamp_cell r1, r2
+    lm desc_p, (gsu_iso_active_desc_ptr)
+    call gsu_sprite_mask_stamp_cell desc_p, ent_slot
 @step_4_unit_done:
 .else
     nop
@@ -9054,87 +9025,85 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
     ; Step 5: Front Edge Panels (camera-facing edges in current yaw quadrant)
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_flags
-    ldw (r7)
-    move r8, r0         ; r8 = panel_flags
-    iwt r1, #$000F
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    ldw (ptr)
+    move panel_f, r0
+    iwt tmp, #$000F
     with r0
-    and r1
+    and tmp
     beq @step_5_done
     nop
 
     ; Check Front NS edge:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ns_mask
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ns_mask
+    ldw (ptr)
     with r0
-    and r8
+    and panel_f
     beq @check_front_ew
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ns_edge
-    ldw (r7)
-    move r1, r0
-    call gsu_iso_stamp_edge_panel r1
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ns_edge
+    ldw (ptr)
+    move edge_arg, r0
+    call gsu_iso_stamp_edge_panel edge_arg
 
 @check_front_ew:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::panel_flags
-    ldw (r7)
-    move r8, r0         ; reload panel_flags (clobbered by gsu_iso_stamp_edge_panel)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ew_mask
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
+    ldw (ptr)
+    move panel_f, r0    ; reload panel_flags (not kept live across call)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ew_mask
+    ldw (ptr)
     with r0
-    and r8
+    and panel_f
     beq @step_5_done
     nop
-    iwt r7, #gsu_iso_render_frame + map_render_frame::front_ew_edge
-    ldw (r7)
-    move r1, r0
-    call gsu_iso_stamp_edge_panel r1
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::front_ew_edge
+    ldw (ptr)
+    move edge_arg, r0
+    call gsu_iso_stamp_edge_panel edge_arg
 
 @step_5_done:
-    iwt r13, #@cull_cell
-    jmp r13
+    iwt r15, #@cull_cell
     nop
 
 @cull_cell:
-    iwt r7, #gsu_iso_render_frame + map_render_frame::is_8x8
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::is_8x8
+    ldw (ptr)
     with r0
     add #0
     beq @advance_generic_i_loop
     nop
 
     ; 8x8 Mode: Advance cell_idx
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cell_idx
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::cell_idx
+    ldw (ptr)
     inc r0
-    stw (r7)
-    iwt r1, #64
+    stw (ptr)
+    iwt tmp, #64
     from r0
-    sub r1
+    sub tmp
     beq @render_done
     nop
-    iwt r13, #@loop_8x8_top
-    jmp r13
+    iwt r15, #@loop_8x8_top
     nop
 
 @advance_generic_i_loop:
     ; --------------------------------------------------------------------------
     ; 10. Advance I Loop
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_rem
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_rem
+    ldw (ptr)
     dec r0
     beq @i_loop_done
     nop
-    move r14, r0        ; r14 = new i_rem
+    move i_rem, r0
 
     ; Advance i_cur += i_step, and step cur_cell_ptr and cur_anchor_x/z_q5
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    to r12
-    ldw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_step
-    ldw (r7)
-    with r12
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_cur
+    to i_cur
+    ldw (ptr)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::i_step
+    ldw (ptr)
+    with i_cur
     add r0
     from r0
     sub #0
@@ -9142,88 +9111,86 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     nop
 
     ; i_step == +1:
-    iwt r7, #gsu_iso_row_cell_offset
-    ldw (r7)
+    iwt ptr, #gsu_iso_row_cell_offset
+    ldw (ptr)
     add #8
-    stw (r7)
+    stw (ptr)
 
-    iwt r8, #gsu_iso_render_frame + map_render_frame::sx_x_q5
-    to r1
-    ldw (r8)
-    iwt r7, #gsu_iso_row_anchor_x_q5
-    ldw (r7)
-    add r1
-    stw (r7)
+    iwt frame_ptr, #gsu_iso_render_frame + map_render_frame::sx_x_q5
+    to tmp
+    ldw (frame_ptr)
+    iwt ptr, #gsu_iso_row_anchor_x_q5
+    ldw (ptr)
+    add tmp
+    stw (ptr)
 
-    inc r8
-    inc r8
-    to r1
-    ldw (r8)            ; sx_y_q5
-    inc r7
-    inc r7
-    ldw (r7)
-    add r1
-    stw (r7)
+    inc frame_ptr
+    inc frame_ptr
+    to tmp
+    ldw (frame_ptr)     ; sx_y_q5
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    add tmp
+    stw (ptr)
     bra @step_i_done
     nop
 
 @step_i_neg:
     ; i_step == -1:
-    iwt r7, #gsu_iso_row_cell_offset
-    ldw (r7)
+    iwt ptr, #gsu_iso_row_cell_offset
+    ldw (ptr)
     sub #8
-    stw (r7)
+    stw (ptr)
 
-    iwt r8, #gsu_iso_render_frame + map_render_frame::sx_x_q5
-    to r1
-    ldw (r8)
-    iwt r7, #gsu_iso_row_anchor_x_q5
-    ldw (r7)
-    sub r1
-    stw (r7)
+    iwt frame_ptr, #gsu_iso_render_frame + map_render_frame::sx_x_q5
+    to tmp
+    ldw (frame_ptr)
+    iwt ptr, #gsu_iso_row_anchor_x_q5
+    ldw (ptr)
+    sub tmp
+    stw (ptr)
 
-    inc r8
-    inc r8
-    to r1
-    ldw (r8)            ; sx_y_q5
-    inc r7
-    inc r7
-    ldw (r7)
-    sub r1
-    stw (r7)
+    inc frame_ptr
+    inc frame_ptr
+    to tmp
+    ldw (frame_ptr)     ; sx_y_q5
+    inc ptr
+    inc ptr
+    ldw (ptr)
+    sub tmp
+    stw (ptr)
 
 @step_i_done:
-    ; Reload j_cur into r9 for next i_loop_top
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    to r9
-    ldw (r7)
+    ; Reload j_cur for next i_loop_top
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    to j_cur
+    ldw (ptr)
 
-    iwt r13, #@i_loop_top
-    jmp r13
+    iwt r15, #@i_loop_top
     nop
 
 @i_loop_done:
     ; --------------------------------------------------------------------------
     ; 11. Advance J Loop
     ; --------------------------------------------------------------------------
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_rem
-    ldw (r7)
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_rem
+    ldw (ptr)
     dec r0
     beq @render_done
     nop
-    move r11, r0        ; r11 = new j_rem
+    move j_rem, r0
 
     ; Advance j_cur += j_step
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    ldw (r7)
-    move r9, r0
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_step
-    ldw (r7)
-    with r9
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_cur
+    ldw (ptr)
+    move j_cur, r0
+    iwt ptr, #gsu_iso_render_frame + map_render_frame::j_step
+    ldw (ptr)
+    with j_cur
     add r0
 
-    iwt r13, #@j_loop_top
-    jmp r13
+    iwt r15, #@j_loop_top
     nop
 
 @render_done:
@@ -9263,6 +9230,8 @@ endfunction
 ; ==============================================================================
 function gsu_iso_render_from_descriptor desc_ptr, frame_half
     register desc_ptr = r1, frame_half = r2
+    register ptr, cam_yaw, cam_cx, cam_cy, cached_yaw
+    register a1, a2, a3, a4, a5, a6
 
     ; Ensure ROMBR = $04 (trig/reciprocal LUTs) and RAMBR = 0 ($70 working RAM)
     ibt r0, #$04
@@ -9275,75 +9244,76 @@ function gsu_iso_render_from_descriptor desc_ptr, frame_half
 
     ; Pass 1 skips camera sync, archetype compilation & origin update
     moves frame_half, frame_half
-    bne @desc_pass1
+    beq :+
     nop
+    iwt r15, #@desc_pass1
+    nop
+:
 
     ; --- Pass 0: Read camera state from Scene Render Descriptor ---
     ; desc_ptr + 0 = cam_yaw, +2 = cam_center_x, +4 = cam_center_y
-    move r7, desc_ptr
-    to r3
-    ldw (r7)                    ; r3 = desc.cam_yaw
-    inc r7
-    inc r7
-    to r4
-    ldw (r7)                    ; r4 = desc.cam_center_x
-    inc r7
-    inc r7
-    to r5
-    ldw (r7)                    ; r5 = desc.cam_center_y
+    move ptr, desc_ptr
+    to cam_yaw
+    ldw (ptr)                   ; desc.cam_yaw
+    inc ptr
+    inc ptr
+    to cam_cx
+    ldw (ptr)                   ; desc.cam_center_x
+    inc ptr
+    inc ptr
+    to cam_cy
+    ldw (ptr)                   ; desc.cam_center_y
 
     ; Write center_x (+6) and center_y (+8) into ISO_CAM
-    iwt r7, #(ISO_CAM + 6)
-    from r4
-    stw (r7)                    ; ISO_CAM.center_x = cam_center_x
-    inc r7
-    inc r7
-    from r5
-    stw (r7)                    ; ISO_CAM.center_y = cam_center_y
+    iwt ptr, #(ISO_CAM + 6)
+    from cam_cx
+    stw (ptr)                   ; ISO_CAM.center_x = cam_center_x
+    inc ptr
+    inc ptr
+    from cam_cy
+    stw (ptr)                   ; ISO_CAM.center_y = cam_center_y
 
     ; Recompile archetypes only when cam_yaw != CACHED_YAW
-    lm r6, (CACHED_YAW)
-    from r3
-    cmp r6
+    lm cached_yaw, (CACHED_YAW)
+    from cam_yaw
+    cmp cached_yaw
     beq @desc_yaw_clean
     nop
 
-    iwt r1, #ISO_CAM
-    move r2, r3                 ; r2 = desc.cam_yaw
-    call iso_camera_set_yaw r1, r2
-
-    iwt r1, #ISO_CAM
-    iwt r2, #ISO_BASIS
-    iwt r3, #LATTICE_V2
-    iwt r4, #ARCH_TRAPS
-    iwt r5, #CACHED_YAW
-    call gsu_iso_compile_archetypes r1, r2, r3, r4, r5
+    iwt a1, #ISO_CAM
+    call iso_camera_set_yaw a1, cam_yaw
+    iwt a1, #ISO_CAM
+    iwt a2, #ISO_BASIS
+    iwt a3, #LATTICE_V2
+    iwt a4, #ARCH_TRAPS
+    iwt a5, #CACHED_YAW
+    call gsu_iso_compile_archetypes a1, a2, a3, a4, a5
 
 @desc_yaw_clean:
     ; Recompute grid screen origin from ISO_CAM
-    iwt r1, #MAP_BUF
-    iwt r2, #ISO_CAM
-    call gsu_iso_update_origin r1, r2
+    iwt a1, #MAP_BUF
+    iwt a2, #ISO_CAM
+    call gsu_iso_update_origin a1, a2
 
     ; Render Pass 0 (left half X in [0..127])
-    iwt r1, #MAP_BUF
-    iwt r2, #ISO_CAM
-    iwt r3, #ISO_BASIS
-    iwt r4, #ARCH_TRAPS
-    iwt r5, #0
-    iwt r6, #0
-    call gsu_iso_render r1, r2, r3, r4, r5, r6
+    iwt a1, #MAP_BUF
+    iwt a2, #ISO_CAM
+    iwt a3, #ISO_BASIS
+    iwt a4, #ARCH_TRAPS
+    ibt a5, #0
+    ibt a6, #0
+    call gsu_iso_render a1, a2, a3, a4, a5, a6
     return
 
 @desc_pass1:
     ; Render Pass 1 (right half X in [128..GSU_ISO_VIEWPORT_W-1])
-    iwt r1, #MAP_BUF
-    iwt r2, #ISO_CAM
-    iwt r3, #ISO_BASIS
-    iwt r4, #ARCH_TRAPS
-    iwt r5, #1
-    iwt r6, #0
-    call gsu_iso_render r1, r2, r3, r4, r5, r6
+    iwt a1, #MAP_BUF
+    iwt a2, #ISO_CAM
+    iwt a3, #ISO_BASIS
+    iwt a4, #ARCH_TRAPS
+    ibt a5, #1
+    ibt a6, #0
+    call gsu_iso_render a1, a2, a3, a4, a5, a6
     return
 endfunction
 .endif ; !GSU_ISO_NO_DEFAULT_BUFFERS
