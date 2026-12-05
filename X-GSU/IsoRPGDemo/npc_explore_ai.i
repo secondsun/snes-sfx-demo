@@ -87,13 +87,17 @@ _ai_try_step:
         sta     f:npc_table + NPC_OFF_ROW, x
         sta     a:_ai_npc_row
 
-        ; Compute screen_dir = (world_dir + cam_quadrant) & 3
+        ; Compute screen_dir = (world_dir + cam_quadrant) & 3 and record world_dir
         jsr     explore_get_cam_quadrant
         clc
         adc     a:_ai_world_dir
         and     #$03
         ldx     a:_ai_off
         sta     f:npc_table + NPC_OFF_MOVE_DIR, x
+        pha
+        lda     a:_ai_world_dir
+        sta     f:npc_table + NPC_OFF_MOVE_WDIR, x
+        pla
 
         ; Set hflip if moving screen-left (dir 2 or 3)
         cmp     #$02

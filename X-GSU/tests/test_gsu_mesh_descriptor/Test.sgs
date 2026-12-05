@@ -35,7 +35,7 @@ TEST_RESULT:        .res 32
 function clear_screen_buf
     ibt r0, #0
     ramb
-    iwt r1, #$C000
+    iwt r1, #$D000
     iwt r12, #($2800 / 2)
     iwt r13, #@clr
     ibt r0, #0

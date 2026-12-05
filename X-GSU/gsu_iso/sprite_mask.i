@@ -464,22 +464,21 @@ function gsu_punch_sprite_mask slot_ptr, sx_in, sy_in, frame_half
 endfunction
 
 ; ==============================================================================
-; gsu_sprite_mask_stamp_cell
-; Invoked at `@step_4_unit_hook` in `gsu_iso_map.i` ONLY when `cell_entity_lut`
-; indicates an active entity occupies the current cell.
-;   1. Computes projected `(sx, sy)` from `gsu_iso_render_frame::anchor_x/y`,
-;      `basis_ptr` (`Sx`, `Sz`), and the entity's offsets/dimensions.
-;   2. Writes `(sx, sy, visible)` into `desc->entity_out[slot]`.
-;   3. Calls `gsu_punch_sprite_mask` to punch the 1-bit cutout into the active
-;      Frame Half.
+; gsu_sprite_mask_project_cell
+; Computes an entity's projected screen top-left `(sx, sy)` and viewport
+; visibility for the active cell and writes `(sx, sy, visible)` into
+; `desc->entity_out[slot_idx]`, without punching the framebuffer.
 ;
 ; In:
 ;   desc_ptr = r1: Active `gsu_scene_descriptor` pointer in Bank $70 GSURAM
 ;   slot_idx = r2: Entity slot index (0..7) from `cell_entity_lut[cell_idx]`
+; Out:
+;   r3 = 1 if entity is visible inside `[0..VIEWPORT_W) x [0..SCREEN_H)`, else 0
+;   `gsu_sm_slot_ptr`, `gsu_sm_sx`, `gsu_sm_sy` populated in Bank $70 GSURAM
 ; Clobbers:
-;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
+;   r0, r3, r4, r5, r6, r7, r8, r9, r11
 ; ==============================================================================
-function gsu_sprite_mask_stamp_cell desc_ptr, slot_idx
+function gsu_sprite_mask_project_cell desc_ptr, slot_idx
     register desc_ptr = r1, slot_idx = r2
 
     sm (gsu_sm_slot_idx), slot_idx
@@ -640,8 +639,32 @@ function gsu_sprite_mask_stamp_cell desc_ptr, slot_idx
     from r11
     stw (r7)                    ; +4: visible
 
+    move r3, r11
+    return
+endfunction
+
+; ==============================================================================
+; gsu_sprite_mask_stamp_cell
+; Invoked at `@step_4_unit_hook` in `gsu_iso_map.i` ONLY when `cell_entity_lut`
+; indicates an active entity occupies the current cell.
+;   1. Calls `gsu_sprite_mask_project_cell` to write `(sx, sy, visible)` into
+;      `desc->entity_out[slot]`.
+;   2. Calls `gsu_punch_sprite_mask` to punch the 1-bit cutout into the active
+;      Frame Half.
+;
+; In:
+;   desc_ptr = r1: Active `gsu_scene_descriptor` pointer in Bank $70 GSURAM
+;   slot_idx = r2: Entity slot index (0..7) from `cell_entity_lut[cell_idx]`
+; Clobbers:
+;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
+; ==============================================================================
+function gsu_sprite_mask_stamp_cell desc_ptr, slot_idx
+    register desc_ptr = r1, slot_idx = r2
+
+    call gsu_sprite_mask_project_cell r1, r2
+
     ; Skip punching if entity is completely outside viewport
-    moves r11, r11
+    moves r3, r3
     beq @sc_done
     nop
 

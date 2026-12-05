@@ -1,9 +1,9 @@
 -- test.lua - Mesen test script for gsu_mesh Hybrid 3D Engine
 io.stdout:setvbuf("no")
-test_setup    = 0x41F1
-test_stop     = 0x4431
-TEST_CASE_IDX = 0xA160
-TEST_RESULT   = 0xA162
+test_setup    = 0x499A
+test_stop     = 0x4BDA
+TEST_CASE_IDX = 0xAE14
+TEST_RESULT   = 0xAE16
 
 local index = 1
 local fail_count = 0

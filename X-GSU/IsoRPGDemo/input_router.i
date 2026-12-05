@@ -25,7 +25,7 @@ CAM_YAW_ORBONNE             = 75    ; Orbonne Monastery cathedral front view (St
 CAM_YAW_MIN                 = 1
 CAM_YAW_MAX                 = 120
 CAM_YAW_CARDINAL_STEP       = 30    ; 90 degrees (30 * 3 deg)
-CAM_YAW_EASE_LEN            = 15    ; 15 frames (0.25s @ 60fps) ease-in/ease-out
+CAM_YAW_EASE_LEN            = 30    ; 30 frames (0.50s @ 60fps) ease-in/ease-out
 
 CAM_CENTER_X_DEFAULT        = 96    ; Center of 192px BG1 viewport
 CAM_CENTER_Y_DEFAULT        = 96    ; Vertical framing for isometric terrain
@@ -50,8 +50,11 @@ cam_dirty:                  .res 1  ; Non-zero when camera changed
 ; ------------------------------------------------------------------------------
 .segment "MAIN_LOOP"
 
-; Symmetric 15-frame (0.25s) ease-in / ease-out curve summing to 30 yaw steps (90 deg)
-CAM_YAW_EASE_STEPS:         .byte 1, 1, 1, 2, 2, 3, 3, 4, 3, 3, 2, 2, 1, 1, 1
+; Symmetric 30-frame (0.50s) ease-in / ease-out curve summing to 30 yaw steps (90 deg)
+CAM_YAW_EASE_STEPS:
+        .byte 1, 0, 1, 0, 1, 0, 1, 1, 1, 1
+        .byte 1, 1, 2, 2, 2, 2, 2, 2, 1, 1
+        .byte 1, 1, 1, 1, 0, 1, 0, 1, 0, 1
 
 ; ------------------------------------------------------------------------------
 ; input_router_init
@@ -154,13 +157,13 @@ input_router_tick:
         brl     @yaw_settled
 
 @do_step:
-        ; Look up ease-curve step (fallback 3 if multi-tap exceeds 15 frames)
+        ; Look up ease-curve step (fallback 2 if multi-tap exceeds 30 frames)
         RW a8
         lda     a:cam_yaw_anim_idx
         cmp     #CAM_YAW_EASE_LEN
         bcc     @lut_step
         RW a16
-        lda     #$0003
+        lda     #$0002
         bra     @have_step
 @lut_step:
         RW_forced a16i16

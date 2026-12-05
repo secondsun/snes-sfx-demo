@@ -148,17 +148,17 @@ TestMeshBinEnd:
 
 .segment "MAIN_LOOP"
         RW a8i16
-        ldx     #$C000
+        ldx     #$D000
         lda     #$00
 :       sta     $700000, x
         inx
-        cpx     #$E800
+        cpx     #$F800
         bne     :-
 
         lda     #$70
         sta     GSU_PBR
-        lda     #$30
-        sta     GSU_SCBR        ; $70:C000 framebuffer
+        lda     #$34
+        sta     GSU_SCBR        ; $70:D000 framebuffer
         lda     #%00011101
         sta     GSU_SCMR
         lda     #%10100000

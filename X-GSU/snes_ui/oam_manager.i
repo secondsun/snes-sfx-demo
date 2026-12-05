@@ -50,6 +50,9 @@ OAM_ATTR_VFLIP          = $80
 OAM_VIEWPORT_W          = 192
 OAM_VIEWPORT_H          = 160
 OAM_OFFSCREEN_Y         = $E0           ; Y = 224 (hidden below 224-line NTSC viewport)
+.ifndef OAM_DISPLAY_Y_OFFSET
+OAM_DISPLAY_Y_OFFSET    = 0             ; Screen Y offset (e.g. 15 when top FBLANK is 16 px)
+.endif
 
 ; Slot Partitioning
 OAM_MAX_ENTITIES        = 16
@@ -124,6 +127,8 @@ _oam_wsize:             .res 1
 _oam_hbits:             .res 1
 _oam_idx:               .res 1
 _oam_ent_slot:          .res 1
+_oam_low_off:           .res 2          ; Byte offset from oam_shadow_buf (0 or OAM_STAGED_LOW_OFF)
+_oam_hi_off:            .res 2          ; Byte offset from oam_shadow_buf (512 or OAM_STAGED_HI_OFF)
 _oam_tmp_x:             .res 2
 _oam_tmp_y:             .res 2
 _oam_tmp_val:           .res 1
@@ -136,12 +141,19 @@ _oam_tmp_pal:           .res 1
 ; ------------------------------------------------------------------------------
 ; HIRAM Shadow OAM & Latch Buffers ($7E:xxxx)
 ; ------------------------------------------------------------------------------
+OAM_STAGED_LOW_SIZE     = (OAM_ENTITY_SLOT_COUNT * 4)
+OAM_STAGED_HI_SIZE      = (OAM_ENTITY_SLOT_COUNT / 4)
+OAM_STAGED_LOW_OFF      = OAM_SHADOW_SIZE
+OAM_STAGED_HI_OFF       = (OAM_STAGED_LOW_OFF + OAM_STAGED_LOW_SIZE)
+
 .segment "HIRAM"
-oam_shadow_buf:         .res OAM_SHADOW_SIZE
+oam_shadow_buf:         .res (OAM_SHADOW_SIZE + OAM_STAGED_LOW_SIZE + OAM_STAGED_HI_SIZE)
+oam_staged_low          = oam_shadow_buf + OAM_STAGED_LOW_OFF
+oam_staged_hi           = oam_shadow_buf + OAM_STAGED_HI_OFF
 oam_pending_entities:   .res (OAM_MAX_ENTITIES * OAM_ENT_STRIDE)
 oam_popups:             .res (OAM_MAX_POPUPS * OAM_POP_STRIDE)
 
-.export oam_shadow_buf, oam_pending_entities, oam_popups
+.export oam_shadow_buf, oam_staged_low, oam_staged_hi, oam_pending_entities, oam_popups
 
 ; ------------------------------------------------------------------------------
 ; Code Segment
@@ -186,6 +198,31 @@ oam_mgr_init:
         cpx     #OAM_SHADOW_SIZE
         bcc     @clr_hi
 
+        ; Clear staged Tier-1 OAM slice (128 B low with Y=$E0, 8 B high = 0)
+        ldx     #$0000
+@clr_staged_low:
+        lda     #$00
+        sta     f:oam_staged_low, x
+        lda     #OAM_OFFSCREEN_Y
+        sta     f:oam_staged_low + 1, x
+        lda     #$00
+        sta     f:oam_staged_low + 2, x
+        sta     f:oam_staged_low + 3, x
+        inx
+        inx
+        inx
+        inx
+        cpx     #OAM_STAGED_LOW_SIZE
+        bcc     @clr_staged_low
+
+        ldx     #$0000
+        lda     #$00
+@clr_staged_hi:
+        sta     f:oam_staged_hi, x
+        inx
+        cpx     #OAM_STAGED_HI_SIZE
+        bcc     @clr_staged_hi
+
         ; Clear floating damage popups
         ldx     #$0000
 @clr_pop:
@@ -204,23 +241,31 @@ oam_mgr_init:
 
 ; ------------------------------------------------------------------------------
 ; _oam_write_slot (Internal)
-; Writes a single OAM sprite into `oam_shadow_buf` (both low & high tables).
+; Writes a single OAM sprite into `oam_shadow_buf` or `oam_staged_*` using
+; `_oam_low_off` / `_oam_hi_off`.
 ; Expects: _oam_slot (0..127), _oam_wx (16-bit), _oam_wy (8-bit),
-;          _oam_wtile (8-bit), _oam_wattr (8-bit), _oam_wsize (0 or 1).
+;          _oam_wtile (8-bit), _oam_wattr (8-bit), _oam_wsize (0 or 1),
+;          _oam_low_off, _oam_hi_off.
 ; ------------------------------------------------------------------------------
 _oam_write_slot:
         RW_forced a8i16
-        ; Low table offset = slot * 4
+        ; Low table offset = _oam_low_off + slot * 4
         RW a16
         lda     a:_oam_slot
         and     #$007F
         asl
         asl
+        clc
+        adc     a:_oam_low_off
         tax
         RW a8
         lda     a:_oam_wx
         sta     f:oam_shadow_buf, x
         lda     a:_oam_wy
+.if OAM_DISPLAY_Y_OFFSET <> 0
+        clc
+        adc     #OAM_DISPLAY_Y_OFFSET
+.endif
         sta     f:oam_shadow_buf + 1, x
         lda     a:_oam_wtile
         sta     f:oam_shadow_buf + 2, x
@@ -237,14 +282,14 @@ _oam_write_slot:
         ora     a:_oam_hbits
         sta     a:_oam_hbits
 
-        ; High table byte index = 512 + (slot >> 2)
+        ; High table byte index = _oam_hi_off + (slot >> 2)
         RW a16
         lda     a:_oam_slot
         and     #$007F
         lsr
         lsr
         clc
-        adc     #512
+        adc     a:_oam_hi_off
         tax
         RW a8
 
@@ -414,10 +459,11 @@ oam_push_entity_16x24:
 
 ; ------------------------------------------------------------------------------
 ; oam_latch_entities
-; ADR 0005 CRITICAL SYNC POINT:
-; Call ONLY inside VBlank on the exact frame that flips `BG12NBA` (Pass 1 done).
-; Commits `oam_pending_entities` into OAM slots 0..31 (OBJ Priority 1, behind
-; BG1 Priority 1) and hides unused entity slots.
+; ADR 0005 Staging Step:
+; Formats `oam_pending_entities` into `oam_staged_low` / `oam_staged_hi` (slots
+; 0..31, OBJ Priority 1) during active display without disturbing live
+; `oam_shadow_buf`, so `oam_commit_staged_entities` can commit all 136 bytes in
+; < 1 scanline on the exact Pass-1 `BG12NBA` flip VBlank.
 ; ------------------------------------------------------------------------------
 oam_latch_entities:
         php
@@ -426,6 +472,13 @@ oam_latch_entities:
         bne     :+
         brl     @done
 :       stz     a:oam_entity_latch_ready
+
+        RW a16
+        lda     #OAM_STAGED_LOW_OFF
+        sta     a:_oam_low_off
+        lda     #OAM_STAGED_HI_OFF
+        sta     a:_oam_hi_off
+        RW a8
 
         stz     a:_oam_idx
         stz     a:_oam_ent_slot
@@ -532,11 +585,25 @@ oam_latch_entities:
         tax
         RW a8
         lda     #OAM_OFFSCREEN_Y
-        sta     f:oam_shadow_buf + 1, x
+        sta     f:oam_staged_low + 1, x
         inc     a:_oam_ent_slot
         bra     @hide_remaining
 
 @done:
+        plp
+        rts
+
+; ------------------------------------------------------------------------------
+; oam_commit_staged_entities
+; Call inside VBlank on the exact frame that flips `BG12NBA` (Pass 1 done).
+; Block-moves the 136-byte staged Tier-1 OAM slice (`oam_staged_low` +
+; `oam_staged_hi`) into `oam_shadow_buf` slots 0..31 before `oam_vblank_flush`.
+; ------------------------------------------------------------------------------
+oam_commit_staged_entities:
+        php
+        RW_forced a8i16
+        memcpy  oam_shadow_buf, oam_staged_low, OAM_STAGED_LOW_SIZE
+        memcpy  (oam_shadow_buf + 512), oam_staged_hi, OAM_STAGED_HI_SIZE
         plp
         rts
 
@@ -557,6 +624,9 @@ oam_push_ui_sprite:
         inc     a:oam_ui_slot
 
         RW a16
+        stz     a:_oam_low_off
+        lda     #512
+        sta     a:_oam_hi_off
         lda     a:oam_arg_x
         sta     a:_oam_wx
         RW a8

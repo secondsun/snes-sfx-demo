@@ -7123,6 +7123,37 @@ function gsu_iso_stamp_cell_highlight hl_code
 endfunction
 .endif ; GSU_ISO_USE_SCENE_DESCRIPTOR
 
+.ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
+; Looks up `cell_entity_lut[j_cur * cols + i_cur]` and branches to `none_label`
+; if entities are inactive or the cell has no entity (`GSU_ENTITY_NONE`).
+; Out: r0 = entity slot index (0..7). Clobbers: r0, r1, r7.
+.macro _gsu_iso_lookup_cell_entity none_label
+    lm r0, (gsu_entity_lut_active)
+    moves r0, r0
+    beq none_label
+    nop
+    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
+    ldw (r7)
+    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
+    to r1
+    ldw (r7)
+    umult r1                    ; r0 = j_cur * cols
+    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
+    to r1
+    ldw (r7)
+    add r1                      ; r0 = cell_idx
+    iwt r7, #cell_entity_lut
+    with r7
+    add r0
+    ldb (r7)
+    lob
+    iwt r1, #GSU_ENTITY_NONE
+    cmp r1
+    beq none_label
+    nop
+.endmac
+.endif ; GSU_ISO_USE_SCENE_DESCRIPTOR
+
 .segment "GSUCODE"
 
 ; ==============================================================================
@@ -8357,6 +8388,20 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     sub r14
     blt :+
     nop
+.ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
+    ; Pass-1-only cell [128..VIEWPORT_W-1]: project entity_out[] during Pass 0
+    ; so 65816 can stage Tier-1 OAM before Pass 1 completes.
+    iwt r14, #GSU_ISO_VIEWPORT_W
+    from r3
+    cmp r14
+    bge @pass0_cull
+    nop
+    _gsu_iso_lookup_cell_entity @pass0_cull
+    move r2, r0
+    lm r1, (gsu_iso_active_desc_ptr)
+    call gsu_sprite_mask_project_cell r1, r2
+@pass0_cull:
+.endif
     iwt r13, #@cull_cell
     jmp r13
     nop
@@ -8995,31 +9040,7 @@ function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half,
     ; --------------------------------------------------------------------------
 @unit_hook:
 .ifdef GSU_ISO_USE_SCENE_DESCRIPTOR
-    lm r0, (gsu_entity_lut_active)
-    moves r0, r0
-    beq @step_4_unit_done
-    nop
-    ; Compute cell_idx = j_cur * cols + i_cur
-    iwt r7, #gsu_iso_render_frame + map_render_frame::cols
-    ldw (r7)
-    iwt r7, #gsu_iso_render_frame + map_render_frame::j_cur
-    to r1
-    ldw (r7)
-    umult r1                    ; r0 = j_cur * cols
-    iwt r7, #gsu_iso_render_frame + map_render_frame::i_cur
-    to r1
-    ldw (r7)
-    add r1                      ; r0 = cell_idx
-    ; O(1) lookup in cell_entity_lut[cell_idx]
-    iwt r7, #cell_entity_lut
-    with r7
-    add r0
-    ldb (r7)
-    lob
-    iwt r1, #GSU_ENTITY_NONE
-    cmp r1
-    beq @step_4_unit_done
-    nop
+    _gsu_iso_lookup_cell_entity @step_4_unit_done
     gsu_stack_push r0
     call gsu_iso_flush_trap_batch
     gsu_stack_pop r2            ; r2 = entity slot index (0..7)

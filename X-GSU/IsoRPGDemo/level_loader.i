@@ -132,7 +132,8 @@ NPC_OFF_MOVE_DIR                    = 25    ; 1B: screen direction (0..3) of act
 NPC_OFF_SUB_X                       = 26    ; 2B: signed pixel X sub-cell offset
 NPC_OFF_SUB_Y                       = 28    ; 2B: signed pixel Y sub-cell offset
 NPC_OFF_FLAGS                       = 30    ; 1B: bit 0 = engaged in battle
-NPC_OFF_RESERVED                    = 31    ; 1B: padding
+NPC_OFF_MOVE_WDIR                   = 31    ; 1B: world direction (0..3) of active step
+NPC_OFF_RESERVED                    = 31    ; 1B: alias / padding
 NPC_STRUCT_SIZE                     = 32
 
 ; Runtime Interactable struct offsets (16 bytes per entry, power-of-2 in HIRAM)

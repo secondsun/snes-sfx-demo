@@ -1,14 +1,14 @@
 ; ==============================================================================
-; status_bar.i - 64px Bottom Status & 2-Line Message Log Bar (rows 20..27)
+; status_bar.i - 48px Bottom Status & 2-Line Message Log Bar (rows 20..25)
 ;
 ; Part of `snes_ui` (Epic #30 / Issue #36).
-; Layout (32x8 tiles, cols 0..31, rows 20..27, screen Y = 160..223 px):
+; Layout (32x6 tiles, cols 0..31, rows 20..25, screen Y = 160..207 px):
 ;   Row 20 : Top 9-slice window border
 ;   Row 21 : [Mode/Turn Header] | [Heart]HP xx/xx | [Boots]MP x/x
 ;   Row 22 : Horizontal interior divider
 ;   Row 23 : Message Log Line 0 (previous message, up to 30 chars)
-;   Row 25 : Message Log Line 1 (latest message, up to 30 chars)
-;   Row 27 : Bottom 9-slice window border
+;   Row 24 : Message Log Line 1 (latest message, up to 30 chars)
+;   Row 25 : Bottom 9-slice window border
 ;
 ; Public API:
 ;   - `status_bar_init`       : Defaults HP 20/20, MP 4/4, empty header/log
@@ -38,13 +38,13 @@ STATUS_BAR_Y            = 20            ; Y = 160 px (directly beneath 192x160 B
 STATUS_BAR_W            = 32            ; Full 256 px width
 .endif
 .ifndef STATUS_BAR_H
-STATUS_BAR_H            = 8             ; 64 px tall (rows 20..27)
+STATUS_BAR_H            = 6             ; 48 px tall (rows 20..25)
 .endif
 
 STATUS_ROW_HEADER       = STATUS_BAR_Y + 1
 STATUS_ROW_DIVIDER      = STATUS_BAR_Y + 2
 STATUS_ROW_MSG0         = STATUS_BAR_Y + 3
-STATUS_ROW_MSG1         = STATUS_BAR_Y + 5
+STATUS_ROW_MSG1         = STATUS_BAR_Y + 4
 
 STATUS_HP_LOW_THRESH    = 5             ; Highlight HP in UI_PAL_ALERT when <= 5
 

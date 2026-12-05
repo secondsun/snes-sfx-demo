@@ -6,19 +6,26 @@
 ;     (`input_router.i`), BG3 UI (`snes_ui`), and under-BG1 hardware OAM.
 ;   - SuperFX GSU operates strictly as a pure 192x160 4bpp isometric renderer
 ;     consuming `GSU_SCENE_DESC` in Bank $70 and staged assets in Bank $71.
-;   - VBlank Pipeline:
-;       Pass 0 done: DMA $2800 B -> backbuffer + $0000, launch Pass 1.
-;       Pass 1 done: DMA $1400 B -> backbuffer + $2800, flip BG12NBA,
-;                    call `oam_latch_entities`, publish `GSU_SCENE_DESC`,
-;                    launch Pass 0.
-;       Every VBlank (60fps): `oam_vblank_flush` (544 B) + `bg3_vblank_flush`
-;                    (2 KB only when `bg3_dirty != 0`).
+;   - VBlank Pipeline (3-VBlank NTSC-safe DMA):
+;       Pass 0 done -> Pass 0A: DMA $1400 B -> backbuffer + $0000, request
+;                               active-display `entity_sync_latch_oam` staging.
+;                      Pass 0B: DMA $1400 B -> backbuffer + $1400, launch Pass 1.
+;       Pass 1 done -> Pass 1 : DMA $1400 B -> backbuffer + $2800, flip BG12NBA,
+;                               commit 136 B staged OAM + flush 544 B OAM,
+;                               schedule `pending_gsu_kick` for Pass 0.
+;       Every non-BG1 VBlank: `oam_vblank_flush` (544 B) + `bg3_vblank_flush`
+;                               (2 KB only when `bg3_dirty != 0`).
 ; ==============================================================================
 
 SNES_UI_WRAM_CODE = 1
 .ifndef USE_DEMO_LEVEL_DATA
 USE_DEMO_LEVEL_DATA = 1
 .endif
+
+; Extended VBlank via 16-scanline Top FBLANK (active display Y = 16..223 = 208 px:
+; 160 px BG1/SideMenu + 48 px Status Bar). Extends NTSC VBlank from 37 to 53 SL.
+TOP_FBLANK_SCANLINE     = 16
+OAM_DISPLAY_Y_OFFSET    = (TOP_FBLANK_SCANLINE - 1)
 
 .include "libSFX.i"
 .include "pointers.s"
@@ -56,11 +63,11 @@ BANK71_MESH_ADDR = $9030
 ; ------------------------------------------------------------------------------
 .segment "ZEROPAGE"
 VRAM_screen_select:     .res 1  ; 0 = write VRAM_screen_1, 1 = write VRAM_screen_2
-SFX_buffer_position:    .res 1  ; 0=P0A($1400), 1=P0B($1400), 2=P1A($1000), 3=P1B($0400)
+SFX_buffer_position:    .res 1  ; 0=P0A($1400), 1=P0B($1400), 2=P1($1400)
 vblank_frame_tick:      .res 1  ; Incremented every VBlank for 60fps main-loop sync
 last_frame_tick:        .res 1  ; Last processed vblank_frame_tick in MAIN_LOOP
 pending_gsu_kick:       .res 1  ; 1 = main_loop checks dirty scene & kicks GSU Pass 0
-pending_entity_latch:   .res 1  ; 1 = main_loop runs entity_sync_latch_oam before Pass 1B flip
+pending_entity_latch:   .res 1  ; 1 = main_loop stages entity OAM before Pass 0B launches Pass 1
 scene_force_render:     .res 1  ; 1 = force next GSU frame regardless of descriptor diff
 
 .export VRAM_screen_select, SFX_buffer_position, vblank_frame_tick, pending_gsu_kick
@@ -262,25 +269,29 @@ Main2:
         lda     #bgmode(BG_MODE_1, BG3_PRIO_HIGH, BG_SIZE_8X8, BG_SIZE_8X8, BG_SIZE_8X8, BG_SIZE_8X8)
         sta     BGMODE
 
-        ; BG1: 192x160 top-left (BG1HOFS = 0, BG1VOFS = 0)
+        ; BG1: 192x160 shifted down by TOP_FBLANK_SCANLINE (BG1HOFS = 0, BG1VOFS = -16)
         lda     #bgsc(VRAM_tilemap, SC_SIZE_32X32)
         sta     BG1SC
         lda     #bg12nba(VRAM_screen_1, 0)
         sta     BG12NBA
         stz     BG1HOFS
         stz     BG1HOFS
-        stz     BG1VOFS
-        stz     BG1VOFS
+        lda     #<(-TOP_FBLANK_SCANLINE)
+        sta     BG1VOFS
+        lda     #>(-TOP_FBLANK_SCANLINE)
+        sta     BG1VOFS
 
-        ; BG3: Font at $E000, Shadow-Flushed Tilemap at $F000
+        ; BG3: Font at $E000, Shadow-Flushed Tilemap at $F000 (BG3VOFS = -16)
         lda     #bgsc(VRAM_BG3_MAP, SC_SIZE_32X32)
         sta     BG3SC
         lda     #bg34nba(VRAM_BG3_TILES, 0)
         sta     BG34NBA
         stz     BG3HOFS
         stz     BG3HOFS
-        stz     BG3VOFS
-        stz     BG3VOFS
+        lda     #<(-TOP_FBLANK_SCANLINE)
+        sta     BG3VOFS
+        lda     #>(-TOP_FBLANK_SCANLINE)
+        sta     BG3VOFS
 
         ; OBJ: 4bpp tiles at $C000, 8x8 / 16x16 sizes
         lda     #objsel(VRAM_UI_OBJ_TILES, OBJ_8x8_16x16, 0)
@@ -298,9 +309,13 @@ Main2:
         stz     z:pending_entity_latch
         stz     z:scene_force_render
 
-        lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
+        ; Keep forced blanking ON across VBlank end until IrqTopFblank fires on
+        ; scanline (TOP_FBLANK_SCANLINE - 1) and turns display ON during HBlank.
+        lda     #inidisp(OFF, DISP_BRIGHTNESS_MAX)
         sta     z:SFX_inidisp
 
+        IRQ_set (TOP_FBLANK_SCANLINE - 1), IrqTopFblank
+        IRQ_on
         VBL_set Vblank
         VBL_on
 
@@ -350,9 +365,9 @@ main_loop:
         gsuOn
         brl     main_loop
 
-@run_logic:
-        ; If Pass 1A completed, latch GSU entity_out[] into OAM Tier 1 during active
-        ; display (zero VBlank CPU cost!) so Pass 1B flips BG12NBA + OAM atomically.
+        @run_logic:
+        ; If Pass 0A completed, stage GSU entity_out[] into OAM Tier 1 staging buffer
+        ; during active display (zero VBlank CPU cost!) so Pass 1 flips BG12NBA + OAM atomically.
         lda     z:pending_entity_latch
         beq     @no_ent_latch
         jsr     entity_sync_latch_oam
@@ -467,6 +482,9 @@ input_router_publish_descriptor_far:
 entity_sync_publish_descriptor_far:
         jsr     entity_sync_publish_descriptor
         rtl
+oam_commit_staged_entities_far:
+        jsr     oam_commit_staged_entities
+        rtl
 oam_vblank_flush_far:
         jsr     oam_vblank_flush
         rtl
@@ -475,9 +493,26 @@ bg3_vblank_flush_far:
         rtl
 
 ; ==============================================================================
-; WRAM-Resident VBlank Handler (`VBLANK` -> LORAM)
+; WRAM-Resident VBlank & Top-FBLANK IRQ Handlers (`VBLANK` -> LORAM)
 ; ==============================================================================
 .segment "VBLANK"
+; Fires at scanline (TOP_FBLANK_SCANLINE - 1) = 15, waits for HBlank of scanline
+; 15, and restores INIDISP before scanline 16 begins so pixel 0..255 have zero
+; mid-scanline jitter. Uses f: addressing because IRQVector does not set DBR=$80.
+IrqTopFblank:
+        RW_push set:a8
+        lda     f:sfx_gsu_load_lock
+        bne     @keep_blank
+@wait_hblank:
+        lda     f:HVBJOY
+        and     #HVBJOY_H_BLANK
+        beq     @wait_hblank
+        lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
+        sta     f:INIDISP
+@keep_blank:
+        RW_pull
+        rtl
+
 Vblank:
         RW_forced a8i16
         lda     #$80
@@ -507,11 +542,10 @@ Vblank:
         brl     @draw_screen1
 
 ; --- Backbuffer = VRAM_screen_2 ($4000) ---
-; 4-VBlank NTSC-safe DMA pipeline:
-;   Pass 0A: $1400 B (5,120 B, BG1-only VBlank)
+; 3-VBlank NTSC-safe DMA pipeline:
+;   Pass 0A: $1400 B (5,120 B, BG1-only VBlank) + request active-display OAM stage
 ;   Pass 0B: $1400 B (5,120 B, BG1-only VBlank) + launch GSU Pass 1
-;   Pass 1A: $1000 B (4,096 B) + 544 B OAM + request active-display entity latch
-;   Pass 1B: $0400 B (1,024 B) + atomic BG12NBA flip + 544 B OAM + BG3 dirty flush
+;   Pass 1 : $1400 B (5,120 B) + 136 B staged OAM commit + 544 B OAM + BG12NBA flip
 @draw_screen2:
         lda     z:SFX_buffer_position
         bne     :+
@@ -519,41 +553,32 @@ Vblank:
 :       cmp     #$01
         bne     :+
         brl     @screen2_pass0b
-:       cmp     #$02
-        bne     :+
-        brl     @screen2_pass1a
 :
-        ; Pass 1B: wait if main_loop has not yet committed entity_sync_latch_oam
-        lda     z:pending_entity_latch
-        beq     :+
-        brl     @vbl_flush_ui
-:       VRAM_memcpy (VRAM_screen_2 + screenbuffer_pass0 + $1000), (screenbuffer + $1000), $0400
+        ; Pass 1 ($1400 B -> $4000 + $2800), atomic BG12NBA flip + staged OAM commit + flush
+        VRAM_memcpy (VRAM_screen_2 + screenbuffer_pass0), screenbuffer, screenbuffer_pass1
         stz     z:SFX_buffer_position
         stz     z:VRAM_screen_select
         lda     #bg12nba(VRAM_screen_2, 0)
         sta     BG12NBA
         lda     #$01
         sta     z:pending_gsu_kick
-        brl     @vbl_flush_ui
-
-@screen2_pass1a:
-        ; Pass 1A ($1000 B -> $4000 + $2800), defer entity_sync_latch_oam to active display
-        VRAM_memcpy (VRAM_screen_2 + screenbuffer_pass0), screenbuffer, $1000
-        lda     #$03
-        sta     z:SFX_buffer_position
-        lda     #$01
-        sta     z:pending_entity_latch
+        jsl     oam_commit_staged_entities_far
         brl     @vbl_flush_oam_only
 
 @screen2_pass0a:
-        ; Pass 0A ($1400 B -> $4000 + $0000)
+        ; Pass 0A ($1400 B -> $4000 + $0000), defer entity_sync_latch_oam to active display
         VRAM_memcpy VRAM_screen_2, screenbuffer, $1400
         lda     #$01
         sta     z:SFX_buffer_position
+        sta     z:pending_entity_latch
         brl     @vbl_tick_only
 
 @screen2_pass0b:
-        ; Pass 0B ($1400 B -> $4000 + $1400), then launch GSU Pass 1
+        ; Wait if main_loop has not yet staged entity_sync_latch_oam while GSU is stopped
+        lda     z:pending_entity_latch
+        beq     :+
+        brl     @vbl_flush_ui
+:       ; Pass 0B ($1400 B -> $4000 + $1400), then launch GSU Pass 1
         VRAM_memcpy (VRAM_screen_2 + $1400), (screenbuffer + $1400), $1400
         lda     #$02
         sta     z:SFX_buffer_position
@@ -570,15 +595,9 @@ Vblank:
 :       cmp     #$01
         bne     :+
         brl     @screen1_pass0b
-:       cmp     #$02
-        bne     :+
-        brl     @screen1_pass1a
 :
-        ; Pass 1B: wait if main_loop has not yet committed entity_sync_latch_oam
-        lda     z:pending_entity_latch
-        beq     :+
-        brl     @vbl_flush_ui
-:       VRAM_memcpy (VRAM_screen_1 + screenbuffer_pass0 + $1000), (screenbuffer + $1000), $0400
+        ; Pass 1 ($1400 B -> $0000 + $2800), atomic BG12NBA flip + staged OAM commit + flush
+        VRAM_memcpy (VRAM_screen_1 + screenbuffer_pass0), screenbuffer, screenbuffer_pass1
         stz     z:SFX_buffer_position
         lda     #$01
         sta     z:VRAM_screen_select
@@ -586,26 +605,23 @@ Vblank:
         sta     BG12NBA
         lda     #$01
         sta     z:pending_gsu_kick
-        brl     @vbl_flush_ui
-
-@screen1_pass1a:
-        ; Pass 1A ($1000 B -> $0000 + $2800), defer entity_sync_latch_oam to active display
-        VRAM_memcpy (VRAM_screen_1 + screenbuffer_pass0), screenbuffer, $1000
-        lda     #$03
-        sta     z:SFX_buffer_position
-        lda     #$01
-        sta     z:pending_entity_latch
+        jsl     oam_commit_staged_entities_far
         brl     @vbl_flush_oam_only
 
 @screen1_pass0a:
-        ; Pass 0A ($1400 B -> $0000 + $0000)
+        ; Pass 0A ($1400 B -> $0000 + $0000), defer entity_sync_latch_oam to active display
         VRAM_memcpy VRAM_screen_1, screenbuffer, $1400
         lda     #$01
         sta     z:SFX_buffer_position
+        sta     z:pending_entity_latch
         brl     @vbl_tick_only
 
 @screen1_pass0b:
-        ; Pass 0B ($1400 B -> $0000 + $1400), then launch GSU Pass 1
+        ; Wait if main_loop has not yet staged entity_sync_latch_oam while GSU is stopped
+        lda     z:pending_entity_latch
+        beq     :+
+        brl     @vbl_flush_ui
+:       ; Pass 0B ($1400 B -> $0000 + $1400), then launch GSU Pass 1
         VRAM_memcpy (VRAM_screen_1 + $1400), (screenbuffer + $1400), $1400
         lda     #$02
         sta     z:SFX_buffer_position
@@ -618,13 +634,13 @@ Vblank:
         inc     z:vblank_frame_tick
         endVBlank
 
-; --- BG1-DMA + OAM VBlank ($1000 B BG1 + 544 B OAM = 4,640 B) ---
+; --- Pass 1 BG1-DMA + OAM VBlank ($1400 B BG1 + 544 B OAM = 5,664 B) ---
 @vbl_flush_oam_only:
         jsl     oam_vblank_flush_far    ; 544 B -> OAM
         inc     z:vblank_frame_tick
         endVBlank
 
-; --- UI / Pass 1B VBlank: OAM + Dirty-Flag BG3 (544 B + 2,048 B = 2,592 B) ---
+; --- UI / Idle VBlank: OAM + Dirty-Flag BG3 (544 B + 2,048 B = 2,592 B) ---
 @vbl_flush_ui:
         jsl     oam_vblank_flush_far    ; 544 B -> OAM
         jsl     bg3_vblank_flush_far    ; 2 KB -> BG3 map (only if bg3_dirty != 0)

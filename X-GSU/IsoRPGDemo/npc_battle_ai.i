@@ -186,13 +186,17 @@ _bai_start_npc_step:
         lda     a:_bai_nr
         sta     f:npc_table + NPC_OFF_ROW, x
 
-        ; screen_dir = (world_dir + cam_quadrant) & 3
+        ; screen_dir = (world_dir + cam_quadrant) & 3 and record world_dir
         jsr     explore_get_cam_quadrant
         clc
         adc     a:_bai_wdir
         and     #$03
         ldx     a:_bai_off
         sta     f:npc_table + NPC_OFF_MOVE_DIR, x
+        pha
+        lda     a:_bai_wdir
+        sta     f:npc_table + NPC_OFF_MOVE_WDIR, x
+        pla
 
         ; hflip if moving screen-left (dir 2 or 3)
         cmp     #$02

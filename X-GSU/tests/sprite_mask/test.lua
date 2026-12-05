@@ -1,11 +1,11 @@
 -- test.lua - Mesen CE headless test script for `sprite_mask` (Issues #34 & #35)
 io.stdout:setvbuf("no")
 
-test_setup    = 0x3B11
-test_start    = 0x3B13
-test_stop     = 0x3FA7
-TEST_CASE_IDX = 0x8892
-TEST_RESULT   = 0x8894
+test_setup    = 0x4370
+test_start    = 0x4372
+test_stop     = 0x4806
+TEST_CASE_IDX = 0x937A
+TEST_RESULT   = 0x937C
 
 local index = 1
 local fail_count = 0

@@ -9,10 +9,11 @@
 ;      `GSU_SCENE_DESC.entities[]` with 1-bit Sprite Mask pointers, sub-cell
 ;      offsets, and HFLIP flags, and snapshots per-slot OAM metadata for exact
 ;      frame-matched latching when Pass 1 finishes.
-;   2. `entity_sync_latch_oam` (called on Pass 1 VBlank immediately after
-;      `BG12NBA` flip, BEFORE publishing the next frame's descriptor):
+;   2. `entity_sync_latch_oam` (called during active display after Pass 0A while
+;      GSU is stopped):
 ;      Reads `GSU_SCENE_DESC.entity_out[]` into `oam_push_entity_16x24` and
-;      commits via `oam_latch_entities` with zero 1-frame desync.
+;      stages Tier-1 OAM into `oam_staged_*` via `oam_latch_entities`, ready for
+;      atomic `oam_commit_staged_entities` on Pass 1 `BG12NBA` flip VBlank.
 ; ==============================================================================
 
 .ifndef __ISORPG_ENTITY_SYNC__
@@ -46,6 +47,13 @@ _es_row:                        .res 1
 _es_hflip:                      .res 1
 _es_sub_x:                      .res 2
 _es_sub_y:                      .res 2
+_es_anchor_y:                   .res 2
+_es_from_col:                   .res 1
+_es_from_row:                   .res 1
+_es_step_dir:                   .res 1
+_es_h_from:                     .res 2
+_es_h_to:                       .res 2
+_es_tmp:                        .res 2
 
 .export entity_published_count, entity_slot_sx, entity_slot_sy
 
@@ -179,11 +187,103 @@ _es_emit_slot:
         sta     f:GSU_SCENE_DESC + gsu_entity_mask_slot::sub_x_offset, x
         lda     a:_es_sub_y
         sta     f:GSU_SCENE_DESC + gsu_entity_mask_slot::sub_y_offset, x
-        lda     #$0000
+        lda     a:_es_anchor_y
         sta     f:GSU_SCENE_DESC + gsu_entity_mask_slot::anchor_y_offset, x
         RW a8
 
         inc     a:_es_slot
+        rts
+
+; ------------------------------------------------------------------------------
+; _es_adjust_nearer_anchor (Internal)
+; On Stage 0 (`gsu_iso`, `gmap_is_mesh == 0`), moving nearer -> further
+; (`screen_dir` 0=UP or 3=LEFT) draws destination before source (`from`), so
+; `from` would overwrite the sprite cutout. Anchor the descriptor on `from`,
+; translate `(sub_x, sub_y)` relative to `from`, and compensate `anchor_y` by
+; `(h_from - h_to) * 14`.
+; Expects: a8i16, _es_col/_es_row = dest, _es_from_col/_es_from_row = src,
+;          _es_step_dir = screen_dir (0..3), _es_sub_x/_es_sub_y set.
+; ------------------------------------------------------------------------------
+_es_adjust_nearer_anchor:
+        RW_forced a8i16
+        lda     a:gmap_is_mesh
+        bne     @ana_bail               ; gsu_mesh uses OT bucket depth + perspective
+        lda     a:_es_step_dir
+        beq     @ana_nearer_to_further  ; 0 = UP (nearer -> further)
+        cmp     #$03
+        beq     @ana_nearer_to_further  ; 3 = LEFT (nearer -> further)
+@ana_bail:
+        rts
+
+@ana_nearer_to_further:
+        ; Read source height h_from
+        lda     a:_es_from_col
+        sta     a:gmap_arg_col
+        lda     a:_es_from_row
+        sta     a:gmap_arg_row
+        jsr     gmap_cell_index
+        bcs     @ana_bail
+        lda     f:gmap_height_grid, x
+        sta     a:_es_h_from
+
+        ; Read destination height h_to
+        lda     a:_es_col
+        sta     a:gmap_arg_col
+        lda     a:_es_row
+        sta     a:gmap_arg_row
+        jsr     gmap_cell_index
+        bcs     @ana_bail
+        lda     f:gmap_height_grid, x
+        sta     a:_es_h_to
+
+        ; Re-anchor entity slot onto nearer source cell
+        lda     a:_es_from_col
+        sta     a:_es_col
+        lda     a:_es_from_row
+        sta     a:_es_row
+
+        ; anchor_y_offset = (h_from - h_to) * 14 = (dh << 4) - (dh << 1)
+        RW a16
+        lda     a:_es_h_to
+        and     #$00FF
+        sta     a:_es_tmp
+        lda     a:_es_h_from
+        and     #$00FF
+        sec
+        sbc     a:_es_tmp               ; A = signed dh
+        asl                             ; dh * 2
+        sta     a:_es_tmp
+        asl                             ; dh * 4
+        asl                             ; dh * 8
+        asl                             ; dh * 16
+        sec
+        sbc     a:_es_tmp               ; A = dh * 14 (signed)
+        sta     a:_es_anchor_y
+
+        ; Translate (sub_x, sub_y) from dest-relative -> src-relative:
+        ;   0 (UP)   : dest - src = (+22, -11) => sub_x += 22, sub_y -= 11
+        ;   3 (LEFT) : dest - src = (-22, -11) => sub_x -= 22, sub_y -= 11
+        lda     a:_es_step_dir
+        and     #$0003
+        bne     @ana_left
+        lda     a:_es_sub_x
+        clc
+        adc     #22
+        sta     a:_es_sub_x
+        bra     @ana_sub_y
+@ana_left:
+        lda     a:_es_sub_x
+        sec
+        sbc     #22
+        sta     a:_es_sub_x
+@ana_sub_y:
+        lda     a:_es_sub_y
+        sec
+        sbc     #11
+        sta     a:_es_sub_y
+        RW a8
+
+@ana_done:
         rts
 
 ; ------------------------------------------------------------------------------
@@ -210,7 +310,18 @@ entity_sync_publish_descriptor:
         sta     a:_es_sub_x
         lda     a:player_sub_y
         sta     a:_es_sub_y
+        stz     a:_es_anchor_y
         RW a8
+        lda     a:player_move_anim_timer
+        beq     @emit_player
+        lda     a:player_move_from_col
+        sta     a:_es_from_col
+        lda     a:player_move_from_row
+        sta     a:_es_from_row
+        lda     a:player_move_screen_dir
+        sta     a:_es_step_dir
+        jsr     _es_adjust_nearer_anchor
+@emit_player:
         jsr     _es_emit_slot
 
         ; --- Slots 1..N: Living NPCs ---
@@ -220,8 +331,9 @@ entity_sync_publish_descriptor:
 @npc_pub_loop:
         lda     a:_es_idx
         cmp     a:gmap_npc_count
-        bcs     @pub_interacts
-        lda     a:_es_slot
+        bcc     :+
+        brl     @pub_interacts
+:       lda     a:_es_slot
         cmp     #GSU_SCENE_MAX_ENTITIES
         bcc     :+
         brl     @finish_pub
@@ -246,7 +358,27 @@ entity_sync_publish_descriptor:
         sta     a:_es_sub_x
         lda     f:npc_table + NPC_OFF_SUB_Y, x
         sta     a:_es_sub_y
+        stz     a:_es_anchor_y
         RW a8
+        lda     f:npc_table + NPC_OFF_MOVE_ANIM, x
+        beq     @emit_npc
+        lda     f:npc_table + NPC_OFF_MOVE_DIR, x
+        sta     a:_es_step_dir
+        lda     f:npc_table + NPC_OFF_MOVE_WDIR, x
+        RW a16
+        and     #$0003
+        tax
+        RW a8
+        lda     a:_es_col
+        sec
+        sbc     f:DIR_DCOL, x
+        sta     a:_es_from_col
+        lda     a:_es_row
+        sec
+        sbc     f:DIR_DROW, x
+        sta     a:_es_from_row
+        jsr     _es_adjust_nearer_anchor
+@emit_npc:
         jsr     _es_emit_slot
 
 @npc_pub_next:
@@ -257,7 +389,7 @@ entity_sync_publish_descriptor:
         sta     a:_es_src_off
         RW a8
         inc     a:_es_idx
-        bra     @npc_pub_loop
+        brl     @npc_pub_loop
 
         ; --- Remaining Slots: Active Interactables (closed vs open sprite/mask) ---
 @pub_interacts:
@@ -295,6 +427,8 @@ entity_sync_publish_descriptor:
         stz     a:_es_sub_x + 1
         stz     a:_es_sub_y
         stz     a:_es_sub_y + 1
+        stz     a:_es_anchor_y
+        stz     a:_es_anchor_y + 1
         jsr     _es_emit_slot
 
 @int_pub_next:
@@ -322,10 +456,10 @@ entity_sync_publish_descriptor:
 ; entity_sync_latch_oam
 ; ADR 0005 VBlank Sync Bridge:
 ; Reads `GSU_SCENE_DESC.entity_out[0..entity_published_count-1]` written by
-; GSU Pass 0, pushes visible entities via `oam_push_entity_16x24`, and commits
-; them into OAM Tier 1 slots 0..31 via `oam_latch_entities`.
-; MUST be called on Pass 1 VBlank immediately after `BG12NBA` flip and BEFORE
-; `entity_sync_publish_descriptor`.
+; GSU Pass 0, pushes visible entities via `oam_push_entity_16x24`, and stages
+; them into `oam_staged_*` via `oam_latch_entities` during active display.
+; MUST be called while GSU is stopped (between Pass 0A and Pass 0B) so Pass 1
+; VBlank can commit staged Tier-1 OAM alongside `BG12NBA` with zero desync.
 ; ------------------------------------------------------------------------------
 entity_sync_latch_oam:
         php
