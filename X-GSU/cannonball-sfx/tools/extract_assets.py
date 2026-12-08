@@ -1046,7 +1046,8 @@ def extract_all_stages(
                 0x0000, road_dk, stripe_dk, side_dk,
             ])
 
-            # Decode authentic OutRun stage skybox (BG + FG bottom 8 tile rows = 64 px)
+            # Decode authentic OutRun stage skybox across all 3 pages (192x8 tiles = 1536x64)
+            # and choose the most seamless horizontally-wrapping 64-tile (512x64) scenic window.
             s16_tpal = build_s16_tilemap_pal_for_stage(roms, so)
             idx = roms.rom0[0x17E84 + so]
             taddr = 0x17EAC + idx * 12
@@ -1055,29 +1056,66 @@ def extract_all_stages(
             fg_pages = unpack_s16_rle_layer(roms, fg_a, fg_h, 4)
             bg_pages = unpack_s16_rle_layer(roms, bg_a, bg_h, 3)
 
-            sky_grid: List[List[Optional[Tuple[int, int, int]]]] = [[None] * 512 for _ in range(64)]
-            for layer_page in (bg_pages[0], fg_pages[0]):
-                for ty in range(8):
-                    src_row = 24 + ty
-                    for tx in range(64):
-                        word = layer_page[src_row][tx]
-                        code = word & 0x1FFF
-                        if code == 0:
-                            continue
-                        colour = (word >> 6) & 0x7F
-                        pal_base = colour << 3
-                        t_off = code * 8
-                        for dy in range(8):
-                            p0 = roms.tiles[t_off + dy]
-                            p1 = roms.tiles[t_off + dy + 0x10000]
-                            p2 = roms.tiles[t_off + dy + 0x20000]
-                            dst_row = sky_grid[ty * 8 + dy]
-                            for dx in range(8):
-                                bit = 7 - dx
-                                pix = ((p0 >> bit) & 1) | (((p1 >> bit) & 1) << 1) | (((p2 >> bit) & 1) << 2)
-                                if pix != 0:
-                                    s16_c = s16_tpal[(pal_base + pix) & 0xFFF]
-                                    dst_row[tx * 8 + dx] = s16_to_rgb5(s16_c)
+            pano_w = 192 * 8
+            pano: List[List[Optional[Tuple[int, int, int]]]] = [[None] * pano_w for _ in range(64)]
+            for pg in range(3):
+                for layer_page in (bg_pages[pg], fg_pages[pg]):
+                    for ty in range(8):
+                        src_row = 24 + ty
+                        for tx in range(64):
+                            word = layer_page[src_row][tx]
+                            code = word & 0x1FFF
+                            if code == 0:
+                                continue
+                            colour = (word >> 6) & 0x7F
+                            pal_base = colour << 3
+                            t_off = code * 8
+                            gx = (pg * 64 + tx) * 8
+                            for dy in range(8):
+                                p0 = roms.tiles[t_off + dy]
+                                p1 = roms.tiles[t_off + dy + 0x10000]
+                                p2 = roms.tiles[t_off + dy + 0x20000]
+                                dst_row = pano[ty * 8 + dy]
+                                for dx in range(8):
+                                    bit = 7 - dx
+                                    pix = ((p0 >> bit) & 1) | (((p1 >> bit) & 1) << 1) | (((p2 >> bit) & 1) << 2)
+                                    if pix != 0:
+                                        s16_c = s16_tpal[(pal_base + pix) & 0xFFF]
+                                        dst_row[gx + dx] = s16_to_rgb5(s16_c)
+
+            # Pick 64-tile (512 px) window minimizing wrap seam across x=0/x=511 while keeping skyline detail
+            best_st_tx = 0
+            best_score = 1 << 60
+            for st_tx in range(192 - 64 + 1):
+                lx = st_tx * 8
+                rx = (st_tx + 64) * 8 - 1
+                seam_err = 0
+                for y in range(64):
+                    a, b = pano[y][lx], pano[y][rx]
+                    if (a is None) != (b is None):
+                        seam_err += 4000 if y < 48 else 400
+                    elif a is not None and b is not None:
+                        seam_err += color_dist2(a, b) * (4 if y < 48 else 1)
+                scenic = sum(1 for y in range(0, 48, 2) for x in range(lx, rx + 1, 4) if pano[y][x] is not None)
+                # Strongly penalize empty-sky crops when scenic clouds/mountains exist, and strongly penalize wrap seams
+                score = seam_err - min(scenic, 1200) * 6
+                if score < best_score:
+                    best_score = score
+                    best_st_tx = st_tx
+
+            sx0 = best_st_tx * 8
+            sky_grid: List[List[Optional[Tuple[int, int, int]]]] = [
+                pano[y][sx0 : sx0 + 512] for y in range(64)
+            ]
+            # Smoothly clear any stray <=8 px edge cloud overhang in upper sky (y < 48) if opposite wrap edge is open sky
+            for y in range(48):
+                row = sky_grid[y]
+                if row[0] is None and row[511] is not None:
+                    for x in range(504, 512):
+                        row[x] = None
+                elif row[511] is None and row[0] is not None:
+                    for x in range(0, 8):
+                        row[x] = None
 
             sky_subpals, sky_tbin, sky_mbin, sky_tcnt = quantize_skybox_to_bg2(sky_grid)
             stage_sky_tiles.append(sky_tbin)
@@ -1420,8 +1458,15 @@ def build_dilated_ferrari_gsu_mask(padded_grid: List[List[int]]) -> Tuple[bytes,
 def build_oam_assets(roms: Optional[OutRunRoms]) -> Dict[str, object]:
     """Builds cb_oam_pals (256 B), cb_oam_smoke_chr (<=4 KB), Ferrari 4bpp frames, metasprites, and GSU masks."""
     # 1. OAM Palettes (8 x 16 BGR555 words -> CGRAM 128..255)
+    # Pal 7: Bottom HUD gauges (tachometer / speedometer / gear) — shared across Rev B & synthetic
+    hud_pal7 = [
+        0x0000, rgb5_to_bgr555(2, 2, 3), rgb5_to_bgr555(10, 10, 12), rgb5_to_bgr555(20, 20, 22),
+        rgb5_to_bgr555(31, 31, 31), rgb5_to_bgr555(31, 4, 4), rgb5_to_bgr555(31, 16, 2), rgb5_to_bgr555(31, 28, 4),
+        rgb5_to_bgr555(4, 28, 8), rgb5_to_bgr555(4, 22, 30), rgb5_to_bgr555(18, 4, 4), rgb5_to_bgr555(24, 24, 12),
+        rgb5_to_bgr555(6, 7, 11), rgb5_to_bgr555(15, 16, 18), rgb5_to_bgr555(14, 14, 16), rgb5_to_bgr555(31, 31, 18),
+    ]
     if roms is not None:
-        oam_pal_sources = [2, 4, 10, 9, 65, 189, 40]  # Ferrari norm, brake, man, girl, smoke, spray, lights
+        oam_pal_sources = [2, 4, 10, 9, 65, 182, 40]  # Ferrari norm, brake, man, girl, smoke, water spray, lights
         oam_pals_words: List[int] = []
         for pidx in oam_pal_sources:
             rgb5s = roms.get_sprite_palette_rgb5(pidx)
@@ -1429,13 +1474,6 @@ def build_oam_assets(roms: Optional[OutRunRoms]) -> Dict[str, object]:
             for c in rgb5s[1:16]:
                 v = rgb5_to_bgr555(*c)
                 oam_pals_words.append(0x0001 if v == 0 else v)
-        # Pal 7: Bottom HUD gauges (tachometer / speedometer / gear)
-        hud_pal7 = [
-            0x0000, rgb5_to_bgr555(2, 2, 3), rgb5_to_bgr555(10, 10, 12), rgb5_to_bgr555(20, 20, 22),
-            rgb5_to_bgr555(31, 31, 31), rgb5_to_bgr555(31, 4, 4), rgb5_to_bgr555(31, 16, 2), rgb5_to_bgr555(31, 28, 4),
-            rgb5_to_bgr555(4, 28, 8), rgb5_to_bgr555(4, 22, 30), rgb5_to_bgr555(18, 4, 4), rgb5_to_bgr555(24, 24, 12),
-            rgb5_to_bgr555(8, 16, 28), rgb5_to_bgr555(28, 10, 18), rgb5_to_bgr555(14, 14, 16), rgb5_to_bgr555(31, 31, 18),
-        ]
         oam_pals_words.extend(hud_pal7)
     else:
         base_ferrari = [
@@ -1446,11 +1484,11 @@ def build_oam_assets(roms: Optional[OutRunRoms]) -> Dict[str, object]:
         ]
         brake_ferrari = list(base_ferrari)
         brake_ferrari[12] = rgb5_to_bgr555(31, 6, 4)  # Bright glowing brake lights
-        smoke_pal = [0x0000] + [rgb5_to_bgr555(min(31, 12 + i), min(31, 12 + i), min(31, 13 + i)) for i in range(1, 16)]
+        smoke_pal = [0x0000] + [rgb5_to_bgr555(min(31, 14 + i), min(31, 14 + i), min(31, 15 + i)) for i in range(1, 16)]
         spray_pal = [0x0000] + [rgb5_to_bgr555(min(31, 10 + i), min(31, 18 + i), 31) for i in range(1, 16)]
         oam_pals_words = (
             base_ferrari + brake_ferrari + base_ferrari + base_ferrari
-            + smoke_pal + spray_pal + base_ferrari + base_ferrari
+            + smoke_pal + spray_pal + hud_pal7 + hud_pal7
         )
     assert len(oam_pals_words) == 128
     oam_pals_bin = struct.pack("<128H", *oam_pals_words)
@@ -1490,23 +1528,34 @@ def build_oam_assets(roms: Optional[OutRunRoms]) -> Dict[str, object]:
             ferrari_meta_blob.extend(meta_b)
             ferrari_masks.append(build_dilated_ferrari_gsu_mask(padded))
 
-    # 3. Static OAM Smoke, Spray & Gauge CHR (tiles $80..$FF -> VRAM $D000, <= 4,096 B)
-    smoke_tiles: List[bytes] = []
+    # 3. Static OAM Smoke, Spray & Bottom HUD Gauge CHR (tiles $80..$C1 -> VRAM $D000, <= 4,096 B)
+    # Exact SNES 16-tile-wide OBJ sheet stride for 16x16 smoke/spray frames ($80, $82, ..., $8E):
+    #   frame f (0..7) -> TL = $80+2*f, TR = $81+2*f, BL = $90+2*f, BR = $91+2*f
+    # Bottom HUD tachometer pips at tiles $C0 (offset 64, Pal 6 dim) and $C1 (offset 65, Pal 7 lit).
+    smoke_tiles: List[bytes] = [bytes(32)] * 66
     if roms is not None:
-        # Extract 4 smoke frames + 4 spray frames scaled to 16x16 (4 tiles each = 32 tiles = 1,024 B)
         smoke_tbl = roms.r32be(roms.rom0, 0xACC6)
         spray_tbl = roms.r32be(roms.rom0, 0xAD06)
-        for tbl in (smoke_tbl, spray_tbl):
+        pal65_raw = [roms.r16be(roms.rom0, 0x14ED8 + 65 * 32 + i * 2) for i in range(16)]
+        pal182_raw = [roms.r16be(roms.rom0, 0x14ED8 + 182 * 32 + i * 2) for i in range(16)]
+
+        def clean_smoke_grid(grid: List[List[int]], pal_raw: List[int]) -> List[List[int]]:
+            # Drop OutRun hardware shadow pixels (0xA) and any unpopulated ($0000) palette entries
+            # so tire smoke renders as clean white/light-grey puffs with zero black blotches.
+            return [
+                [0 if (p == 0 or p == 10 or pal_raw[p] == 0) else p for p in row]
+                for row in grid
+            ]
+
+        frames_16x16: List[List[List[int]]] = []
+        for tbl, pal_raw in ((smoke_tbl, pal65_raw), (spray_tbl, pal182_raw)):
             for f in range(4):
                 fhdr = roms.r32be(roms.rom0, tbl + f * 8)
                 _, _, g = roms.decode_sprite(fhdr)
-                g16 = resize_indexed(g, 16, 16)
-                for ty in range(2):
-                    for tx in range(2):
-                        t = [[g16[ty * 8 + y][tx * 8 + x] for x in range(8)] for y in range(8)]
-                        smoke_tiles.append(encode_snes_4bpp_tile(t))
+                g_clean = clean_smoke_grid(g, pal_raw)
+                frames_16x16.append(resize_indexed(g_clean, 16, 16))
     else:
-        # 8 procedural 16x16 smoke/spray puffs (32 tiles = 1,024 B)
+        frames_16x16 = []
         for f in range(8):
             rad = 4.0 + (f % 4) * 1.4
             g16 = [[0] * 16 for _ in range(16)]
@@ -1515,17 +1564,45 @@ def build_oam_assets(roms: Optional[OutRunRoms]) -> Dict[str, object]:
                     d = math.hypot(x - 7.5, y - 7.5)
                     if d <= rad:
                         g16[y][x] = 15 if d < rad * 0.45 else (10 if d < rad * 0.75 else 5)
-            for ty in range(2):
-                for tx in range(2):
-                    t = [[g16[ty * 8 + y][tx * 8 + x] for x in range(8)] for y in range(8)]
-                    smoke_tiles.append(encode_snes_4bpp_tile(t))
+            frames_16x16.append(g16)
 
-    # Pad to clean 64 tiles (2,048 B) with simple tachometer bar/dot tiles
-    while len(smoke_tiles) < 64:
-        k = len(smoke_tiles) - 32
+    for f, g16 in enumerate(frames_16x16[:8]):
+        base = f * 2  # $80, $82, ..., $8E
+        smoke_tiles[base + 0] = encode_snes_4bpp_tile([[g16[y][x] for x in range(0, 8)] for y in range(0, 8)])
+        smoke_tiles[base + 1] = encode_snes_4bpp_tile([[g16[y][x] for x in range(8, 16)] for y in range(0, 8)])
+        smoke_tiles[16 + base + 0] = encode_snes_4bpp_tile([[g16[y][x] for x in range(0, 8)] for y in range(8, 16)])
+        smoke_tiles[16 + base + 1] = encode_snes_4bpp_tile([[g16[y][x] for x in range(8, 16)] for y in range(8, 16)])
+
+    # Fill spare strip ($A0..$BF, indices 32..63) with clean vertical gauge bar graphics
+    for k in range(32):
         level = min(8, (k % 9))
         t = [[(8 if (7 - y) < level else 0) if 1 <= x <= 6 else 0 for x in range(8)] for y in range(8)]
-        smoke_tiles.append(encode_snes_4bpp_tile(t))
+        smoke_tiles[32 + k] = encode_snes_4bpp_tile(t)
+
+    # Tile $C0 (index 64, Pal 6): dim/empty bottom HUD tachometer segment (slot 12 dark slate outline, slot 13 dim gray fill)
+    hud_dim_tile = [
+        [0,  0,  0,  0,  0,  0,  0,  0],
+        [0, 12, 12, 12, 12, 12, 12,  0],
+        [0, 12, 13, 13, 13, 13, 12,  0],
+        [0, 12, 13, 13, 13, 13, 12,  0],
+        [0, 12, 13, 13, 13, 13, 12,  0],
+        [0, 12, 13, 13, 13, 13, 12,  0],
+        [0, 12, 12, 12, 12, 12, 12,  0],
+        [0,  0,  0,  0,  0,  0,  0,  0],
+    ]
+    # Tile $C1 (index 65, Pal 7): lit bottom HUD tachometer pip (slot 1 dark border, slot 7 yellow highlight, slot 8 bright green body)
+    hud_lit_tile = [
+        [0,  0,  0,  0,  0,  0,  0,  0],
+        [0,  1,  1,  1,  1,  1,  1,  0],
+        [0,  1,  7,  7,  7,  7,  1,  0],
+        [0,  1,  8,  8,  8,  8,  1,  0],
+        [0,  1,  8,  8,  8,  8,  1,  0],
+        [0,  1,  8,  8,  8,  8,  1,  0],
+        [0,  1,  1,  1,  1,  1,  1,  0],
+        [0,  0,  0,  0,  0,  0,  0,  0],
+    ]
+    smoke_tiles[64] = encode_snes_4bpp_tile(hud_dim_tile)  # OBJ tile $C0 (VRAM $D800)
+    smoke_tiles[65] = encode_snes_4bpp_tile(hud_lit_tile)  # OBJ tile $C1 (VRAM $D820)
 
     smoke_chr_bin = b"".join(smoke_tiles)
     assert len(smoke_chr_bin) <= CB_OAM_SMOKE_MAX_BYTES
