@@ -1,0 +1,267 @@
+; ==============================================================================
+; SuperFX.sgs — SuperFX 3 (FX3) Entry Point & Phase 0 2x1 Mosaic Test Grid
+;
+; Runs from ROM Bank $03 (GSUCODE, $03:8000) under sfx-optimizer --Werror.
+; Uses ONLY allowed shared X-GSU headers (common/{stack,function,control,util}.i)
+; and standalone MERGE-free cb_lmult from include/cb_abi.i.
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+; Bind gsu_stack_ram inside $70:0000..$70:01FF so common/var.i is never pulled in
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+cb_gsu_zp:
+        .res CB_SRAM_STACK_OFF          ; $70:0000..$70:007F (128 B lms/sms scratch)
+gsu_stack_ram:
+        .export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF (384 B stack)
+
+.include "../common/stack.i"
+.include "../common/function.i"
+.include "../common/control.i"
+.include "../common/util.i"
+
+; ==============================================================================
+; GSUCODE (Bank $03): Entry Point & Phase 0 Diagnostic Kernel
+; ==============================================================================
+.segment "GSUCODE"
+
+; Main FX3 Entry Point (invoked by 65816 writing .loword(cb_gsu_entry) to GSU_R15)
+cb_gsu_entry:
+.export cb_gsu_entry
+        init_stack
+
+        ; Ensure RAMBR = Bank $70, CMODE = normal (color 0 transparent)
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        ; Dispatch on CannonballSceneDesc::cmd at $70:0200
+        lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::cmd)
+        ibt     r1, #CB_CMD_TEST_GRID
+        cmp     r1
+        bne     @gsu_halt
+        nop
+
+        call    cb_render_test_grid
+
+@gsu_halt:
+        ; Flush dual 8-pixel plot caches and settle asynchronous RAM write pipeline
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        stop
+        nop
+
+; ------------------------------------------------------------------------------
+; cb_render_test_grid
+; Renders a 256x96 interleaved 2x1 HDMA Mosaic diagnostic grid into active FB:
+;   - Rows N = 0..11  (screen Y = 0..23):  color 0 (transparent for BG3 top HUD)
+;   - Rows N = 12..95 (screen Y = 24..191):
+;       * Logical 8x16 checkerboard (colors #1 dark navy / #2 deep teal)
+;       * Vertical gridlines (lx & 7 == 0): white (#15) on both even & odd rows
+;       * Horizontal gridlines (ly & 15 == 0, EVEN row): bright yellow (#14)
+;       * Horizontal gridlines (ly & 15 == 1, ODD  row): bright magenta (#13)
+;         -> Proves exact 2x1 scanline interleaving parity (yellow directly above magenta)
+;       * 1-scanline-stepped diagonal (lx == N): bright cyan (#11)
+;       * Bottom border (N == 95, odd row ly == 191): bright green (#10)
+;       * Right safety margin (lx == 127, screen X = 254..255): bright red (#4)
+;         -> Clipped invisibly by Static Window 2 (WH2=0, WH3=253 inverted on BG1)
+;       * Bottom-left palette swatch (N = 76..87, lx = 4..123): colors #1..#15
+; Also exercises cb_lmult (Q8.8 3.0 * 2.5 = 7.5 = $0780) and writes dirty_col_mask.
+; In:       None (active SCBR set by 65816)
+; Out:      Active FB populated, CB_OUT0 dirty_col_mask = $FFFFFFFF, stats updated
+; Clobbers: r0..r9, r12, r13, flags
+; ------------------------------------------------------------------------------
+function cb_render_test_grid
+        ; Exercise standalone FX3 MERGE-free cb_lmult: 3.0 ($0300) * 2.5 ($0280) = 7.5 ($0780)
+        iwt     r6, #$0280
+        iwt     r5, #$0300
+        cb_lmult r5, r3
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_HORIZON_Y_OFF), r3
+
+        ; Plot rows N = 0..95 (r2 = N, r1 = 0..255 auto-incremented by plot)
+        ; Enable opaque color 0 so transparent HUD band (N = 0..11) clears cleanly
+        ibt     r0, #CB_CMODE_PLOT0
+        cmode
+
+        ibt     r2, #0                  ; N = 0
+        iwt     r9, #CB_GSU_SURFACE_H   ; 96 rows
+
+        cache
+@row_loop:
+        ; Reset plot X = 0 for this row
+        ibt     r1, #0
+
+        ; Check if in top HUD band (N < 12)
+        ibt     r3, #12
+        from    r2
+        cmp     r3
+        bge     @active_row
+        nop
+
+        ; Top HUD band (N = 0..11): clear all 256 interleaved pixels to color 0
+        ibt     r0, #0
+        color
+        iwt     r12, #256
+        move    r13, r15
+        plot
+        loop
+        nop
+        iwt     r15, #@next_row
+        nop
+
+@active_row:
+        ; Loop lx = 0..127 (r7 = lx)
+        ibt     r7, #0
+        iwt     r12, #128
+        move    r13, r15
+
+        ; --- Compute EVEN scanline (2N) color into r5 and ODD scanline (2N+1) color into r8 ---
+        ; Base checkerboard: ((lx >> 3) ^ (N >> 3)) & 1 -> #1 or #2
+        from    r7
+        lsr
+        lsr
+        lsr
+        move    r3, r0                  ; r3 = lx >> 3
+        from    r2
+        lsr
+        lsr
+        lsr                             ; r0 = N >> 3
+        xor     r3                      ; r0 = (lx >> 3) ^ (N >> 3)
+        and     #1
+        add     #1                      ; r0 = 1 or 2
+        move    r5, r0                  ; even color
+        move    r8, r0                  ; odd  color
+
+        ; Palette swatch band: N in [76..87], lx in [4..123] -> color = 1 + ((lx - 4) >> 3)
+        ibt     r3, #76
+        from    r2
+        cmp     r3
+        blt     @skip_swatch
+        nop
+        ibt     r3, #88
+        from    r2
+        cmp     r3
+        bge     @skip_swatch
+        nop
+        ibt     r3, #4
+        from    r7
+        cmp     r3
+        blt     @skip_swatch
+        nop
+        ibt     r3, #124
+        from    r7
+        cmp     r3
+        bge     @skip_swatch
+        nop
+        from    r7
+        sub     #4
+        lsr
+        lsr
+        lsr
+        add     #1                      ; 1..15
+        move    r5, r0
+        move    r8, r0
+        bra     @check_margin
+        nop
+
+@skip_swatch:
+        ; Horizontal gridline pair every 16 screen scanlines (N & 7 == 0):
+        ; EVEN scanline (2N) = yellow (#14), ODD scanline (2N+1) = magenta (#13)
+        from    r2
+        and     #7
+        bne     @check_vgrid
+        nop
+        ibt     r5, #14                 ; Yellow on EVEN scanline
+        ibt     r8, #13                 ; Magenta on ODD scanline
+
+@check_vgrid:
+        ; Vertical gridline every 8 logical pixels (lx & 7 == 0): white (#15)
+        from    r7
+        and     #7
+        bne     @check_diag
+        nop
+        ibt     r5, #15
+        ibt     r8, #15
+
+@check_diag:
+        ; Diagonal line (lx == N): cyan (#11) on even row, light blue (#12) on odd row
+        from    r7
+        cmp     r2
+        bne     @check_bottom
+        nop
+        ibt     r5, #11
+        ibt     r8, #12
+
+@check_bottom:
+        ; Bottom-most active row (N == 95): white (#15) on even (190), green (#10) on odd (191)
+        ibt     r3, #95
+        from    r2
+        cmp     r3
+        bne     @check_margin
+        nop
+        ibt     r5, #15
+        ibt     r8, #10
+
+@check_margin:
+        ; Rightmost 2-px safety margin (lx == 127 -> screen X = 254..255): bright red (#4)
+        ; Static Window 2 (WH2=0, WH3=253 inverted on BG1) must clip this red strip completely
+        ibt     r3, #127
+        from    r7
+        cmp     r3
+        bne     @emit_pair
+        nop
+        ibt     r5, #4
+        ibt     r8, #4
+
+@emit_pair:
+        ; Plot even pixel (x = 2*lx, y = N), auto-advancing r1 to 2*lx + 1
+        from    r5
+        color
+        plot
+        ; Plot odd pixel (x = 2*lx + 1, y = N), auto-advancing r1 to 2*lx + 2
+        from    r8
+        color
+        plot
+
+        inc     r7
+        loop
+        nop
+
+@next_row:
+        inc     r2
+        from    r2
+        cmp     r9
+        bge     @rows_done
+        nop
+        iwt     r15, #@row_loop
+        nop
+@rows_done:
+
+        ; Restore CMODE = normal
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        ; Mark all 32 columns dirty in CB_OUT0 and echo frame_id
+        iwt     r0, #$FFFF
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_DIRTY_LO_OFF), r0
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_DIRTY_HI_OFF), r0
+        ibt     r0, #CB_NUM_COLS
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_DIRTY_CNT_OFF), r0
+        lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::frame_id)
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_FRAME_ID_OFF), r0
+
+        return
+endfunction

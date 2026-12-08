@@ -4,6 +4,8 @@
 **/.vscode/**
 **/*.sfc
 **/*.msu
+**/*.pcm
+X-GSU/cannonball-sfx/gen/
 **/*.dbg
 **/*.dnfo
 **/*.log
