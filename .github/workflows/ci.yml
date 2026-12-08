@@ -72,6 +72,8 @@ jobs:
           make -C X-GSU/StarshipMap clean all SFX_OPT_FLAGS="--Werror --stats"
           make -C X-GSU/RamMapDemo clean all SFX_OPT_FLAGS="--Werror --stats"
           make -C X-GSU/IsoRPGDemo clean all SFX_OPT_FLAGS="--Werror --stats"
+          python3 X-GSU/cannonball-sfx/tools/check_invariants.py
+          make -C X-GSU/cannonball-sfx clean all FALLBACK_SYNTHETIC=1 SFX_OPT_FLAGS="--Werror --stats"
 
       - name: Build R10 Spill Hardware Unit Test ROM
         working-directory: snes-sfx-demo
