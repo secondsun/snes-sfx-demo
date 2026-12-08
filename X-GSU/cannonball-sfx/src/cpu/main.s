@@ -26,6 +26,7 @@
 .include "cb_hud.i"
 .include "ppu/cb_ppu_defs.i"
 .include "engine/cb_engine_defs.i"
+.include "engine/cb_gameplay_defs.i"
 
 .export cb_hud_show_msu_required
 
@@ -188,10 +189,14 @@ Main:
         jsl     cb_ppu_init_all
 
         ; ----------------------------------------------------------------------
-        ; 4. Initialize Stage 1 Gameplay Engine & Upload Initial BG3/OAM HUD
+        ; 4. Initialize Stage 1 Gameplay Engine, Crash, SRAM Hi-Scores & Audio
         ; ----------------------------------------------------------------------
         jsl     cb_engine_init
         jsl     cb_engine_hud_init_vram
+        jsl     cb_ohiscore_init_sram
+        jsl     cb_ocrash_init
+        jsl     cb_oattract_init
+        jsl     cb_hook_audio_init
 
         ; ----------------------------------------------------------------------
         ; 5. Start MSU-1 Track 1 Looped Playback (Magical Sound Shower)
@@ -279,8 +284,12 @@ cb_main_frame_60hz:
         and     #$01
         sta     z:cb_main_back_buf
 
-        ; 1) Run 60 Hz Stage 1 gameplay engine (populates Desc, queue, OAM latch, HUD)
+        ; 1) Run 60 Hz gameplay state machine, engine step, crash physics & HUD
+        jsl     cb_oattract_pre_step
+        lda     z:cb_main_back_buf
         jsl     cb_engine_step_60hz
+        jsl     cb_ocrash_tick
+        jsl     cb_oattract_tick_60hz
 
         ; 2) Launch GSU CB_CMD_RENDER_FRAME on back_buf and wait for completion
         ;    (clears GSU_SCMR = CB_GSU_SCMR_CPU immediately upon GSU_SFR & $20 == 0!)
