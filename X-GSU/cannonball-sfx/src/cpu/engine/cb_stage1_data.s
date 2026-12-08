@@ -284,210 +284,82 @@ cb_stage1_hill_table:
 .endmacro
 
 cb_stage1_scenery_script:
-        cb_scen   4, -300, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen   4,  300, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_COLLIDABLE
+        ; --- Section 0 (Seg 4): Start Arch (re-used on Lap 2+; Lap 1 pre-places it at z_half=88) ---
+        cb_scen   4, -300, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
+        cb_scen   4,  300, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
 .if CB_SPR_SINGLE_ARCH
-        cb_scen 4, 0, CB_SPR_ARCH_L, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
+        cb_scen   4,    0, CB_SPR_ARCH_L, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
 .else
-        cb_scen 4, -128, CB_SPR_ARCH_L, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
-        cb_scen 4,  128, CB_SPR_ARCH_R, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
+        cb_scen   4, -148, CB_SPR_ARCH_L, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
+        cb_scen   4,  148, CB_SPR_ARCH_R, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
 .endif
-        cb_scen  12, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  14,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  16, -390, CB_SPR_BUSH, 0, 0
-        cb_scen  18, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  20,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  22,  380, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen  24, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  26,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  28, -390, CB_SPR_BUSH, 0, 0
-        cb_scen  30, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  32,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  34,  380, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen  36, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  38,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  40, -390, CB_SPR_BUSH, 0, 0
-        cb_scen  42, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  45,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  48, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  51,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  54, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  55, -380, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen  57,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  60, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  62,  390, CB_SPR_VILLA, 0, 0
-        cb_scen  63,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  66, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  69,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  70, -340, CB_SPR_ROCK, 0, 0
-        cb_scen  72, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  73, -380, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen  75,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  78, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  80,  390, CB_SPR_VILLA, 0, 0
-        cb_scen  81,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  84, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  87,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  88, -340, CB_SPR_ROCK, 0, 0
-        cb_scen  90, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  91, -380, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen  93,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen  96, -320, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen  99,  320, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+
+        ; --- Section 1 (Seg 16..42): 6-lane Coconut Beach start palms & OutRun signpost ---
+        cb_scen  16, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen  25,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen  34,  375, CB_SPR_BILLBOARD_1, 0, 0
+        cb_scen  42, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+
+        ; --- Section 2 (Seg 52..99): 6->3 lane merge & Hill 1 crest/dip (clip_y[192] showcase) ---
+        cb_scen  52,  325, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen  61, -325, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen  68,  375, CB_SPR_BILLBOARD_2, 0, 0
+        cb_scen  76, -325, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen  84,  325, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen  93, -370, CB_SPR_VILLA, 0, 0
+
+        ; --- Section 3 (Seg 104..219): Sweeping coastal right/left curves + mid Checkpoint Arch ---
         cb_scen 104, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 107,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 108, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 111, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 113, -400, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 114,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 118, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 121,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 123,  390, CB_SPR_BUSH, 0, 0
-        cb_scen 125, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 128,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 129, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 132, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 134, -400, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 135,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 139, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 142,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 144,  390, CB_SPR_BUSH, 0, 0
-        cb_scen 146, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 149,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 150, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 153, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 154, -290, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
-        cb_scen 154,  290, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
+        cb_scen 113,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 122, -380, CB_SPR_BILLBOARD_1, 0, 0
+        cb_scen 131,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 140, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 148,  365, CB_SPR_BUSH, 0, 0
+        cb_scen 158, -280, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
+        cb_scen 158,  280, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
 .if CB_SPR_SINGLE_ARCH
-        cb_scen 154, 0, CB_SPR_ARCH_R, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
+        cb_scen 158,    0, CB_SPR_ARCH_R, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
 .else
-        cb_scen 154, 0, CB_SPR_CHECKPOINT, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
+        cb_scen 158,    0, CB_SPR_CHECKPOINT, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
 .endif
-        cb_scen 155, -400, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 156,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 160, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 163,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 165,  390, CB_SPR_BUSH, 0, 0
-        cb_scen 167, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 170,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 171, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 174, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 176, -400, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 177,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 172,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
         cb_scen 181, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 184,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 186,  390, CB_SPR_BUSH, 0, 0
-        cb_scen 188, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 191,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 192, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 195, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 197, -400, CB_SPR_BILLBOARD_1, 0, 0
+        cb_scen 190, -375, CB_SPR_ROCK, 0, 0
         cb_scen 198,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 202, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 205,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 207,  390, CB_SPR_BUSH, 0, 0
-        cb_scen 209, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 212,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 213, -370, CB_SPR_ROCK, 0, 0
-        cb_scen 216, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 218, -400, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 219,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 222, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 225,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 229, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 232,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 236, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 237,  390, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen 239,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 243, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 246,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 250, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 253,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 255, -390, CB_SPR_VILLA, 0, 0
-        cb_scen 257, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 260,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 264, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 265,  390, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen 267,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 271, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 274,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 278, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 280,  350, CB_SPR_ROCK, 0, 0
-        cb_scen 281,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 285, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 288,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 292, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 295,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 297, -390, CB_SPR_VILLA, 0, 0
-        cb_scen 299, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 302,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 306, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 307,  390, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen 309,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 313, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 316,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 320, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 323,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 325, -390, CB_SPR_VILLA, 0, 0
-        cb_scen 327, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 330,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 334, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 335,  390, CB_SPR_BILLBOARD_2, 0, 0
-        cb_scen 337,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 341, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 344,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 348, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 350,  350, CB_SPR_ROCK, 0, 0
-        cb_scen 351,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 355, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 358,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 364, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 368,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 370,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 372, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 374, -390, CB_SPR_BILLBOARD_1, 0, 0
+        cb_scen 208, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 216,  375, CB_SPR_BILLBOARD_1, 0, 0
+
+        ; --- Section 4 (Seg 226..359): Hill 2 crest & sweeping S-bend ---
+        cb_scen 226, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 235,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 244,  380, CB_SPR_BILLBOARD_2, 0, 0
+        cb_scen 254, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 264,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 273, -380, CB_SPR_VILLA, 0, 0
+        cb_scen 284,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 294, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 304,  365, CB_SPR_ROCK, 0, 0
+        cb_scen 314, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 324,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 334,  380, CB_SPR_BILLBOARD_2, 0, 0
+        cb_scen 344, -330, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 354,  330, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+
+        ; --- Section 5 (Seg 366..511): Split-highway fork ramp + Checkpoint Arch ---
+        cb_scen 366, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
         cb_scen 376,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 380, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 384,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 386,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 388, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 392,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 394,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 396, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 400,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 402,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 404, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 406, -390, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 408,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 412, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 416,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 418,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 420, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 424,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 426,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 428, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 432,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 434,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 436, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 438, -390, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 440,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 444, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 448,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 450,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 452, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 386, -385, CB_SPR_BILLBOARD_1, 0, 0
+        cb_scen 396,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 406, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 416,  370, CB_SPR_BUSH, 0, 0
+        cb_scen 426, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 436,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
+        cb_scen 446, -385, CB_SPR_BILLBOARD_1, 0, 0
         cb_scen 456,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 458,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 460, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 464,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 466,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 468, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 470, -390, CB_SPR_BILLBOARD_1, 0, 0
-        cb_scen 472,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 476, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
-        cb_scen 480,  340, CB_SPR_PALM_R, 0, CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE
-        cb_scen 482,  380, CB_SPR_BUSH, 0, 0
-        cb_scen 492, -290, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
-        cb_scen 492,  290, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
+        cb_scen 466, -340, CB_SPR_PALM_L, 0, CB_SCEN_FL_COLLIDABLE
+        cb_scen 476,  370, CB_SPR_BUSH, 0, 0
+        cb_scen 492, -280, CB_SPR_PILLAR_L, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
+        cb_scen 492,  280, CB_SPR_PILLAR_R, 0, CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE
         cb_scen 492,    0, CB_SPR_CHECKPOINT, CB_SPR_ARCH_YW, CB_SCEN_FL_NO_WIDE_ADD
 cb_stage1_scenery_script_end:
 

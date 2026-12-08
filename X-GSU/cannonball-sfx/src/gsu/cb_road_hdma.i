@@ -275,6 +275,9 @@ function _cb_road_emit_sky_hdma
         sub     r7
 
         ; --- CH1 (BG2 Skybox): HOFS = sky_hofs, VOFS = (clamp(64 - sky_dist + sky_vofs, 0, 63) - 17 - Y) & $03FF ---
+        ;     When raw 64 - sky_dist + sky_vofs < 0, CH4 masks BG2 ($FF00: WH0=0, WH1=255)
+        ;     so CH3 CGRAM[0] sky gradient shows cleanly without top-row cloud vertical streaks.
+        iwt     r6, #$00FF                      ; default CH4: Window 1 off (WH0=255, WH1=0)
         iwt     r0, #64
         sub     r5
         lms     r1, (CB_ZP_SKY_VOFS)
@@ -284,6 +287,7 @@ function _cb_road_emit_sky_hdma
         bpl     @sky_r_pos
         nop
         ibt     r2, #0
+        iwt     r6, #$FF00                      ; raw < 0: CH4 masks BG2 (WH0=0, WH1=255)
 @sky_r_pos:
         ibt     r1, #63
         from    r1
@@ -377,9 +381,8 @@ function _cb_road_emit_sky_hdma
 @sc_wr:
         _cb_hdma_wr16 r1, r3
 
-        ; --- CH4 (Window 1 disabled above horizon: WH0=$FF, WH1=$00) ---
-        iwt     r3, #$00FF
-        _cb_hdma_wr16 r9, r3                    ; advances r9 by 2
+        ; --- CH4 (Window 1: $FF00 masks BG2 above 64px skybox; $00FF shows BG2 clouds) ---
+        _cb_hdma_wr16 r9, r6                    ; advances r9 by 2
 
         with    r8
         add     #4
@@ -478,17 +481,19 @@ function _cb_road_emit_ground_hdma
         _cb_hdma_wr16 r1, r3
 
         ; --- CH1 (BG2 Road 0): HOFS = (128 + (r0_h >> 1)) & $03FF, VOFS = (vbase + y_bg2 - Y) & $03FF ---
-        ; Save BG3 vbase (r4) in CB_ZP_D1 temporarily
+        ; Index CB_SCR_ROAD0_H by y_bg2 * 2 (byte offset y_bg2 * 4 <= 892) so bottom
+        ; scanlines never touch the $3210 sentinel at indices 448..511.
+        ; Save BG3 vbase (r4) in CB_ZP_D1 temporarily.
         sms     (CB_ZP_D1), r4
 
-        from    r5
-        add     r5
-        add     r0                              ; row_idx * 4 bytes (word index row_idx * 2)
+        from    r6
+        add     r6
+        add     r0                              ; y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
         iwt     r1, #CB_SCR_ROAD0_H
         to      r3
         add     r1
         to      r4
-        ldw     (r3)                            ; r4 = road0_h[row_idx * 2]
+        ldw     (r3)                            ; r4 = road0_h[y_bg2 * 2]
         with    r4
         asr                                     ; r4 = r0_h >> 1
 
@@ -537,14 +542,14 @@ function _cb_road_emit_ground_hdma
         nop
 
         ; Road 1 enabled: HOFS = (128 + (r1_h >> 1)) & $03FF, VOFS = (bg3_vbase + (y_bg2 >> 1) - Y) & $03FF
-        from    r5
-        add     r5
-        add     r0                              ; row_idx * 4 bytes (word index row_idx * 2)
+        from    r6
+        add     r6
+        add     r0                              ; y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
         iwt     r2, #CB_SCR_ROAD1_H
         to      r4
         add     r2
         to      r4
-        ldw     (r4)                            ; r4 = road1_h[row_idx * 2]
+        ldw     (r4)                            ; r4 = road1_h[y_bg2 * 2]
         with    r4
         asr
         iwt     r0, #128
@@ -574,14 +579,29 @@ function _cb_road_emit_ground_hdma
         and     r3
         _cb_hdma_wr16 r1, r2
 
-        ; --- CH4 (Window 1 WH0/WH1 Inner-Curb Merge Mask) ---
+        ; --- CH4 (Window 1 WH0/WH1 Inner-Curb Seam Mask: WH0 = max(0, mid_x), WH1 = 255) ---
 @rd_ch4:
         lms     r0, (CB_ZP_WIN1_ON)
         moves   r0, r0
         beq     @ch4_off
         nop
 
-        ; half_w = 4 + (row_idx * 192) // 255 via cb_lmult(row_idx << 6, recip[85])
+        ; Compute r1_cx (r1) = 128 - (road1_h[y_bg2 * 2] >> 1) before cb_lmult uses r6
+        from    r6
+        add     r6
+        add     r0                              ; y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
+        iwt     r2, #CB_SCR_ROAD1_H
+        to      r1
+        add     r2
+        to      r1
+        ldw     (r1)
+        with    r1
+        asr
+        iwt     r0, #128
+        to      r1
+        sub     r1                              ; r1 = r1_cx (preserved across cb_lmult)
+
+        ; half_w (r3) = 4 + (row_idx * 192) // 255 via cb_lmult(row_idx << 6, recip[85])
         from    r5
         add     r5
         .repeat 5
@@ -597,70 +617,42 @@ function _cb_road_emit_ground_hdma
         to      r3
         add     #4                              ; r3 = exact half_w
 
-        ; r0_cx cached in CB_ZP_TX; compute r1_cx = 128 - (r1_h >> 1)
+        ; Check road overlap: r0_right (r0_cx + half_w) > r1_left (r1_cx - half_w)
         lms     r2, (CB_ZP_TX)                  ; r2 = r0_cx
-
-        from    r5
-        add     r5
-        add     r0                              ; r0 = row_idx * 4 bytes
-        iwt     r1, #CB_SCR_ROAD1_H
-        to      r1
-        add     r1
-        to      r6
-        ldw     (r1)
-        with    r6
-        asr
-        iwt     r0, #128
-        to      r6
-        sub     r6                              ; r6 = r1_cx
-
-        ; r0_right (r2) = r0_cx + half_w; r1_left (r6) = r1_cx - half_w
         from    r2
-        to      r2
-        add     r3
-        from    r6
+        to      r4
+        add     r3                              ; r4 = r0_right
+        from    r1
         to      r6
-        sub     r3
-
-        ; If r0_right <= r1_left (i.e. r1_left >= r0_right): disabled ($00FF)
+        sub     r3                              ; r6 = r1_left
         from    r6
-        cmp     r2
+        cmp     r4
         bge     @ch4_off
         nop
 
-        ; wh0 (r6) = clamp(r1_left, 0, 253)
+        ; Seam mid_x (r6) = (r0_cx + r1_cx) >> 1 (signed)
+        from    r2
+        add     r1
+        to      r6
+        asr
+
+        ; If mid_x >= 256 -> disabled ($00FF)
+        iwt     r4, #256
+        from    r6
+        cmp     r4
+        bge     @ch4_off
+        nop
+
+        ; WH0 = max(0, mid_x), WH1 = 255 ($FF00 | WH0)
         moves   r0, r6
-        bpl     @wh0_lo_ok
+        bpl     @wh0_pos
         nop
         ibt     r6, #0
-@wh0_lo_ok:
-        iwt     r4, #253
-        from    r4
-        cmp     r6
-        bge     @wh0_hi_ok
-        nop
-        move    r6, r4
-@wh0_hi_ok:
-
-        ; wh1 (r2) = clamp(r0_right, wh0, 253)
-        from    r4
-        cmp     r2
-        bge     @wh1_hi_ok
-        nop
-        move    r2, r4
-@wh1_hi_ok:
-        from    r2
-        cmp     r6
-        bge     @wh1_lo_ok
-        nop
-        move    r2, r6
-@wh1_lo_ok:
-
-        ; Pack (wh1 << 8) | wh0 -> r3
-        from    r2
-        swap
+@wh0_pos:
+        iwt     r4, #$FF00
+        from    r6
         to      r3
-        or      r6
+        or      r4
         bra     @ch4_wr
         nop
 

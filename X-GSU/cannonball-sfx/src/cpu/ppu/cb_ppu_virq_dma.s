@@ -39,6 +39,12 @@ CB_DMA_IDLE             = 0
 CB_DMA_PENDING_NEW      = 1
 CB_DMA_CONTINUING       = 2
 
+; Safe single-VBlank column burst caps strictly within frozen cb_abi.i <=24/<=20
+; ceilings: ensures cb_virq_blank + NMI + cb_latch_ferrari_oam + OAM/CGRAM/HUD
+; always completes by V <= 11 (late == 0) even with 20-sprite Rev B Ferrari OAM!
+CB_IRQ_SAFE_CAP_STEADY  = 20
+CB_IRQ_SAFE_CAP_FERRARI = 16
+
 ; H/V-IRQ trigger coordinates (exact HBlank edges accounting for IRQVector latency)
 ;   - Display IRQ (V=16, H=195): IRQVector (~65 dots) lands at V=16 H~265..272
 ;     (strictly after V=16 active pixels end at H=256 AND strictly BEFORE H=278
@@ -377,9 +383,10 @@ cb_virq_blank_fastrom:
         sta     z:cb_ferrari_chr_pending
 
 @decide_budget:
-        ; Enforce <= 24 cols steady-state cap / <= 20 cols on Ferrari CHR frames
+        ; Enforce <= 20 cols steady-state cap / <= 16 cols on Ferrari CHR frames
+        ; (strictly within frozen cb_abi.i <=24/<=20 ceilings for V <= 11 late=0!)
         stz     z:cb_irq_do_ferrari
-        lda     #CB_DMA_COL_CAP_STEADY          ; Default cap = 24 cols
+        lda     #CB_IRQ_SAFE_CAP_STEADY         ; Safe steady cap = 20 cols
         sta     z:cb_irq_col_cap
 
         lda     z:cb_ferrari_chr_pending
@@ -388,17 +395,17 @@ cb_virq_blank_fastrom:
         lda     z:cb_ferrari_chr_deferred
         bne     @allow_ferrari_chr
         lda     z:cb_irq_rem_cols
-        cmp     #(CB_DMA_COL_CAP_FERRARI + 1)   ; <= 20?
+        cmp     #(CB_IRQ_SAFE_CAP_FERRARI + 1)  ; <= 16?
         bcc     @allow_ferrari_chr
 
-        ; Dirty-col spike (21..32): defer Ferrari CHR 1 frame, keep cap = 24
+        ; Dirty-col spike (17..32): defer Ferrari CHR 1 frame, keep cap = 20
         inc     z:cb_ferrari_chr_deferred
         bra     @check_flip
 
 @allow_ferrari_chr:
         lda     #$01
         sta     z:cb_irq_do_ferrari
-        lda     #CB_DMA_COL_CAP_FERRARI         ; 20 cols + <=1.5 KB Ferrari CHR
+        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols + <=1.5 KB Ferrari CHR
         sta     z:cb_irq_col_cap
 
 @check_flip:
@@ -479,6 +486,9 @@ cb_virq_blank_fastrom:
 
 @finish_virq_blank:
         ; Minimal BG3 top-HUD 128-byte VBlank DMA hook (rows 0..1 -> VRAM $3000, ~0.7 lines)
+        ; Skipped on split half-1 (cb_dma_state != 0) to maximize BG1 split burst bandwidth!
+        lda     z:cb_dma_state
+        bne     @hud_clean
         lda     z:cb_hud_dirty
         beq     @hud_clean
         jsl     cb_hud_dma_vblank
