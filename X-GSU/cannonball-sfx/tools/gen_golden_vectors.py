@@ -253,8 +253,10 @@ def compute_ch4_merge_window(
     half_road_w: int,
 ) -> Tuple[int, int]:
     """
-    Computes SNES CH4 Hardware Window 1 (WH0, WH1) masking BG2's inner curb when
-    Road 0 (BG2) and Road 1 (BG3) overlap on 2-to-6 lane merges.
+    Computes SNES CH4 Hardware Window 1 (WH0, WH1) masking BG2's right inner curb
+    at the highway seam mid_x = (r0_center_x + r1_center_x) >> 1 when Road 0 (BG2, left)
+    and Road 1 (BG3, right) overlap on 2-to-6 lane merges.
+    WH1 = 255 masks BG2 cleanly all the way to the right screen edge (zero 2 px leak).
     When roads do not overlap (or single-road mode), returns (255, 0) = disabled.
     """
     if road_ctrl not in (3, 4, 5, 6) or road_width_hi > 0xF0:
@@ -263,9 +265,11 @@ def compute_ch4_merge_window(
     r1_left = r1_center_x - half_road_w
     if r0_right <= r1_left:
         return (255, 0)
-    wh0 = max(0, min(253, r1_left))
-    wh1 = max(wh0, min(253, r0_right))
-    return (wh0, wh1)
+    mid_x = (r0_center_x + r1_center_x) >> 1
+    if mid_x >= 256:
+        return (255, 0)
+    wh0 = max(0, mid_x)
+    return (wh0, 255)
 
 
 # =============================================================================
@@ -458,20 +462,23 @@ def export_golden_vectors(
     for sc in scenarios:
         rx = oroad_setup_x_data(path_pairs, sc["road_pos_seg"])
         w_bak = sc["road_width_hi"]
-        r0_h = oroad_do_road_offset(rx, sc["car_x"], -w_bak, False)
+        r0_h = oroad_do_road_offset(rx, sc["car_x"], +w_bak, False)
         r1_inv = sc["road_ctrl"] in (5, 6, 8)
-        r1_h = oroad_do_road_offset(rx, sc["car_x"], +w_bak, r1_inv)
+        r1_h = oroad_do_road_offset(rx, sc["car_x"], -w_bak, r1_inv)
         scan_rows, clip_y, horizon_snes = oroad_project_y_and_clip(
             sc["horizon_base"], sc["hill_deltas"], sc["height_start"], 0x100
         )
 
         # Sample CH4 Window 1 inner-curb merge values across bottom road scanlines
+        # Scale row_idx (0..255) -> y_bg2 = (row_idx * 7) >> 3 (0..223) so y_bg2*2 <= 446
+        # stays strictly inside valid curve range [0..447] (never hits $3210 sentinel).
         ch4_samples = []
         for sy in (horizon_snes, min(191, horizon_snes + 32), min(191, horizon_snes + 64), 191):
             row_idx = scan_rows[sy] if scan_rows[sy] >= 0 else 0
+            y_bg2 = (row_idx * 7) >> 3
             half_w = 4 + (row_idx * 192) // 255
-            r0_cx = 128 - (r0_h[min(511, row_idx * 2)] >> 1)
-            r1_cx = 128 - (r1_h[min(511, row_idx * 2)] >> 1)
+            r0_cx = 128 - (r0_h[y_bg2 * 2] >> 1)
+            r1_cx = 128 - (r1_h[y_bg2 * 2] >> 1)
             wh0, wh1 = compute_ch4_merge_window(sc["road_ctrl"], w_bak, r0_cx, r1_cx, half_w)
             ch4_samples.append({"scanline": sy, "road_row": row_idx, "wh0": wh0, "wh1": wh1})
 
