@@ -40,10 +40,10 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 120,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 4, 0, 0, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, -106, -133, -159, -186, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, 106, 132, 159, 185, 200 },
+        exp_r0 = { 200, 200, 200, 200, 200, 200, 106, 132, 159, 185, 200 },
+        exp_r1 = { 200, 200, 200, 200, 200, 200, -106, -133, -159, -186, 200 },
         exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 24, wh1 = 32 }, { sy = 152, row = 113, wh0 = 0, wh1 = 117 }, { sy = 184, row = 227, wh0 = 0, wh1 = 202 }, { sy = 191, row = 252, wh0 = 0, wh1 = 221 } },
+        exp_ch4 = { { sy = 120, row = 0, wh0 = 28, wh1 = 255 }, { sy = 152, row = 113, wh0 = 28, wh1 = 255 }, { sy = 184, row = 227, wh0 = 128, wh1 = 255 }, { sy = 191, row = 252, wh0 = 128, wh1 = 255 } },
     },
     {
         name = "Canon-2: Gentle Right Curve 3-Lane (synth_canonical)",
@@ -97,8 +97,8 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 120,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 12816, 1015, 211, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 200, -185, -237, -280, 200 },
-        exp_r1 = { -200, -200, -200, -200, -200, -200, -200, 145, 189, 223, -200 },
+        exp_r0 = { 200, 200, 200, 200, 200, 200, 200, 175, 195, 223, 200 },
+        exp_r1 = { -200, -200, -200, -200, -200, -200, -200, -215, -243, -280, -200 },
         exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
         exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
     },
@@ -116,10 +116,10 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 115,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 261, 0, 0, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, -52, -70, -84, -98, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, 76, 90, 108, 125, 200 },
+        exp_r0 = { 200, 200, 200, 200, 200, 200, 76, 90, 108, 125, 200 },
+        exp_r1 = { 200, 200, 200, 200, 200, 200, -52, -70, -84, -98, 200 },
         exp_cy8 = { 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 115, row = 0, wh0 = 24, wh1 = 32 }, { sy = 147, row = 105, wh0 = 0, wh1 = 111 }, { sy = 179, row = 212, wh0 = 0, wh1 = 253 }, { sy = 191, row = 252, wh0 = 0, wh1 = 221 } },
+        exp_ch4 = { { sy = 115, row = 0, wh0 = 28, wh1 = 255 }, { sy = 147, row = 105, wh0 = 28, wh1 = 255 }, { sy = 179, row = 212, wh0 = 122, wh1 = 255 }, { sy = 191, row = 252, wh0 = 122, wh1 = 255 } },
     },
     {
         name = "OutScale-6: Exact oroad_vectors.json Sc1 6-Lane Merge (0..447)",
@@ -135,10 +135,10 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 120,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, -7, -14, -27, -53, -80, -106, -133, -159, -186, 200 },
-        exp_r1 = { 0, 6, 13, 26, 53, 79, 106, 132, 159, 185, 200 },
+        exp_r0 = { 0, 6, 13, 26, 53, 79, 106, 132, 159, 185, 200 },
+        exp_r1 = { 0, -7, -14, -27, -53, -80, -106, -133, -159, -186, 200 },
         exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 124, wh1 = 132 }, { sy = 152, row = 113, wh0 = 0, wh1 = 253 }, { sy = 184, row = 227, wh0 = 0, wh1 = 202 }, { sy = 191, row = 252, wh0 = 0, wh1 = 221 } },
+        exp_ch4 = { { sy = 120, row = 0, wh0 = 128, wh1 = 255 }, { sy = 152, row = 113, wh0 = 128, wh1 = 255 }, { sy = 184, row = 227, wh0 = 128, wh1 = 255 }, { sy = 191, row = 252, wh0 = 128, wh1 = 255 } },
     },
     {
         name = "OutScale-7: Exact oroad_vectors.json Sc2 3-Lane Offset (0..447)",
@@ -173,8 +173,8 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 120,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, -10, -20, -40, -80, -120, -160, -200, -240, -280, 200 },
-        exp_r1 = { 0, 8, 16, 32, 64, 96, 128, 160, 192, 223, -200 },
+        exp_r0 = { 0, 8, 16, 32, 64, 96, 128, 160, 192, 223, 200 },
+        exp_r1 = { 0, -10, -20, -40, -80, -120, -160, -200, -240, -280, -200 },
         exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
         exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
     },
@@ -192,10 +192,10 @@ local CASES = {
         bb_idx = 0,
         exp_horizon = 115,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, -4, -7, -14, -28, -42, -56, -70, -84, -98, 200 },
-        exp_r1 = { 0, 4, 9, 18, 36, 54, 72, 90, 108, 125, 200 },
+        exp_r0 = { 0, 4, 9, 18, 36, 54, 72, 90, 108, 125, 200 },
+        exp_r1 = { 0, -4, -7, -14, -28, -42, -56, -70, -84, -98, 200 },
         exp_cy8 = { 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 115, row = 0, wh0 = 124, wh1 = 132 }, { sy = 147, row = 105, wh0 = 16, wh1 = 234 }, { sy = 179, row = 212, wh0 = 0, wh1 = 253 }, { sy = 191, row = 252, wh0 = 0, wh1 = 221 } },
+        exp_ch4 = { { sy = 115, row = 0, wh0 = 128, wh1 = 255 }, { sy = 147, row = 105, wh0 = 125, wh1 = 255 }, { sy = 179, row = 212, wh0 = 122, wh1 = 255 }, { sy = 191, row = 252, wh0 = 122, wh1 = 255 } },
     },
     {
         name = "OutScale-10: Full-Depth Left Curve + CB_OUT1 Double-Buffer + Spline Clamp",
@@ -374,8 +374,15 @@ local function verify_case(tc)
             check_eq("scan_rows_sky[" .. y .. "]", sr, 0xFF)
         end
         local row_idx = (sr == 0xFF) and 0 or sr
-        local r0_val = read_s16_gsu(CB_SCR_ROAD0_H + row_idx * 4)
-        local exp_cx = 128 - asr1(r0_val)
+        local y_bg2 = math.floor((row_idx * 7) / 8)
+        local r0_cx = 128 - asr1(read_s16_gsu(CB_SCR_ROAD0_H + y_bg2 * 4))
+        local r1_cx = 128 - asr1(read_s16_gsu(CB_SCR_ROAD1_H + y_bg2 * 4))
+        local exp_cx = r0_cx
+        if tc.rc_mode >= 3 and tc.rc_mode <= 6 then
+            exp_cx = asr1(r0_cx + r1_cx)
+        elseif tc.rc_mode == 2 or tc.rc_mode == 8 then
+            exp_cx = r1_cx
+        end
         check_eq("screen_cx[" .. y .. "]", read_s16_gsu(CB_ROAD_SCREEN_CX_OFF + y * 2), exp_cx)
     end
 
@@ -395,11 +402,19 @@ local function verify_case(tc)
     check_eq("ch4_hdr196", read_u8_gsu(ch4_base + 196), 0xE0)
     check_eq("ch4_end389", read_u8_gsu(ch4_base + 389), 0x00)
 
-    -- 6. CH4 golden WH0/WH1 merge window samples + sky disabled check
+    -- 6. CH4 golden WH0/WH1 merge window samples + skybox anti-streak mask check
     for y = 0, tc.exp_horizon - 1 do
         local off = ch4_base + mode1_line_off(y)
-        check_eq("ch4_sky_wh0[" .. y .. "]", read_u8_gsu(off + 0), 255)
-        check_eq("ch4_sky_wh1[" .. y .. "]", read_u8_gsu(off + 1), 0)
+        local raw_sky_row = 64 - (tc.exp_horizon - y)
+        if raw_sky_row < 0 then
+            -- Above 64px skybox: Window 1 masks BG2 ($FF00: WH0=0, WH1=255)
+            check_eq("ch4_sky_mask_wh0[" .. y .. "]", read_u8_gsu(off + 0), 0)
+            check_eq("ch4_sky_mask_wh1[" .. y .. "]", read_u8_gsu(off + 1), 255)
+        else
+            -- Within 64px skybox: Window 1 disabled ($00FF: WH0=255, WH1=0)
+            check_eq("ch4_sky_off_wh0[" .. y .. "]", read_u8_gsu(off + 0), 255)
+            check_eq("ch4_sky_off_wh1[" .. y .. "]", read_u8_gsu(off + 1), 0)
+        end
     end
     for _, s in ipairs(tc.exp_ch4) do
         local off = ch4_base + mode1_line_off(s.sy)
@@ -407,10 +422,11 @@ local function verify_case(tc)
         check_eq("ch4_wh1[" .. s.sy .. "]", read_u8_gsu(off + 1), s.wh1)
     end
 
-    -- 7. Per-scanline CH1, CH2, CH3 register verification across all 192 lines
+    -- 7. Per-scanline CH1, CH2, CH3 register verification + bottom-8 anti-snap check
     local saw_gnd_lt = false
     local saw_gnd_dk = false
     local r1_on = (tc.rc_mode >= 2 and tc.rc_mode <= 8)
+    local prev_r0_hofs = nil
 
     for y = 0, 191 do
         local m3 = mode3_line_off(y)
@@ -441,12 +457,28 @@ local function verify_case(tc)
         else
             local sr = read_u8_gsu(CB_ROAD_SCAN_ROWS_OFF + y)
             local row_idx = (sr == 0xFF) and 0 or sr
-            local r0_val = read_s16_gsu(CB_SCR_ROAD0_H + row_idx * 4)
+            local y_bg2 = math.floor((row_idx * 7) / 8)
+            if y_bg2 * 2 > 446 and #errs < 8 then
+                table.insert(errs, string.format("y_bg2*2=%d hit sentinel range at Y=%d", y_bg2 * 2, y))
+            end
+            local r0_val = read_s16_gsu(CB_SCR_ROAD0_H + y_bg2 * 4)
             local exp_r0_hofs = (128 + asr1(r0_val)) & 0x03FF
             check_eq("ch1_r0_hofs[" .. y .. "]", ch1_hofs, exp_r0_hofs)
 
+            -- Bottom scanlines Y=180..191 must stay smooth (never snap ~192 px into $3210 sentinel!)
+            if y >= 180 and prev_r0_hofs ~= nil then
+                local dh = math.abs(ch1_hofs - prev_r0_hofs)
+                if dh > 512 then
+                    dh = 1024 - dh
+                end
+                if dh > 8 and #errs < 8 then
+                    table.insert(errs, string.format("bottom snap at Y=%d: dHOFS=%d (prev=%d, cur=%d)", y, dh, prev_r0_hofs, ch1_hofs))
+                end
+            end
+            prev_r0_hofs = ch1_hofs
+
             if r1_on then
-                local r1_val = read_s16_gsu(CB_SCR_ROAD1_H + row_idx * 4)
+                local r1_val = read_s16_gsu(CB_SCR_ROAD1_H + y_bg2 * 4)
                 local exp_r1_hofs = (128 + asr1(r1_val)) & 0x03FF
                 check_eq("ch2_r1_hofs[" .. y .. "]", ch2_hofs, exp_r1_hofs)
             else

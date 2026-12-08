@@ -4,7 +4,7 @@
 ; Mirrors tools/gen_golden_vectors.py::oroad_project_y_and_clip and populates:
 ;   - CB_SCR_ROAD_Y      ($70:D400..$70:D7FF, 512 signed words)
 ;   - CB_SRAM_CLIP_Y_OFF ($70:1C00..$70:1CBF, 192 bytes, values 0..192)
-;   - CB_ROAD_SCREEN_CX_OFF ($70:C000..$70:C17F, 192 signed words: 128 - (r0_h >> 1))
+;   - CB_ROAD_SCREEN_CX_OFF ($70:C000..$70:C17F, 192 signed words: active highway/road center X)
 ;   - CB_ROAD_SCAN_ROWS_OFF ($70:C180..$70:C23F, 192 bytes: 0..255 or $FF sky)
 ; ==============================================================================
 
@@ -108,8 +108,19 @@ function cb_road_project_y_and_clip
         sub     r4
         sm      (CB_SCR_SEC_LEN + 12), r3       ; sec[6]
 
-        ; 3. Accumulate 512 road_y entries across 7 sections (y_addr = 512 down to 0)
-        ;    Cache the section inner accumulation loop across all 7 sections (< 512 B)
+        ; 3. Accumulate 512 road_y entries, walk rom_line = 510..1, and export clip_y / screen_cx
+        call    _cb_road_accum_y_sections
+        call    _cb_road_walk_y_scan
+        call    _cb_road_export_clip_cx
+        return
+endfunction
+
+; ------------------------------------------------------------------------------
+; _cb_road_accum_y_sections
+; Dedicated <= 320-byte 512B-cached leaf accumulating 512 road_y entries across
+; 7 sections, resolving horizon_snes_y, and initializing scan_rows_w / clip_y_w.
+; ------------------------------------------------------------------------------
+function _cb_road_accum_y_sections
         cache
         iwt     r0, #(CB_SCR_ROAD_Y + 1024)
         sms     (CB_ZP_Y_PTR), r0
@@ -320,8 +331,14 @@ function cb_road_project_y_and_clip
         inc     r2
         loop
         nop
+        return
+endfunction
 
-        ; 7. Walk rom_line = 510 down to 1 (cached leaf loop, r12 == rom_line!)
+; ------------------------------------------------------------------------------
+; _cb_road_walk_y_scan
+; Dedicated <= 120-byte 512B-cached leaf loop walking rom_line = 510 down to 1.
+; ------------------------------------------------------------------------------
+function _cb_road_walk_y_scan
         lm      r2, (CB_SCR_ROAD_Y + (511 * 2))
         .repeat 4
             with r2
@@ -403,11 +420,51 @@ function cb_road_project_y_and_clip
         loop
         nop
 @yc_walk_done:
+        return
+endfunction
 
-        ; 8. Propagate minimum clip_y[192] ceiling (sy = 191..0) and export:
-        ;      - CB_SRAM_CLIP_Y_OFF      ($70:1C00..$70:1CBF, 192 B)
-        ;      - CB_ROAD_SCAN_ROWS_OFF   ($70:C180..$70:C23F, 192 B)
-        ;      - CB_ROAD_SCREEN_CX_OFF   ($70:C000..$70:C17F, 192 signed words)
+; ------------------------------------------------------------------------------
+; _cb_road_export_clip_cx
+; Dedicated <= 220-byte 512B-cached leaf loop propagating clip_y[192] ceiling
+; (sy = 191..0) and exporting:
+;   - CB_SRAM_CLIP_Y_OFF    ($70:1C00..$70:1CBF, 192 B)
+;   - CB_ROAD_SCAN_ROWS_OFF ($70:C180..$70:C23F, 192 B)
+;   - CB_ROAD_SCREEN_CX_OFF ($70:C000..$70:C17F, 192 signed words:
+;       road_ctrl in {3..6} -> (r0_cx + r1_cx) >> 1 highway centerline,
+;       road_ctrl in {2,8}  -> r1_cx,
+;       else                -> r0_cx;
+;       indexed via y_bg2 = (row_idx * 7) >> 3 so word index y_bg2*2 <= 446!)
+; ------------------------------------------------------------------------------
+function _cb_road_export_clip_cx
+        lms     r4, (CB_ZP_ROAD_CTRL)
+        ibt     r9, #0                          ; r9 = 0: r0_cx (default)
+        ibt     r5, #CB_ROAD_R1                 ; 2
+        from    r4
+        cmp     r5
+        beq     @cx_use_r1
+        nop
+        ibt     r5, #CB_ROAD_R1_SPLIT           ; 8
+        from    r4
+        cmp     r5
+        beq     @cx_use_r1
+        nop
+        ibt     r5, #CB_ROAD_BOTH_P0            ; 3
+        from    r4
+        cmp     r5
+        blt     @cx_mode_ok
+        nop
+        ibt     r5, #(CB_ROAD_BOTH_P1_INV + 1)  ; 7
+        from    r4
+        cmp     r5
+        bge     @cx_mode_ok
+        nop
+        ibt     r9, #<(-1)                      ; r9 = -1: (r0_cx + r1_cx) >> 1
+        bra     @cx_mode_ok
+        nop
+@cx_use_r1:
+        ibt     r9, #1                          ; r9 = +1: r1_cx
+@cx_mode_ok:
+
         iwt     r1, #191                        ; r1 = sy (191..0)
         iwt     r2, #192                        ; r2 = running ceiling
         lms     r3, (CB_ZP_HORIZON_SNES)        ; r3 = horizon_snes
@@ -455,21 +512,73 @@ function cb_road_project_y_and_clip
         ibt     r7, #0                          ; row_idx = 0 (horizon vanishing point)
 
 @prop_cx:
-        ; cb_road_screen_cx[sy] = 128 - (road0_h[row_idx * 2] >> 1) (byte offset = row_idx * 4)
+        ; Scale row_idx (0..255) -> y_bg2 = (row_idx * 7) >> 3 (0..223), byte offset = y_bg2 * 4
         from    r7
         add     r7
-        add     r0                              ; row_idx * 4 bytes (word index row_idx * 2)
+        add     r0
+        add     r0                              ; row_idx * 8
+        sub     r7                              ; row_idx * 7
+        lsr
+        lsr
+        lsr                                     ; y_bg2 (0..223)
+        add     r0                              ; y_bg2 * 2
+        to      r7
+        add     r0                              ; r7 = y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
+
+        moves   r0, r9
+        bpl     @prop_cx_chk_r1
+        nop
+
+        ; Dual-road centerline (road_ctrl in {3,4,5,6}): (r0_cx + r1_cx) >> 1
         iwt     r5, #CB_SCR_ROAD0_H
+        from    r7
         to      r6
         add     r5
         to      r8
         ldw     (r6)
         with    r8
-        asr                                     ; r0_h >> 1 (signed)
+        asr                                     ; r0_h >> 1
         iwt     r0, #128
         to      r8
-        sub     r8                              ; r8 = 128 - (r0_h >> 1)
+        sub     r8                              ; r8 = r0_cx = 128 - (r0_h >> 1)
 
+        iwt     r5, #CB_SCR_ROAD1_H
+        from    r7
+        to      r6
+        add     r5
+        to      r4
+        ldw     (r6)
+        with    r4
+        asr                                     ; r1_h >> 1
+        iwt     r0, #128
+        sub     r4                              ; r0 = r1_cx = 128 - (r1_h >> 1)
+        add     r8
+        to      r8
+        asr                                     ; r8 = (r0_cx + r1_cx) >> 1 (signed)
+        bra     @prop_cx_wr
+        nop
+
+@prop_cx_chk_r1:
+        beq     @prop_cx_r0
+        nop
+        iwt     r5, #CB_SCR_ROAD1_H
+        bra     @prop_cx_ld1
+        nop
+@prop_cx_r0:
+        iwt     r5, #CB_SCR_ROAD0_H
+@prop_cx_ld1:
+        from    r7
+        to      r6
+        add     r5
+        to      r8
+        ldw     (r6)
+        with    r8
+        asr
+        iwt     r0, #128
+        to      r8
+        sub     r8                              ; r8 = 128 - (r*_h >> 1)
+
+@prop_cx_wr:
         from    r1
         add     r1
         iwt     r5, #CB_ROAD_SCREEN_CX_OFF

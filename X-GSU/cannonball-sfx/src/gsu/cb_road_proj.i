@@ -41,7 +41,7 @@ CB_DESC_SPLINE_LEN_OFF          = $005A ; +$5A: uint16 spline_len (0 -> 400)
 ; ==============================================================================
 ; 2. Bank $70 Road Scratch & CPU-Visible Alignment Tables ($70:C000..$70:FFFF)
 ; ==============================================================================
-CB_ROAD_SCREEN_CX_OFF           = $C000 ; $70:C000..$70:C17F (192 signed words: 128 - (r0_h >> 1))
+CB_ROAD_SCREEN_CX_OFF           = $C000 ; $70:C000..$70:C17F (192 signed words: active highway/road center X)
 CB_ROAD_SCAN_ROWS_OFF           = $C180 ; $70:C180..$70:C23F (192 bytes: 0..255 or $FF sky)
 
 ; Internal word-aligned road projection scratch ($70:C240..$70:D7FF)
@@ -144,8 +144,10 @@ function cb_road_render_frame
         call    cb_road_setup_x_data
 
         ; 2. Compute Road 0 & Road 1 horizontal offsets in one fused cached pass
+        ;    Road 0 (BG2) is LEFT (car_x + road_width), Road 1 (BG3) is RIGHT (car_x - road_width)
         ;    r1_inv = 1 for CB_ROAD_BOTH_P0_INV (5), CB_ROAD_BOTH_P1_INV (6), CB_ROAD_R1_SPLIT (8)
         lm      r5, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_ctrl)
+        sms     (CB_ZP_ROAD_CTRL), r5
         ibt     r3, #0
         ibt     r4, #CB_ROAD_BOTH_P0_INV
         from    r5
@@ -169,10 +171,10 @@ function cb_road_render_frame
         lm      r4, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_width)
         from    r6
         to      r1
-        sub     r4                              ; r1 = car_x - road_width
+        add     r4                              ; r1 = car_x + road_width (Road 0 BG2 LEFT)
         from    r6
         to      r2
-        add     r4                              ; r2 = car_x + road_width
+        sub     r4                              ; r2 = car_x - road_width (Road 1 BG3 RIGHT)
         call    cb_road_do_dual_offset
 
         ; 4. Project elevation road_y, horizon_snes_y, scan_rows[192], clip_y[192], screen_cx[192]
