@@ -32,6 +32,9 @@
 
 .include "cb_ppu_defs.i"
 
+.importzp cb_hud_dirty
+.import cb_hud_dma_vblank
+
 CB_DMA_IDLE             = 0
 CB_DMA_PENDING_NEW      = 1
 CB_DMA_CONTINUING       = 2
@@ -475,6 +478,12 @@ cb_virq_blank_fastrom:
         jsl     cb_pal_dma_vblank
 
 @finish_virq_blank:
+        ; Minimal BG3 top-HUD 128-byte VBlank DMA hook (rows 0..1 -> VRAM $3000, ~0.7 lines)
+        lda     z:cb_hud_dirty
+        beq     @hud_clean
+        jsl     cb_hud_dma_vblank
+@hud_clean:
+
         ; Reset OPVCT low/high flip-flop via STAT78, then latch exact scanline (0..261)
         lda     STAT78
         lda     SLHV
