@@ -36,9 +36,11 @@ cb_oam_count:           .res 1
 cb_oam_slot:            .res 1
 cb_oam_tmp_x:           .res 2
 cb_oam_tmp_y:           .res 2
-cb_oam_tmp_size:        .res 1
+cb_oam_tmp_size:        .res 2          ; Word (hi=0) so A16/A8 reads never bleed into tmp_tile
 cb_oam_tmp_tile:        .res 1
 cb_oam_tmp_attr:        .res 1
+cb_oam_hflip_xor:       .res 2          ; Precomputed $0000 or $4000 for branchless HFLIP
+cb_oam_brake_on:        .res 2          ; Precomputed $0000 or $0002 for fast brake check
 cb_oam_out_off:         .res 2
 
 ; Main-loop scratch for HUD OAM builder (independent of V-IRQ scratch)
@@ -210,15 +212,24 @@ cb_oam_dma_ferrari_chr:
 
 ; ------------------------------------------------------------------------------
 ; cb_latch_ferrari_oam
-; Synchronously latches Ferrari (Slots 16..47) and rear-wheel smoke/spray
-; (Slots 0..15) into Shadow OAM from CB_OUT::oam_latch on exact BG12NBA flip!
-; Unrolled hide + O(1) LUT packing in FastROM (~2.5 scanlines total!).
+; Builds Ferrari (Slots 16..47) and rear-wheel smoke/spray (Slots 0..15) into
+; Shadow OAM from CB_OUT::oam_latch during active display (before submit) so
+; V=209 V-IRQ only performs the fast 544 B OAM DMA (~3.6 sl) instead of 30 sl!
+;
+; Race & Pose-Sync Safety:
+;   - Clears z:cb_oam_dirty = 0 first so V-IRQ never DMAs a half-written OAM
+;     table; sets z:cb_oam_dirty = 1 atomically upon completion.
+;   - Predicts exact flip-VBlank VRAM $C000 pose (matching cb_ppu_virq_dma.s:
+;     uses new_pose when dirty_cnt <= 16, dirty_cnt > 20, or deferred != 0;
+;     uses current cb_ferrari_vram_pose when 17..20 & deferred == 0!).
+;
 ; In:       X (16-bit) = CB_SRAM_OUT0_OFF ($0600) or CB_SRAM_OUT1_OFF ($1100)
 ; Preconditions: GSU_SCMR = $00 (RAN/RON cleared), DB = $80.
 ; ------------------------------------------------------------------------------
 cb_latch_ferrari_oam:
         RW_assume a8i16
         RW_push set:a8i16
+        stz     z:cb_oam_dirty                  ; Race guard: never DMA half-written OAM!
         stx     z:cb_oam_out_off
 
         ; 1) Unrolled hide of Smoke Slots 0..15 & Ferrari Slots 16..47 (< 0.9 lines!)
@@ -263,7 +274,6 @@ cb_latch_ferrari_oam:
 @skip_smoke_r:
 
         ; 4) Build Ferrari + Passengers Slots 16..47 (CB_OAM_ATTR_PRIO2 = $20)
-        ; Fast inlined A16/A8 loop: cb_oam_high[0..11] is already zeroed above!
         RW a8
         lda     z:cb_oam_fflags
         bit     #$04                            ; Bit 2 = visible?
@@ -271,11 +281,36 @@ cb_latch_ferrari_oam:
         brl     @latch_done
 
 @ferrari_vis:
+        ; Predict exact pose resident in VRAM $C000 when this frame flips:
+        ;   - new_pose == vram_pose                -> vram_pose
+        ;   - deferred != 0                        -> new_pose (streams on flip!)
+        ;   - dirty_cnt <= 16 OR dirty_cnt > 20    -> new_pose (streams on flip/half-2!)
+        ;   - dirty_cnt in 17..20 & deferred == 0  -> vram_pose (1-frame spike deferral!)
+        ldx     z:cb_oam_out_off
+        lda     f:$700000 + CB_OUT_OAM_LATCH_OFF + CbOamLatch::ferrari_pose,x
+        cmp     #CB_FERRARI_POSE_COUNT
+        bcc     @newp_ok
+        lda     #$00
+@newp_ok:
+        cmp     z:cb_ferrari_vram_pose
+        beq     @use_pose_a
+        tay                                     ; Save new_pose in Y low byte
+        lda     z:cb_ferrari_chr_deferred
+        bne     @use_new_pose_y
+        lda     f:$700000 + CB_OUT_DIRTY_CNT_OFF,x
+        cmp     #17                             ; <= 16 cols -> streams immediately!
+        bcc     @use_new_pose_y
+        cmp     #21                             ; > 20 cols -> 2-frame split streams on half-2!
+        bcs     @use_new_pose_y
+        ; 17..20 col spike with deferred == 0 -> V-IRQ defers CHR 1 frame, keep vram_pose!
         lda     z:cb_ferrari_vram_pose
         cmp     #CB_FERRARI_POSE_COUNT
-        bcc     @vpose_ok
+        bcc     @use_pose_a
         lda     #$00
-@vpose_ok:
+        bra     @use_pose_a
+@use_new_pose_y:
+        tya
+@use_pose_a:
         RW a16
         and     #$00FF
         asl     a
@@ -284,6 +319,19 @@ cb_latch_ferrari_oam:
         tax
         lda     f:cb_oam_ferrari_frames+6,x     ; meta_offset
         tax
+
+        ; Precompute branchless HFLIP XOR ($0000/$4000) & brake flag ($0000/$0002) ONCE!
+        lda     #$0000
+        sta     z:cb_oam_hflip_xor
+        lda     z:cb_oam_fflags
+        bit     #$0001
+        beq     @no_hf_pre
+        lda     #$4000
+        sta     z:cb_oam_hflip_xor
+@no_hf_pre:
+        lda     z:cb_oam_fflags
+        and     #$0002
+        sta     z:cb_oam_brake_on
 
         ; Pre-add CB_OAM_Y_OFFSET (16) to cb_oam_fy once outside loop
         lda     z:cb_oam_fy
@@ -325,7 +373,7 @@ cb_latch_ferrari_oam:
         bcc     @sz_0
         lda     #$0002                          ; bit 1 = size (ready for high-table!)
 @sz_0:
-        sta     z:cb_oam_tmp_size               ; 8-bit lo holds 0 or 2 (hi unused here)
+        sta     z:cb_oam_tmp_size               ; Full word ($0000 or $0002)
 
         ; Load (dx, dy) in ONE 16-bit read: lo=dx, hi=dy
         lda     f:cb_oam_ferrari_metasprites+0,x
@@ -335,30 +383,17 @@ cb_latch_ferrari_oam:
         beq     @dx_pos
         ora     #$FF00
 @dx_pos:
-        ; Apply HFLIP dx mirror if ferrari_flags bit 0 set: -(dx + w)
-        pha
-        lda     z:cb_oam_fflags
-        bit     #$0001
-        beq     @dx_no_flip
-        pla
+        ; Apply HFLIP dx mirror if hflip_xor != 0: -(dx + w) (ZERO pha/pla!)
+        ldx     z:cb_oam_hflip_xor
+        beq     @dx_add_fx
         clc
         adc     #$0008                          ; 8 px base width
-        pha
-        lda     z:cb_oam_tmp_size
-        and     #$0002
-        beq     @flip_w8
-        pla
-        clc
-        adc     #$0008                          ; +8 more = 16 px width
-        bra     @flip_neg
-@flip_w8:
-        pla
+        ldx     z:cb_oam_tmp_size               ; $0000 or $0002
+        beq     @flip_neg
+        adc     #$0008                          ; +8 more = 16 px width (C=0 guaranteed)
 @flip_neg:
         eor     #$FFFF
         inc     a
-        bra     @dx_add_fx
-@dx_no_flip:
-        pla
 @dx_add_fx:
         clc
         adc     z:cb_oam_fx
@@ -381,10 +416,10 @@ cb_latch_ferrari_oam:
         clc
         adc     #$0010
         cmp     #272
-        bcs     @meta_next
+        bcs     @meta_next_clip
         lda     z:cb_oam_tmp_y
         cmp     #224
-        bcs     @meta_next
+        bcs     @meta_next_clip
 
         ; Write low-table X & Y in ONE 16-bit store! (lo=X, hi=Y)
         xba                                     ; Y into high byte
@@ -395,39 +430,26 @@ cb_latch_ferrari_oam:
         ora     z:cb_oam_tmp_y
         sta     a:cb_oam_low+0,y
 
-        ; Load (tile, attr) in ONE 16-bit read (lo=tile, hi=attr)
+        ; Load (tile, attr) & advance meta_ptr by 4 in X! (ZERO pha/pla!)
         ldx     z:cb_oam_meta_ptr
         lda     f:cb_oam_ferrari_metasprites+2,x
-        ; Enforce Name Table 0 + Priority 2 ($20) in high byte ($CE/$20)
-        and     #$CEFF
+        inx
+        inx
+        inx
+        inx
+        stx     z:cb_oam_meta_ptr
+        and     #$CEFF                          ; Enforce Name Table 0 + Priority 2 ($20)
         ora     #$2000
-        ; Apply HFLIP ($4000) if fflags bit 0 set
-        pha
-        lda     z:cb_oam_fflags
-        bit     #$0001
-        beq     @attr_no_hf
-        pla
-        eor     #$4000
-        bra     @attr_chk_brk
-@attr_no_hf:
-        pla
-@attr_chk_brk:
-        ; Apply brake Pal 0 -> Pal 1 ($0200) if fflags bit 1 set and pal==0
-        pha
-        lda     z:cb_oam_fflags
-        bit     #$0002
-        beq     @attr_wr
-        pla
-        bit     #$0E00
+        eor     z:cb_oam_hflip_xor              ; Branchless HFLIP ($0000 or $4000)!
+        ldx     z:cb_oam_brake_on               ; Braking? (2 instrs fast-path when 0!)
+        beq     @attr_wr_direct
+        bit     #$0E00                          ; Pal 0 only -> brake Pal 1 ($0200)
         bne     @attr_wr_direct
         ora     #$0200
-        bra     @attr_wr_direct
-@attr_wr:
-        pla
 @attr_wr_direct:
         sta     a:cb_oam_low+2,y
 
-        ; High-table OR (cb_oam_high[0..11] was zeroed — NO clear mask needed!)
+        ; High-table OR (cb_oam_high[0..11] was zeroed — NO clear mask, ZERO pha/pla!)
         RW a8
         lda     z:cb_oam_tmp_x+1
         and     #$01
@@ -443,18 +465,22 @@ cb_latch_ferrari_oam:
         ora     z:cb_oam_tmp_size               ; 0..15 LUT index
         tax
         lda     a:_cb_oam_hi_or,x
-        pha
+        sta     z:cb_oam_tmp_size
         lda     z:cb_oam_slot
         lsr     a
         lsr     a
         tax
-        pla
-        ora     a:cb_oam_high,x
+        lda     a:cb_oam_high,x
+        ora     z:cb_oam_tmp_size
         sta     a:cb_oam_high,x
         bra     @meta_next_a8
 
-@meta_next:
+@meta_next_clip:
         RW_assume a16
+        lda     z:cb_oam_meta_ptr
+        clc
+        adc     #4
+        sta     z:cb_oam_meta_ptr
         RW a8
 @meta_next_a8:
         RW_assume a8
@@ -462,13 +488,6 @@ cb_latch_ferrari_oam:
         iny
         iny
         iny
-        lda     z:cb_oam_meta_ptr
-        clc
-        adc     #4
-        sta     z:cb_oam_meta_ptr
-        bcc     @mptr_ok
-        inc     z:cb_oam_meta_ptr+1
-@mptr_ok:
         inc     z:cb_oam_slot
         dec     z:cb_oam_count
         beq     @latch_done

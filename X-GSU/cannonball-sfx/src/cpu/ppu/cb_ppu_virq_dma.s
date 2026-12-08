@@ -303,8 +303,7 @@ cb_virq_blank_fastrom:
         jsl     cb_oam_dma_ferrari_chr
 
 @ro_latch:
-        ldx     z:cb_irq_out_off
-        jsl     cb_latch_ferrari_oam
+        ; Ferrari Shadow OAM is pre-staged in active display before submit!
         lda     z:cb_road_flip_buf
         and     #$01
         sta     z:cb_front_buf
@@ -383,29 +382,44 @@ cb_virq_blank_fastrom:
         sta     z:cb_ferrari_chr_pending
 
 @decide_budget:
-        ; Enforce <= 20 cols steady-state cap / <= 16 cols on Ferrari CHR frames
-        ; (strictly within frozen cb_abi.i <=24/<=20 ceilings for V <= 11 late=0!)
+        ; Enforce <= 20 cols steady-state cap / <= 16 cols on Ferrari CHR flip frames
+        ; (strictly within frozen cb_abi.i <=24/<=20 ceilings for V <= 11 late=0!).
+        ; Ferrari CHR ONLY streams atomically on flip frames (do_flip == 1) so VRAM $C000
+        ; and pre-staged Shadow OAM always commit together on the exact same VBlank!
         stz     z:cb_irq_do_ferrari
         lda     #CB_IRQ_SAFE_CAP_STEADY         ; Safe steady cap = 20 cols
         sta     z:cb_irq_col_cap
 
+        ; If rem_cols > 20, this VBlank is split half-1 (do_flip=0): transfer full 20 cols,
+        ; keep do_ferrari=0 (half-2 will have <=12 cols and stream Ferrari CHR + flip!)
+        lda     z:cb_irq_rem_cols
+        cmp     #(CB_IRQ_SAFE_CAP_STEADY + 1)
+        bcs     @check_flip
+
         lda     z:cb_ferrari_chr_pending
         beq     @check_flip
 
-        lda     z:cb_ferrari_chr_deferred
-        bne     @allow_ferrari_chr
         lda     z:cb_irq_rem_cols
         cmp     #(CB_IRQ_SAFE_CAP_FERRARI + 1)  ; <= 16?
         bcc     @allow_ferrari_chr
 
-        ; Dirty-col spike (17..32): defer Ferrari CHR 1 frame, keep cap = 20
+        ; 17..20 col burst with pending pose change:
+        ;   - First frame (deferred==0): defer CHR 1 frame, flip at 20 cols with old pose
+        ;   - Already deferred (!=0): split 16 + (1..4) so half-2 commits CHR + OAM atomically
+        lda     z:cb_ferrari_chr_deferred
+        bne     @force_chr_split
         inc     z:cb_ferrari_chr_deferred
+        bra     @check_flip
+
+@force_chr_split:
+        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols on half-1 (do_flip=0), <=4 on half-2!
+        sta     z:cb_irq_col_cap
         bra     @check_flip
 
 @allow_ferrari_chr:
         lda     #$01
         sta     z:cb_irq_do_ferrari
-        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols + <=1.5 KB Ferrari CHR
+        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols + <=1.5 KB Ferrari CHR -> do_flip=1
         sta     z:cb_irq_col_cap
 
 @check_flip:
@@ -415,7 +429,7 @@ cb_virq_blank_fastrom:
         beq     @will_flip
         bcc     @will_flip
 
-        ; Rare >24 (or >20) col wipe: split cleanly across 2 frames!
+        ; Rare >20 (or deferred >16) col wipe: split cleanly across 2 frames!
         RW a16
         inc     z:cb_dma_split_count
         RW a8
@@ -426,18 +440,16 @@ cb_virq_blank_fastrom:
         sta     z:cb_irq_do_flip
 
 @run_dmas:
-        ; Step 1: Conditional Ferrari CHR stream (~1.5 KB -> VRAM $C000)
+        ; Step 1: Synchronized Flip (atomic Ferrari CHR + BG12NBA + CH1..CH4 HDMA + OAM DMA)
+        ; NOTE: cb_latch_ferrari_oam runs in active display (cb_main_frame_60hz) before
+        ; submit, keeping VBlank DMA strictly <= V=11 (late == 0)!
+        lda     z:cb_irq_do_flip
+        beq     @after_flip
+
         lda     z:cb_irq_do_ferrari
         beq     @after_fchr
         jsl     cb_oam_dma_ferrari_chr
 @after_fchr:
-
-        ; Step 2: Synchronized Flip (cb_latch_ferrari_oam + BG12NBA + CH1..CH4 HDMA)
-        lda     z:cb_irq_do_flip
-        beq     @after_flip
-
-        ldx     z:cb_irq_out_off
-        jsl     cb_latch_ferrari_oam
 
         lda     z:cb_dma_target_buf
         and     #$01
@@ -456,8 +468,7 @@ cb_virq_blank_fastrom:
         jsl     cb_hdma_select_buffer
         stz     z:cb_road_flip_pending
 
-        ; OAM DMA (544 B) runs on flip VBlanks (deferred on 24-col split half 1
-        ; to preserve full V=209..15 bandwidth for the 24-column burst!)
+        ; OAM DMA (544 B, ~3.6 sl) commits pre-staged Ferrari + Smoke + HUD OAM atomically!
         jsr     _cb_dma_oam_if_dirty
 
 @after_flip:
