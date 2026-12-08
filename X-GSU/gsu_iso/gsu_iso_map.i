@@ -381,8 +381,12 @@ GSU_SCENE_DESC:             .tag gsu_scene_descriptor
 ;   r0, r1, r2, r3
 ; ==============================================================================
 function gsu_iso_set_stride_shift shift_val
+    ; Log2 Texture Atlas row width (e.g. 5=32px..8=256px), saved to gsu_runtime_stride_shift (ABI input, r1)
     register shift_val = r1
-    register v16, cnt
+    ; Shift accumulator starting at 16, doubled shift_val times for gsu_v16_shifted and once more for gsu_v32_shifted
+    register v16
+    ; Remaining left-shift loop down-counter initialized from shift_val
+    register cnt
 
     sm (gsu_runtime_stride_shift), shift_val
     iwt v16, #16
@@ -427,8 +431,24 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_init_rom map_rom_ptr, map_byte_size, tab_rom_ptr, tab_byte_size, stride_shift_val
-    register map_rom_ptr = r1, map_byte_size = r2, tab_rom_ptr = r3, tab_byte_size = r4, stride_shift_val = r5
-    register dst_ptr, map_buf_ptr, cam_ptr, init_yaw
+    ; 16-bit Bank-$04 (GSUDATA) ROM byte offset of source Map Grid (map_header + map_cell[]) (ABI input, r1)
+    register map_rom_ptr = r1
+    ; Total byte length of ROM Map Grid copied into Bank-$70 MAP_BUF (ABI input, r2)
+    register map_byte_size = r2
+    ; 16-bit Bank-$04 (GSUDATA) ROM byte offset of source Texture Table (ABI input, r3)
+    register tab_rom_ptr = r3
+    ; Total byte length of ROM Texture Table (entry_count*8), shifted >> 3 for gsu_runtime_tab_count (ABI input, r4)
+    register tab_byte_size = r4
+    ; Log2 Texture Atlas row width (e.g. 5=32px..8=256px), passed to gsu_iso_set_stride_shift (ABI input, r5)
+    register stride_shift_val = r5
+    ; Bank-$70 byte write cursor populating TEXTURE_TABLE_RAM and then MAP_BUF
+    register dst_ptr
+    ; Bank-$70 pointer to MAP_BUF (map_header) passed to gsu_iso_prebake_map
+    register map_buf_ptr
+    ; Bank-$70 pointer to ISO_CAM (iso_camera) for iso_camera_set_yaw and center/cam translation init
+    register cam_ptr
+    ; Initial Isometric Camera yaw angle index (1, 3 deg/step) passed to iso_camera_set_yaw
+    register init_yaw
 
     ibt r0, #$04
     romb
@@ -528,10 +548,46 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_import_bank71 : status_code
+    ; Import result (SFX_IMPORT_OK or SFX_IMPORT_ERR_*), also stored in GSU_IMPORT_ERROR (ABI return, r3)
     register status_code = r3
-    register src_ptr, dst_ptr, magic, entry_count, atlas_width, stride_shift, expected
-    register w0, w1, w2, w3, cols, rows, map_buf_ptr
-    register load_mode, sin_val, cos_val, cam_ptr, init_yaw
+    ; Bank-$71 (Asset Staging Bank) read cursor across .tab header/descriptors and .map dimensions/records
+    register src_ptr
+    ; Bank-$70 word write cursor populating TEXTURE_TABLE_RAM and then MAP_BUF
+    register dst_ptr
+    ; 16-bit header magic word read from $71:8000 (sfx_tab_header::magic) validated against SFX_TAB_MAGIC ($5453)
+    register magic
+    ; Texture Descriptor count (1..256) from .tab header (+2), stored to gsu_runtime_tab_count and copy loop count
+    register entry_count
+    ; Packed Texture Atlas pixel width (e.g. 64, 128, 256) from .tab header (+4), stored to gsu_runtime_atlas_width
+    register atlas_width
+    ; Log2 Texture Atlas row stride from .tab header (+6), passed to gsu_iso_set_stride_shift
+    register stride_shift
+    ; Validation comparator holding SFX_TAB_MAGIC ($5453), then exclusive upper bounds 257 and 17
+    register expected
+    ; Word 0 (+0) of 8-byte staging buffer across Bank $71 -> Bank $70 RAMBR switch (Texture Descriptor / Map Grid)
+    register w0
+    ; Word 1 (+2) of 8-byte staging buffer across Bank $71 -> Bank $70 RAMBR switch (Texture Descriptor / Map Grid)
+    register w1
+    ; Word 2 (+4) of 8-byte staging buffer across Bank $71 -> Bank $70 RAMBR switch (Texture Descriptor / Map Grid)
+    register w2
+    ; Word 3 (+6) of 8-byte staging buffer across Bank $71 -> Bank $70 RAMBR switch (Texture Descriptor / Map Grid)
+    register w3
+    ; Map Grid column count (map_header::cols at $71:8808, validated 4..16), multiplied with rows for copy length
+    register cols
+    ; Map Grid row count (map_header::rows at $71:8809, validated 4..16), multiplied with cols for copy length
+    register rows
+    ; Bank-$70 pointer to MAP_BUF (map_header) passed to gsu_iso_prebake_map
+    register map_buf_ptr
+    ; Stage reload policy from GSU_LOAD_MODE (SFX_LOAD_MODE_MAP preserves existing Isometric Camera yaw)
+    register load_mode
+    ; Cached ISO_CAM::sin_yaw (+2, Q2.14) OR'd with cos_val to check prior Isometric Camera initialization
+    register sin_val
+    ; Cached ISO_CAM::cos_yaw (+4, Q2.14) OR'd with sin_val to check prior Isometric Camera initialization
+    register cos_val
+    ; Bank-$70 pointer to ISO_CAM (+0 for iso_camera_set_yaw, then +6..+12 for center/cam translation reset)
+    register cam_ptr
+    ; Default Isometric Camera yaw angle index (1, 3 deg/step) passed to iso_camera_set_yaw on full reset
+    register init_yaw
 
     ; Ensure ROMBR = $04 for trig/reciprocal LUTs in GSUDATA
     ibt r0, #$04
@@ -801,10 +857,30 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9
 ; ==============================================================================
 function gsu_iso_update_origin map_ptr, cam_ptr
-    register map_ptr = r1, cam_ptr = r2
-    register mul_b = r6, mul_lo = r4
-    register ptr, sin_yaw, cos_yaw, off_x_q5, off_y_q5, sz_x_q5
-    register origin_x, origin_z
+    ; Bank-$70 pointer to map_header (reads cols/rows at +0/+1, writes origin_x/origin_z at +2/+4) (ABI input, r1)
+    register map_ptr = r1
+    ; Bank-$70 pointer to iso_camera (reads sin_yaw/cos_yaw at +2/+4 and center_x/center_y at +6/+8) (ABI input, r2)
+    register cam_ptr = r2
+    ; Multiplier operand for lmult holding Map Grid cols (4..16) then rows (4..16) (hardware-pinned r6)
+    register mul_b = r6
+    ; Signed 16-bit low product from lmult receiving Q11.5 cols*sx_* and rows*sz_* terms (hardware-pinned r4)
+    register mul_lo = r4
+    ; Bank-$70 struct cursor reading iso_camera trig/center fields, map_header::rows, and writing origin_x/origin_z
+    register ptr
+    ; Isometric Camera sin_yaw in Q2.14 ($4000 = 1.0) loaded from iso_camera::sin_yaw (+2)
+    register sin_yaw
+    ; Isometric Camera cos_yaw in Q2.14 (+4), then shifted >> 5 in-place to hold sz_y_q5 (Q11.5 row-step Y delta)
+    register cos_yaw
+    ; Screen X midpoint offset accumulator in Q11.5, rounded (+16 >> 5) to signed integer pixel off_x
+    register off_x_q5
+    ; Screen Y midpoint offset accumulator in Q11.5, rounded (+16 >> 5) to signed integer pixel off_y
+    register off_y_q5
+    ; Row-step screen X basis delta -(sin_yaw >> 4) in Q11.5, multiplied by rows via lmult
+    register sz_x_q5
+    ; Computed signed 16-bit screen X anchor (center_x - off_x) for Map Cell (0,0,h=0), stored at map_header +2
+    register origin_x
+    ; Computed signed 16-bit screen Y anchor (center_y - off_y) for Map Cell (0,0,h=0), stored at map_header +4
+    register origin_z
 
     move ptr, cam_ptr
     inc ptr
@@ -971,8 +1047,34 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_compile_quad_face v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
-    register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, tex_i = r6
-    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
+    ; Bank-$70 pointer to quad vertex 0 vector2 (top-left, UV (0, 0)) (ABI input, r1)
+    register v0_p = r1
+    ; Bank-$70 pointer to quad vertex 1 vector2 (top-right, UV ($2000, 0)) (ABI input, r2)
+    register v1_p = r2
+    ; Bank-$70 pointer to quad vertex 2 vector2 (bottom-right, UV ($2000, gsu_v32_shifted)) (ABI input, r3)
+    register v2_p = r3
+    ; Bank-$70 pointer to quad vertex 3 vector2 (bottom-left, UV (0, gsu_v32_shifted)) (ABI input, r4)
+    register v3_p = r4
+    ; UV_MODE_* gradient mode (0=horizontal, 1=NS wall, 2=EW wall, 3=slope) (ABI input, r5)
+    register uv_m = r5
+    ; Logical texture slot (0=top_tex_id, 1=skirt_tex_id, 2=panel_tex_id) (ABI input, r6)
+    register tex_i = r6
+    ; Bank-$70 pointer populating gsu_iso_face_def for compile_face_traps, then updating gsu_iso_render_frame +64/+66
+    register fd_ptr
+    ; Bank-$70 pointer resolving iso_camera from gsu_iso_render_frame +0 to read sin_yaw (+2) and cos_yaw (+4)
+    register cam_ptr
+    ; Temporary holding iso_camera::sin_yaw (Q2.14) while cos_yaw is written to face_def +8, then stored at +10
+    register sin_yaw
+    ; Current compile_out_ptr write address in arch_traps_table::arch_buf passed to compile_face_traps
+    register out_ptr
+    ; Emitted Scanline Trapezoid count (0..4) from compile_face_traps, added to arch_trap_count and scaled by 26B
+    register trap_cnt
+    ; Shift-and-add byte-offset accumulator computing trap_cnt * 26 (sizeof(cached_trap)) to advance compile_out_ptr
+    register b_acc
+    ; Partial product trap_cnt * 2 summed into b_acc when computing trap_cnt * 26
+    register b_2
+    ; Partial product trap_cnt * 8 summed into b_acc when computing trap_cnt * 26
+    register b_8
 
     iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
@@ -1141,8 +1243,34 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_compile_panel_quad v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
-    register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, v_ht = r6
-    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
+    ; Bank-$70 pointer to Edge Panel top-left vector2 (UV (0, 0)) (ABI input, r1)
+    register v0_p = r1
+    ; Bank-$70 pointer to Edge Panel top-right vector2 (UV ($2000, 0)) (ABI input, r2)
+    register v1_p = r2
+    ; Bank-$70 pointer to Edge Panel bottom-right vector2 (UV ($2000, v_ht)) (ABI input, r3)
+    register v2_p = r3
+    ; Bank-$70 pointer to Edge Panel bottom-left vector2 (UV (0, v_ht)) (ABI input, r4)
+    register v3_p = r4
+    ; Vertical wall UV mode (UV_MODE_WALL_NS or UV_MODE_WALL_EW) (ABI input, r5)
+    register uv_m = r5
+    ; Bottom-edge V height in Q(16-S).S (gsu_v16_shifted for 1h parapet, gsu_v32_shifted for 2h facade) (ABI input, r6)
+    register v_ht = r6
+    ; Bank-$70 pointer populating gsu_iso_face_def (tex_id=2) for compile_face_traps, then updating frame +64/+66
+    register fd_ptr
+    ; Bank-$70 pointer resolving iso_camera from gsu_iso_render_frame +0 to read sin_yaw (+2) and cos_yaw (+4)
+    register cam_ptr
+    ; Temporary holding iso_camera::sin_yaw (Q2.14) while cos_yaw is written to face_def +8, then stored at +10
+    register sin_yaw
+    ; Current compile_out_ptr write address in arch_traps_table::arch_buf passed to compile_face_traps
+    register out_ptr
+    ; Emitted Edge Panel Scanline Trapezoid count (0..4) from compile_face_traps, added to arch_trap_count
+    register trap_cnt
+    ; Shift-and-add byte-offset accumulator computing trap_cnt * 26 (sizeof(cached_trap)) to advance compile_out_ptr
+    register b_acc
+    ; Partial product trap_cnt * 2 summed into b_acc when computing trap_cnt * 26
+    register b_2
+    ; Partial product trap_cnt * 8 summed into b_acc when computing trap_cnt * 26
+    register b_8
 
     iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
@@ -1311,8 +1439,38 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_compile_fin_quad v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
-    register v0_p = r1, v1_p = r2, v2_p = r3, v3_p = r4, uv_m = r5, tex_i = r6
-    register fd_ptr, cam_ptr, sin_yaw, u_left, u_right, out_ptr, trap_cnt, b_acc, b_2, b_8
+    ; Bank-$70 pointer to foliage fin top-left vector2 (k_top or M*_top), tested against k_top to orient U (ABI input, r1)
+    register v0_p = r1
+    ; Bank-$70 pointer to foliage fin top-right vector2 (UV (u_right, 0)) (ABI input, r2)
+    register v1_p = r2
+    ; Bank-$70 pointer to foliage fin bottom-right vector2 (UV (u_right, gsu_v32_shifted)) (ABI input, r3)
+    register v2_p = r3
+    ; Bank-$70 pointer to foliage fin bottom-left vector2 (UV (u_left, gsu_v32_shifted)) (ABI input, r4)
+    register v3_p = r4
+    ; Vertical wall UV mode (UV_MODE_WALL_NS or UV_MODE_WALL_EW) (ABI input, r5)
+    register uv_m = r5
+    ; Logical texture slot (2 = panel_tex_id foliage cutout slot) (ABI input, r6)
+    register tex_i = r6
+    ; Bank-$70 pointer populating gsu_iso_face_def for compile_face_traps, then updating gsu_iso_render_frame +64/+66
+    register fd_ptr
+    ; Bank-$70 pointer resolving iso_camera from gsu_iso_render_frame +0 to read sin_yaw (+2) and cos_yaw (+4)
+    register cam_ptr
+    ; Temporary holding iso_camera::sin_yaw (Q2.14) while cos_yaw is written to face_def +8, then stored at +10
+    register sin_yaw
+    ; Comparator holding &k_top (+148) for v0_p check, then left-edge Q8.8 U (0 or $1000 = 16 texels)
+    register u_left
+    ; Right-edge Q8.8 U ($1000 or 0, opposite u_left) anchoring u=0 at the center stem K
+    register u_right
+    ; Current compile_out_ptr write address in arch_traps_table::arch_buf passed to compile_face_traps
+    register out_ptr
+    ; Emitted foliage fin Scanline Trapezoid count (0..4) from compile_face_traps, added to arch_trap_count
+    register trap_cnt
+    ; Shift-and-add byte-offset accumulator computing trap_cnt * 26 (sizeof(cached_trap)) to advance compile_out_ptr
+    register b_acc
+    ; Partial product trap_cnt * 2 summed into b_acc when computing trap_cnt * 26
+    register b_2
+    ; Partial product trap_cnt * 8 summed into b_acc when computing trap_cnt * 26
+    register b_8
 
     iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #(FACE_DEF_FLAG_QUAD | FACE_DEF_FLAG_PTRS)
@@ -1502,8 +1660,32 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_compile_tri_face v0_p, v1_p, v2_p, uv_m, tex_i
-    register v0_p = r1, v1_p = r2, v2_p = r3, uv_m = r4, tex_i = r5
-    register fd_ptr, cam_ptr, sin_yaw, out_ptr, trap_cnt, b_acc, b_2, b_8
+    ; Bank-$70 pointer to triangle vertex 0 vector2 (UV (0, 0)) (ABI input, r1)
+    register v0_p = r1
+    ; Bank-$70 pointer to triangle vertex 1 vector2 (UV ($2000, 0)) (ABI input, r2)
+    register v1_p = r2
+    ; Bank-$70 pointer to triangle vertex 2 vector2 (UV (0, gsu_v32_shifted)) (ABI input, r3)
+    register v2_p = r3
+    ; UV_MODE_* gradient mode (0=horizontal, 1=NS wall, 2=EW wall, 3=slope) (ABI input, r4)
+    register uv_m = r4
+    ; Logical texture slot (0=top_tex_id, 1=skirt_tex_id, 2=panel_tex_id) (ABI input, r5)
+    register tex_i = r5
+    ; Bank-$70 pointer populating gsu_iso_face_def for compile_face_traps, then updating gsu_iso_render_frame +64/+66
+    register fd_ptr
+    ; Bank-$70 pointer resolving iso_camera from gsu_iso_render_frame +0 to read sin_yaw (+2) and cos_yaw (+4)
+    register cam_ptr
+    ; Temporary holding iso_camera::sin_yaw (Q2.14) while cos_yaw is written to face_def +8, then stored at +10
+    register sin_yaw
+    ; Current compile_out_ptr write address in arch_traps_table::arch_buf passed to compile_face_traps
+    register out_ptr
+    ; Emitted triangle Scanline Trapezoid count (0..2) from compile_face_traps, added to arch_trap_count
+    register trap_cnt
+    ; Shift-and-add byte-offset accumulator computing trap_cnt * 26 (sizeof(cached_trap)) to advance compile_out_ptr
+    register b_acc
+    ; Partial product trap_cnt * 2 summed into b_acc when computing trap_cnt * 26
+    register b_2
+    ; Partial product trap_cnt * 8 summed into b_acc when computing trap_cnt * 26
+    register b_8
 
     iwt fd_ptr, #gsu_iso_face_def
     iwt r0, #FACE_DEF_FLAG_PTRS
@@ -1644,7 +1826,22 @@ endfunction
 ; Emits single 16x32 vertical fin with camera-facing winding & UV_MODE_WALL_*
 ; ==============================================================================
 function gsu_iso_compile_fin_n
-    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+    ; Bank-$70 pointer reading iso_camera::sin_yaw (+2 via frame+0), then Canonical Lattice base (frame+4)
+    register ptr
+    ; Byte offset 64 (LATTICE_MID_N * 4) added to Canonical Lattice base for North base midpoint MN_bot
+    register off_val
+    ; Pointer to North foliage fin top-left vector2 (k_top when sin_yaw >= 0, else MN_top)
+    register v0_p
+    ; Pointer to North foliage fin top-right vector2 (MN_top when sin_yaw >= 0, else k_top)
+    register v1_p
+    ; Pointer to North foliage fin bottom-right vector2 (MN_bot when sin_yaw >= 0, else k_bot)
+    register v2_p
+    ; Pointer to North foliage fin bottom-left vector2 (k_bot when sin_yaw >= 0, else MN_bot)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_NS passed to gsu_iso_compile_fin_quad
+    register uv_m
+    ; Logical texture slot 2 (panel_tex_id foliage cutout slot) passed to gsu_iso_compile_fin_quad
+    register tex_i
 
     ; Read sin_yaw from cam_ptr (frame + 0) + 2
     iwt ptr, #gsu_iso_render_frame
@@ -1693,7 +1890,22 @@ function gsu_iso_compile_fin_n
 endfunction
 
 function gsu_iso_compile_fin_s
-    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+    ; Bank-$70 pointer reading iso_camera::sin_yaw (+2 via frame+0), then Canonical Lattice base (frame+4)
+    register ptr
+    ; Byte offset 72 (LATTICE_MID_S * 4) added to Canonical Lattice base for South base midpoint MS_bot
+    register off_val
+    ; Pointer to South foliage fin top-left vector2 (MS_top when sin_yaw >= 0, else k_top)
+    register v0_p
+    ; Pointer to South foliage fin top-right vector2 (k_top when sin_yaw >= 0, else MS_top)
+    register v1_p
+    ; Pointer to South foliage fin bottom-right vector2 (k_bot when sin_yaw >= 0, else MS_bot)
+    register v2_p
+    ; Pointer to South foliage fin bottom-left vector2 (MS_bot when sin_yaw >= 0, else k_bot)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_NS passed to gsu_iso_compile_fin_quad
+    register uv_m
+    ; Logical texture slot 2 (panel_tex_id foliage cutout slot) passed to gsu_iso_compile_fin_quad
+    register tex_i
 
     ; Read sin_yaw from cam_ptr (frame + 0) + 2
     iwt ptr, #gsu_iso_render_frame
@@ -1742,7 +1954,22 @@ function gsu_iso_compile_fin_s
 endfunction
 
 function gsu_iso_compile_fin_e
-    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+    ; Bank-$70 pointer reading iso_camera::cos_yaw (+4 via frame+0), then Canonical Lattice base (frame+4)
+    register ptr
+    ; Byte offset constant (4 for iso_camera::cos_yaw, then 68 = LATTICE_MID_E * 4 for East base midpoint ME_bot)
+    register off_val
+    ; Pointer to East foliage fin top-left vector2 (k_top when cos_yaw >= 0, else ME_top)
+    register v0_p
+    ; Pointer to East foliage fin top-right vector2 (ME_top when cos_yaw >= 0, else k_top)
+    register v1_p
+    ; Pointer to East foliage fin bottom-right vector2 (ME_bot when cos_yaw >= 0, else k_bot)
+    register v2_p
+    ; Pointer to East foliage fin bottom-left vector2 (k_bot when cos_yaw >= 0, else ME_bot)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_EW passed to gsu_iso_compile_fin_quad
+    register uv_m
+    ; Logical texture slot 2 (panel_tex_id foliage cutout slot) passed to gsu_iso_compile_fin_quad
+    register tex_i
 
     ; Read cos_yaw from cam_ptr (frame + 0) + 4
     iwt ptr, #gsu_iso_render_frame
@@ -1792,7 +2019,22 @@ function gsu_iso_compile_fin_e
 endfunction
 
 function gsu_iso_compile_fin_w
-    register ptr, off_val, v0_p, v1_p, v2_p, v3_p, uv_m, tex_i
+    ; Bank-$70 pointer reading iso_camera::cos_yaw (+4 via frame+0), then Canonical Lattice base (frame+4)
+    register ptr
+    ; Byte offset constant (4 for iso_camera::cos_yaw, then 76 = LATTICE_MID_W * 4 for West base midpoint MW_bot)
+    register off_val
+    ; Pointer to West foliage fin top-left vector2 (MW_top when cos_yaw >= 0, else k_top)
+    register v0_p
+    ; Pointer to West foliage fin top-right vector2 (k_top when cos_yaw >= 0, else MW_top)
+    register v1_p
+    ; Pointer to West foliage fin bottom-right vector2 (k_bot when cos_yaw >= 0, else MW_bot)
+    register v2_p
+    ; Pointer to West foliage fin bottom-left vector2 (MW_bot when cos_yaw >= 0, else k_bot)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_EW passed to gsu_iso_compile_fin_quad
+    register uv_m
+    ; Logical texture slot 2 (panel_tex_id foliage cutout slot) passed to gsu_iso_compile_fin_quad
+    register tex_i
 
     ; Read cos_yaw from cam_ptr (frame + 0) + 4
     iwt ptr, #gsu_iso_render_frame
@@ -1847,9 +2089,32 @@ endfunction
 ; In: r1 = is_2h (0 or 1)
 ; ==============================================================================
 function gsu_iso_compile_panel_n is_2h
-    register is_2h = r1, lat_ptr = r14
-    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
-    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
+    ; Edge Panel height flag (0=1h parapet, 1=2h facade), selects panel_lut slot, elevation offset, and V height (ABI input, r1)
+    register is_2h = r1
+    ; Bank-$70 Canonical Lattice (LATTICE_V2) base pointer (pinned to r14 to avoid spill pressure before 6-arg call)
+    register lat_ptr = r14
+    ; Bank-$70 pointer reading gsu_iso_render_frame slots (+4, +64, +66, +6, panel_lut, +0) and iso_camera::cos_yaw (+4)
+    register ptr
+    ; Pointer to reserved 2-byte trap-count header for this North Edge Panel in arch_buf, backfilled after compilation
+    register cur_entry_ptr
+    ; Byte offset (cur_entry_ptr - arch_traps_ptr) within arch_traps_table stored to map_render_frame::panel_lut
+    register entry_off
+    ; Byte offset into map_render_frame::panel_lut (is_2h * 2: 0 for North-1h, 2 for North-2h)
+    register lut_off
+    ; Canonical Lattice byte offset to elevated corner group (32 = +1h LATTICE_ELEV1_C0*4, 48 = +2h LATTICE_ELEV2_C0*4)
+    register elev_off
+    ; Pointer to North Edge Panel top-left vector2 (E0 when cos_yaw >= 0, else E1)
+    register v0_p
+    ; Pointer to North Edge Panel top-right vector2 (E1 when cos_yaw >= 0, else E0)
+    register v1_p
+    ; Pointer to North Edge Panel bottom-right vector2 (B1 when cos_yaw >= 0, else B0)
+    register v2_p
+    ; Pointer to North Edge Panel bottom-left vector2 (B0 when cos_yaw >= 0, else B1)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_NS passed to gsu_iso_compile_panel_quad
+    register uv_m
+    ; Bottom-edge V height in Q(16-S).S (gsu_v16_shifted for 1h or gsu_v32_shifted for 2h)
+    register v_ht
 
     iwt ptr, #gsu_iso_render_frame + 4
     ldw (ptr)
@@ -1958,9 +2223,32 @@ endfunction
 ; In: r1 = is_2h (0 or 1)
 ; ==============================================================================
 function gsu_iso_compile_panel_e is_2h
-    register is_2h = r1, lat_ptr = r14
-    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
-    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
+    ; Edge Panel height flag (0=1h parapet, 1=2h facade), selects panel_lut slot, elevation offset, and V height (ABI input, r1)
+    register is_2h = r1
+    ; Bank-$70 Canonical Lattice (LATTICE_V2) base pointer (pinned to r14 to avoid spill pressure before 6-arg call)
+    register lat_ptr = r14
+    ; Bank-$70 pointer reading gsu_iso_render_frame slots (+4, +64, +66, +6, panel_lut, +0) and iso_camera::sin_yaw (+2)
+    register ptr
+    ; Pointer to reserved 2-byte trap-count header for this East Edge Panel in arch_buf, backfilled after compilation
+    register cur_entry_ptr
+    ; Byte offset (cur_entry_ptr - arch_traps_ptr) within arch_traps_table stored to map_render_frame::panel_lut
+    register entry_off
+    ; Byte offset into map_render_frame::panel_lut (4 + is_2h * 2: 4 for East-1h, 6 for East-2h)
+    register lut_off
+    ; Canonical Lattice byte offset to elevated corner group (32 = +1h LATTICE_ELEV1_C0*4, 48 = +2h LATTICE_ELEV2_C0*4)
+    register elev_off
+    ; Pointer to East Edge Panel top-left vector2 (E2 when sin_yaw >= 0, else E1)
+    register v0_p
+    ; Pointer to East Edge Panel top-right vector2 (E1 when sin_yaw >= 0, else E2)
+    register v1_p
+    ; Pointer to East Edge Panel bottom-right vector2 (B1 when sin_yaw >= 0, else B2)
+    register v2_p
+    ; Pointer to East Edge Panel bottom-left vector2 (B2 when sin_yaw >= 0, else B1)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_EW passed to gsu_iso_compile_panel_quad
+    register uv_m
+    ; Bottom-edge V height in Q(16-S).S (gsu_v16_shifted for 1h or gsu_v32_shifted for 2h)
+    register v_ht
 
     iwt ptr, #gsu_iso_render_frame + 4
     ldw (ptr)
@@ -2084,9 +2372,32 @@ endfunction
 ; In: r1 = is_2h (0 or 1)
 ; ==============================================================================
 function gsu_iso_compile_panel_s is_2h
-    register is_2h = r1, lat_ptr = r14
-    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
-    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
+    ; Edge Panel height flag (0=1h parapet, 1=2h facade), selects panel_lut slot, elevation offset, and V height (ABI input, r1)
+    register is_2h = r1
+    ; Bank-$70 Canonical Lattice (LATTICE_V2) base pointer (pinned to r14 to avoid spill pressure before 6-arg call)
+    register lat_ptr = r14
+    ; Bank-$70 pointer reading gsu_iso_render_frame slots (+4, +64, +66, +6, panel_lut, +0) and iso_camera::cos_yaw (+4)
+    register ptr
+    ; Pointer to reserved 2-byte trap-count header for this South Edge Panel in arch_buf, backfilled after compilation
+    register cur_entry_ptr
+    ; Byte offset (cur_entry_ptr - arch_traps_ptr) within arch_traps_table stored to map_render_frame::panel_lut
+    register entry_off
+    ; Byte offset into map_render_frame::panel_lut (8 + is_2h * 2: 8 for South-1h, 10 for South-2h)
+    register lut_off
+    ; Canonical Lattice byte offset to elevated corner group (32 = +1h LATTICE_ELEV1_C0*4, 48 = +2h LATTICE_ELEV2_C0*4)
+    register elev_off
+    ; Pointer to South Edge Panel top-left vector2 (E3 when cos_yaw >= 0, else E2)
+    register v0_p
+    ; Pointer to South Edge Panel top-right vector2 (E2 when cos_yaw >= 0, else E3)
+    register v1_p
+    ; Pointer to South Edge Panel bottom-right vector2 (B2 when cos_yaw >= 0, else B3)
+    register v2_p
+    ; Pointer to South Edge Panel bottom-left vector2 (B3 when cos_yaw >= 0, else B2)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_NS passed to gsu_iso_compile_panel_quad
+    register uv_m
+    ; Bottom-edge V height in Q(16-S).S (gsu_v16_shifted for 1h or gsu_v32_shifted for 2h)
+    register v_ht
 
     iwt ptr, #gsu_iso_render_frame + 4
     ldw (ptr)
@@ -2208,9 +2519,32 @@ endfunction
 ; In: r1 = is_2h (0 or 1)
 ; ==============================================================================
 function gsu_iso_compile_panel_w is_2h
-    register is_2h = r1, lat_ptr = r14
-    register ptr, cur_entry_ptr, entry_off, lut_off, elev_off
-    register v0_p, v1_p, v2_p, v3_p, uv_m, v_ht
+    ; Edge Panel height flag (0=1h parapet, 1=2h facade), selects panel_lut slot, elevation offset, and V height (ABI input, r1)
+    register is_2h = r1
+    ; Bank-$70 Canonical Lattice (LATTICE_V2) base pointer (pinned to r14 to avoid spill pressure before 6-arg call)
+    register lat_ptr = r14
+    ; Bank-$70 pointer reading gsu_iso_render_frame slots (+4, +64, +66, +6, panel_lut, +0) and iso_camera::sin_yaw (+2)
+    register ptr
+    ; Pointer to reserved 2-byte trap-count header for this West Edge Panel in arch_buf, backfilled after compilation
+    register cur_entry_ptr
+    ; Byte offset (cur_entry_ptr - arch_traps_ptr) within arch_traps_table stored to map_render_frame::panel_lut
+    register entry_off
+    ; Byte offset into map_render_frame::panel_lut (12 + is_2h * 2: 12 for West-1h, 14 for West-2h)
+    register lut_off
+    ; Canonical Lattice byte offset to elevated corner group (32 = +1h LATTICE_ELEV1_C0*4, 48 = +2h LATTICE_ELEV2_C0*4)
+    register elev_off
+    ; Pointer to West Edge Panel top-left vector2 (E3 when sin_yaw >= 0, else E0)
+    register v0_p
+    ; Pointer to West Edge Panel top-right vector2 (E0 when sin_yaw >= 0, else E3)
+    register v1_p
+    ; Pointer to West Edge Panel bottom-right vector2 (B0 when sin_yaw >= 0, else B3)
+    register v2_p
+    ; Pointer to West Edge Panel bottom-left vector2 (B3 when sin_yaw >= 0, else B0)
+    register v3_p
+    ; Vertical wall UV mode UV_MODE_WALL_EW passed to gsu_iso_compile_panel_quad
+    register uv_m
+    ; Bottom-edge V height in Q(16-S).S (gsu_v16_shifted for 1h or gsu_v32_shifted for 2h)
+    register v_ht
 
     iwt ptr, #gsu_iso_render_frame + 4
     ldw (ptr)
@@ -2317,6 +2651,7 @@ endfunction
 ; Compiles all 8 canonical Edge Panel templates into arch_buf.
 ; ==============================================================================
 function gsu_iso_compile_edge_panels
+    ; Edge Panel height flag (0=1h parapet, 1=2h facade) passed to gsu_iso_compile_panel_{n,e,s,w}
     register is_2h
 
     iwt is_2h, #0
@@ -2414,9 +2749,38 @@ endfunction
 ;   r5 = ref_count      (0 if face is culled/edge-on)
 ; ==============================================================================
 function gsu_iso_compile_merged_skirt
-    register v0_ptr = r1, v1_ptr = r2, ref_trap_ptr = r3, out_merged_ptr = r4, ref_count = r5
-    register mul_b = r6, mul_lo = r4
-    register ptr, y0_val, y1_val, dy_val, x1_val, x0_val, dx_slope, du_slope, v_dy
+    ; Bank-$70 pointer to left-top Canonical Lattice vector2 (x0, y0) in LATTICE_V2 (ABI input, r1)
+    register v0_ptr = r1
+    ; Bank-$70 pointer to right-top Canonical Lattice vector2 (x1, y1) in LATTICE_V2 (ABI input, r2)
+    register v1_ptr = r2
+    ; Bank-$70 pointer to reference 1h Cell Skirt cached_trap for copying du_dx (+20) and dv_dx (+22) (ABI input, r3)
+    register ref_trap_ptr = r3
+    ; Bank-$70 pointer to output merged_skirt_cache, spilled to gsu_ms_out_ptr before r4 is reused (ABI input, r4)
+    register out_merged_ptr = r4
+    ; Reference 1h Cell Skirt Scanline Trapezoid count (0..4; 0 writes valid=0 and returns) (ABI input, r5)
+    register ref_count = r5
+    ; Multiplier operand for fmult (Q0.16 reciprocals 1/14, 1/dy) and lmult (dv_dy) (hardware-pinned r6)
+    register mul_b = r6
+    ; Signed 16-bit low product from lmult receiving dy * dv_dy in Q(16-S).S, aliased with out_merged_ptr (hardware-pinned r4)
+    register mul_lo = r4
+    ; Bank-$70 word cursor reading ref_trap du_dx/dv_dx and writing merged_skirt_cache header and top/mid/bot traps
+    register ptr
+    ; Left-top Canonical Lattice corner screen Y (gsu_ms_y0, signed pixels) used to classify slope and |y1 - y0|
+    register y0_val
+    ; Right-top Canonical Lattice corner screen Y (gsu_ms_y1, signed pixels) compared with y0_val for slope case
+    register y1_val
+    ; Positive vertical scanline delta (integer pixels): #14 for dv_dy lookup, then top-edge slope span |y1 - y0| (1..16)
+    register dy_val
+    ; Right-top Canonical Lattice corner screen X (gsu_ms_x1, signed pixels) for sloped cap dx_slope calculation
+    register x1_val
+    ; Left-top Canonical Lattice corner screen X (gsu_ms_x0, signed pixels) for sloped cap dx_slope calculation
+    register x0_val
+    ; Sloped cap edge X-step per scanline (signed Q8.8) written to top_trap and bot_trap edge slopes
+    register dx_slope
+    ; Sloped cap left-edge U-step per scanline (+/-$2000/dy, signed Q8.8 across 32 texels) for bot_trap/top_trap du_dy
+    register du_slope
+    ; Vertical Texture Atlas V advance across dy_val scanlines (dy_val * dv_dy in Q(16-S).S) for mid_trap/bot_trap vL_start
+    register v_dy
 
     sm (gsu_ms_out_ptr), out_merged_ptr
     moves ref_count, ref_count
@@ -2977,7 +3341,12 @@ endfunction
 ; rasterizer pass, then resets `gsu_trap_batch_count = 0` and `gsu_trap_batch_ptr`.
 ; ==============================================================================
 function gsu_iso_flush_trap_batch
-    register batch_buf = r1, batch_cnt = r2, frame_half = r7
+    ; Bank-$70 base pointer to gsu_trap_batch_buf (14-byte trap_batch_entry queue) (callee ABI arg, r1)
+    register batch_buf = r1
+    ; Queued Scanline Trapezoid count from gsu_trap_batch_count (0..GSU_TRAP_BATCH_CAP) (callee ABI arg, r2)
+    register batch_cnt = r2
+    ; Active Frame Half (0=Pass 0 left, 1=Pass 1 right) from map_render_frame::frame_half (callee ABI arg, r7)
+    register frame_half = r7
 
     lm batch_cnt, (gsu_trap_batch_count)
     moves batch_cnt, batch_cnt
@@ -3020,9 +3389,24 @@ endfunction
 ;   r7 = tex_id ($00..$EF = texture atlas ID, $F0..$FF = solid palette color)
 ; ==============================================================================
 function gsu_iso_queue_trap
-    register trap_ptr = r1, line_count = r2, anchor_x = r3, anchor_y = r4
-    register u_offset = r5, v_offset = r6, tex_id = r7
-    register batch_ptr = r11, target_mode = r13
+    ; Bank-$70 pointer to pre-compiled cached_trap Scanline Trapezoid template (ABI input, r1, preserved)
+    register trap_ptr = r1
+    ; Scanline count override (0 uses cached_trap::line_count from trap_ptr + 2) (ABI input, r2, preserved)
+    register line_count = r2
+    ; Signed 16-bit Map Cell screen anchor X (pixels), biased by -128*frame_half to Q8.8 anchor_x_eff (ABI input, r3, preserved)
+    register anchor_x = r3
+    ; Signed 16-bit Map Cell screen anchor Y (pixels) stored to trap_batch_entry::anchor_y (ABI input, r4, preserved)
+    register anchor_y = r4
+    ; World-space Texture Atlas U offset in signed Q8.8 stored to trap_batch_entry::u_offset (ABI input, r5, preserved)
+    register u_offset = r5
+    ; World-space Texture Atlas V offset in Q(16-S).S stored to trap_batch_entry::v_offset (ABI input, r6, preserved)
+    register v_offset = r6
+    ; Texture Table ID ($00..$EF = Texture Descriptor, $F0..$FF = flat palette color) (ABI input, r7, preserved)
+    register tex_id = r7
+    ; Batch write cursor and threshold scratch ($00F0, gsu_trap_batch_mode/ptr/cap) (pinned to r11 to preserve r1..r9, r12, r14)
+    register batch_ptr = r11
+    ; Target render mode (0=textured, 1=flat-color), triggers flush on mode switch (pinned to r13 to preserve r1..r9, r12, r14)
+    register target_mode = r13
 
     .align 16, $01
 @qt_cbr_start:
@@ -3167,10 +3551,20 @@ endfunction
 ;   r5 = u_offset (Q8.8)
 ; ==============================================================================
 function gsu_iso_stamp_merged_skirt
-    register merged_ptr = r1, drop_in = r2, tex_in = r3, u_in = r5
-    ; r3..r7 carry live gsu_iso_queue_trap ABI args across all 3 calls below,
-    ; so pin scratch math locals to r8/r9 (preserved by gsu_iso_queue_trap).
-    register drop_val = r8, tmp_2d = r9, bot_dy = r9
+    ; Bank-$70 pointer to pre-compiled merged_skirt_cache (gsu_merged_skirt_ns/ew), spilled to gsu_ms_out_ptr (ABI input, r1)
+    register merged_ptr = r1
+    ; Cell Skirt drop height in 1h Base Elevation steps (2..15), spilled to gsu_ms_drop (ABI input, r2)
+    register drop_in = r2
+    ; Cell Skirt Texture Table ID (0..255; $F0..$FF = flat color), spilled to gsu_ms_tex_id (ABI input, r3)
+    register tex_in = r3
+    ; World-space Texture Atlas U offset in signed Q8.8, spilled to gsu_ms_u_off (ABI input, r5)
+    register u_in = r5
+    ; Scratch Cell Skirt drop count for 14*drop and drop-1 math (pinned to r8; r3..r7 hold live gsu_iso_queue_trap args)
+    register drop_val = r8
+    ; Scratch 2*drop term subtracted from 16*drop for mid_trap line_count (pinned to r9, aliased with bot_dy across disjoint phases)
+    register tmp_2d = r9
+    ; Bottom-cap vertical pixel shift 14*(drop - 1) added to anchor_y (pinned to r9, aliased with tmp_2d across disjoint phases)
+    register bot_dy = r9
 
     ldw (merged_ptr)        ; valid (+0)
     moves r0, r0
@@ -3269,15 +3663,102 @@ function gsu_iso_stamp_merged_skirt
 endfunction
 
 function gsu_iso_compile_archetypes cam_ptr, basis_ptr, lattice_ptr, arch_traps_ptr, cached_yaw_ptr : recompiled_flag
-    register cam_ptr = r1, basis_ptr = r2, lattice_ptr = r3, arch_traps_ptr = r4, cached_yaw_ptr = r5
+    ; Bank-$70 pointer to Isometric Camera (iso_camera), cached at gsu_iso_render_frame+0 (ABI input, r1)
+    register cam_ptr = r1
+    ; Bank-$70 pointer to iso_basis (Sx/Sz/Sy pixel vectors), cached at gsu_iso_render_frame+2 (ABI input, r2)
+    register basis_ptr = r2
+    ; Bank-$70 pointer to 28-point Canonical Lattice (LATTICE_V2), cached at gsu_iso_render_frame+4 (ABI input, r3)
+    register lattice_ptr = r3
+    ; Bank-$70 pointer to arch_traps_table Scanline Trapezoid cache, cached at gsu_iso_render_frame+6 (ABI input, r4)
+    register arch_traps_ptr = r4
+    ; Bank-$70 pointer to cached Isometric Camera yaw word (CACHED_YAW) (ABI input, r5)
+    register cached_yaw_ptr = r5
+    ; Return flag (0=yaw unchanged, 1=recompiled Shape Archetypes and Edge Panels) (ABI return, r3)
     register recompiled_flag = r3
-    register cur_yaw, ptr, src_ptr, dst_p, tmp, trap_cnt
-    register b_arg, l_arg, lat_ptr, sin_yaw, cos_yaw
-    register sx_x, sx_y, sz_x, sz_y, c2_x, c2_y
-    register min_x, max_x, min_y, max_y
-    register v0_p, v1_p, v2_p, v3_p, uv_arg, tex_arg, fd_arg
-    register cnt, k_idx, k_off, mx, my, rot_r, ik_off, mw_off, me_off
-    register lut_off, entry_p, entry_off, kx, ky
+    ; Current Isometric Camera yaw index (1..120, 3 deg/step) from iso_camera::yaw, checked/cached and passed to iso_compute_basis
+    register cur_yaw
+    ; General Bank-$70 address pointer across gsu_iso_render_frame, gsu_iso_face_def, iso_basis, iso_camera, and arch_traps_table
+    register ptr
+    ; Multi-phase read pointer for iso_camera sin/cos (PRIM_FLAT/Cell Skirts) and LATTICE_V2 midpoints MN..MW
+    register src_ptr
+    ; Destination pointer in arch_traps_table for PRIM_FLAT (+2), NS/EW Cell Skirts (+108/+214), and initial arch_buf (+64)
+    register dst_p
+    ; Multi-phase 16-bit scratch for struct/lattice byte offsets, archetype bitmasks, rotation wrap (& 3), and height deltas (14/28 px)
+    register tmp
+    ; Emitted Scanline Trapezoid count from compile_face_traps (PRIM_FLAT/Cell Skirts) and arch_trap_count (+66) for arch_buf headers
+    register trap_cnt
+    ; Reloaded iso_basis pointer (gsu_iso_render_frame+2) passed as arg 1 to iso_populate_lattice
+    register b_arg
+    ; Reloaded Canonical Lattice (LATTICE_V2) pointer (gsu_iso_render_frame+4) passed as arg 2 to iso_populate_lattice
+    register l_arg
+    ; Reloaded Canonical Lattice (LATTICE_V2) base pointer indexing vertices for PRIM_FLAT, Cell Skirts, rotations, and PRIM_PILLAR
+    register lat_ptr
+    ; Isometric Camera sin_yaw (Q2.14, $4000=1.0) written to face_def (+10) for PRIM_FLAT and sign-tested for East vs West Cell Skirt
+    register sin_yaw
+    ; Isometric Camera cos_yaw (Q2.14, $4000=1.0) written to face_def (+8) for PRIM_FLAT and sign-tested for South vs North Cell Skirt
+    register cos_yaw
+    ; Cover-rounded iso_basis::sx.xPos (signed screen px, corner C1.x) for Shape Archetype bbox X extent and c2_x
+    register sx_x
+    ; Cover-rounded iso_basis::sx.yPos (signed screen px, corner C1.y) for Shape Archetype bbox Y extent and c2_y
+    register sx_y
+    ; Cover-rounded iso_basis::sz.xPos (signed screen px, corner C3.x) for Shape Archetype bbox X extent and c2_x
+    register sz_x
+    ; Cover-rounded iso_basis::sz.yPos (signed screen px, corner C3.y) for Shape Archetype bbox Y extent and c2_y
+    register sz_y
+    ; Projected far corner C2.x = Sx.x + Sz.x (signed screen px) for Shape Archetype bbox X extent
+    register c2_x
+    ; Projected far corner C2.y = Sx.y + Sz.y (signed screen px) for Shape Archetype bbox Y extent
+    register c2_y
+    ; Minimum corner screen X offset across C0..C3 (signed px), stored to arch_traps_table::bbox_xmin (+318)
+    register min_x
+    ; Maximum corner screen X offset across C0..C3 (signed px), stored to arch_traps_table::bbox_xmax (+320)
+    register max_x
+    ; Minimum corner screen Y offset across C0..C3 (signed px), shifted -28 px (2h headroom) and stored to bbox_ymin (+322)
+    register min_y
+    ; Maximum corner screen Y offset across C0..C3 (signed px), stored to arch_traps_table::bbox_ymax (+324)
+    register max_y
+    ; Vertex 0 vector2 pointer for Cell Skirts, rotation setup (&B_k and stair m_ptrs), and quad/tri face compiler arg 1
+    register v0_p
+    ; Vertex 1 vector2 pointer for Cell Skirts, rotation setup (&E1_k in v_ptrs), and quad/tri face compiler arg 2
+    register v1_p
+    ; Vertex 2 vector2 pointer for Cell Skirts, rotation setup (&E2_k in v_ptrs), and quad/tri face compiler arg 3
+    register v2_p
+    ; Vertex 3 vector2 pointer for Cell Skirts and gsu_iso_compile_quad_face arg 4
+    register v3_p
+    ; Face UV_MODE_* selector (HORIZONTAL/WALL_NS/WALL_EW/SLOPE) passed to gsu_iso_compile_quad_face/tri_face
+    register uv_arg
+    ; Face logical texture slot (0=top_tex_id, 1=skirt_tex_id) passed to gsu_iso_compile_quad_face/tri_face
+    register tex_arg
+    ; Pointer to gsu_iso_face_def (face_def) passed as arg 1 to compile_face_traps for PRIM_FLAT and Cell Skirts
+    register fd_arg
+    ; Countdown loop counter (60..0) zero-initializing arch_traps_table::arch_lut[4..63]
+    register cnt
+    ; Loop index (0..3) for edge midpoints MN..MW in @elev_mid_loop and local corners in @corner_setup_loop
+    register k_idx
+    ; Byte offset from k_idx: k*4 into elev_midpoints (+68/+84), then k*2 into v_ptrs (+100/+108/+116)
+    register k_off
+    ; Canonical Lattice edge midpoint X (MN..MW, signed screen px) copied into +1h/+2h elev_midpoints
+    register mx
+    ; Canonical Lattice edge midpoint Y (MN..MW, signed screen px), shifted -14/-28 px into +1h/+2h elev_midpoints
+    register my
+    ; Current Shape Archetype rotation R (0..3 from map_render_frame::cur_rot at +140) permuting corners and stair midpoints
+    register rot_r
+    ; Rotated corner byte offset ((k_idx + rot_r) & 3) * 4 into LATTICE_V2 (C0..C3) for map_render_frame::v_ptrs
+    register ik_off
+    ; Rotated west midpoint byte offset ((rot_r + 3) & 3) * 4 for PRIM_STAIRS MB_W/M1_W/M2_W in m_ptrs
+    register mw_off
+    ; Rotated east midpoint byte offset ((rot_r + 1) & 3) * 4 for PRIM_STAIRS MB_E/M1_E/M2_E in m_ptrs
+    register me_off
+    ; Byte offset (((arch << 2) | R) * 2) into arch_traps_table::arch_lut (+326) for rotated Shape Archetypes (arch 1..7)
+    register lut_off
+    ; Current Shape Archetype header pointer in arch_buf (compile_out_ptr +64), saved to cur_entry_ptr (+152) and advanced +2
+    register entry_p
+    ; Relative byte offset (entry_p - arch_traps_ptr) stored into arch_lut (arch 1..11) and reloaded to backfill trap_cnt
+    register entry_off
+    ; Cell center screen X (MN.x + MW.x, signed px) for PRIM_FOLIAGE_CROSS, stored to k_bot.x (+144) and k_top.x (+148)
+    register kx
+    ; Cell center screen Y (MN.y + MW.y, signed px) for PRIM_FOLIAGE_CROSS, stored to k_bot.y (+146) and -28 px for k_top.y (+150)
+    register ky
 
     ; 1. Load current yaw from cam_ptr (+0)
     ldw (cam_ptr)       ; r0 = cur_yaw
@@ -6138,9 +6619,32 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_prebake_map map_ptr
-    register map_ptr = r1, cell_ptr = r14, ret_pc = r12
-    register cols, rows, active_mask, j_idx, i_idx
-    register ptr, cell_solid_h, j_nb, i_nb, drop_lo
+    ; Bank-$70 pointer to Map Grid map_header (+0 cols, +1 rows, +6 reserved=$BACE, +8 map_cell[]) (ABI input, r1)
+    register map_ptr = r1
+    ; Bank-$70 current map_cell pointer advancing +8B per cell (pinned to r14; no ROM prefetch occurs)
+    register cell_ptr = r14
+    ; Internal @get_nb_height helper return PC (@ret_s/@ret_n/@ret_e/@ret_w) (pinned to r12 for jmp r8..r13)
+    register ret_pc = r12
+    ; Map Grid width in Map Cells (map_header::cols, 4..16) for loop bounds, OOB checks, and j_nb*cols indexing
+    register cols
+    ; Map Grid depth in Map Cells (map_header::rows, 4..16) for outer loop bounds and OOB checks
+    register rows
+    ; 16-bit bitmask of Shape Archetypes present on the Map Grid (seeded with PRIM_FLAT, stored to gsu_iso_active_arch_mask)
+    register active_mask
+    ; Outer-loop Map Grid row index j (0..rows - 1)
+    register j_idx
+    ; Inner-loop Map Grid column index i (0..cols - 1)
+    register i_idx
+    ; Multi-phase Bank-$70 pointer and constant temp (header/cell/neighbor cursor, 1<<arch bit, #15 drop clamp, liquid checks)
+    register ptr
+    ; Current Map Cell solid column height in 1h Base Elevation steps (0 for liquids) for 4-way Cell Skirt drops
+    register cell_solid_h
+    ; Reused temp holding $1F mask and Shape Archetype ID (0..31), then signed neighbor row (j +/- 1 or j) for @get_nb_height
+    register j_nb
+    ; Signed neighbor column (i +/- 1 or i) input to @get_nb_height, then reused to accumulate neighbor surface elevation
+    register i_nb
+    ; Low 4-bit nibble (0..15) of packed Cell Skirt drop byte: clamped South drop for drop_ns (+6), then East drop for drop_ew (+7)
+    register drop_lo
 
     ; cols = ldb(map_ptr + 0)
     move ptr, map_ptr
@@ -6455,9 +6959,26 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r14
 ; ==============================================================================
 function gsu_iso_stamp_edge_panel edge_idx
+    ; Compass edge index (0=North, 1=East, 2=South, 3=West) selecting Edge Panel template and U axis (ABI input, r1)
     register edge_idx = r1
-    register ptr, is_2h, panel_off, entry_off, trap_cnt, trap_ptr
-    register u_off, v_off, shift_tmp
+    ; Bank-$70 scratch pointer loading map_render_frame fields (panel_flags, panel_lut, arch_traps_ptr, i_cur/j_cur, base_height)
+    register ptr
+    ; Edge Panel height selector (0=1h parapet, 1=2h tall facade) extracted from panel_flags bit PANEL_TALL_2H
+    register is_2h
+    ; Byte offset (0..14, ((edge_idx << 1) | is_2h) * 2) into map_render_frame::panel_lut
+    register panel_off
+    ; Byte offset within ARCH_TRAPS (arch_traps_ptr) locating the selected Edge Panel's [trap_count, cached_trap...] record
+    register entry_off
+    ; Scanline Trapezoid count for the selected Edge Panel (0 exits early; handed off to r14 as queue loop counter)
+    register trap_cnt
+    ; Bank-$70 pointer into ARCH_TRAPS at the Edge Panel's trap_count word, then +2 to first cached_trap (handed off to r1)
+    register trap_ptr
+    ; World-space Texture Atlas U offset in Q8.8 (i_cur << 13 for NS, j_cur << 13 for EW), handed off to r5
+    register u_off
+    ; World-space Texture Atlas V offset in Q(16-S).S ((base_height * 16) << gsu_runtime_stride_shift), handed off to r6
+    register v_off
+    ; Scratch register passed to _gsu_iso_v_offset_16 to address Bank-$70 gsu_v16_shifted while computing v_off
+    register shift_tmp
 
     ; Determine is_2h (0 for 1h, 1 for 2h):
     iwt ptr, #gsu_iso_render_frame + map_render_frame::panel_flags
@@ -6643,9 +7164,36 @@ gsu_iso_quadrant_tables:
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13
 ; ==============================================================================
 function gsu_draw_highlight_trap trap_ptr, anchor_x, anchor_y, frame_half, color_idx
-    register trap_ptr = r1, anchor_x = r2, anchor_y = r3, frame_half = r4, color_idx = r5
-    register ptr, line_cnt, skip_lines, limit_val, anchor_x_eff
-    register dxL_val, dxR_val, xL_val, xR_val, mask_ff
+    ; Bank-$70 pointer to pre-compiled cached_trap Scanline Trapezoid, saved to gsu_hl_trap_ptr before r1 plots X (ABI input, r1)
+    register trap_ptr = r1
+    ; Signed 16-bit Map Cell screen anchor X (pixels), copied to anchor_x_eff before r2 plots Y (ABI input, r2)
+    register anchor_x = r2
+    ; Signed 16-bit Map Cell screen anchor Y (pixels), offset by +dy_start and top-clipped before moving to r2 (ABI input, r3)
+    register anchor_y = r3
+    ; Active Frame Half (0=Pass 0 left [0..127], non-zero=Pass 1 right [128..viewport_w-1]) (ABI input, r4)
+    register frame_half = r4
+    ; BG1 Cell Highlight palette color index (1..15) latched into hardware COLR for 1x1 checkerboard plot (ABI input, r5)
+    register color_idx = r5
+    ; Bank-$70 scratch pointer addressing cached_trap fields (line_count, xL_start/xR_start, dxL_dy/dxR_dy)
+    register ptr
+    ; Visible scanline count of the Scanline Trapezoid (top/bottom-clipped to [0, GSU_ISO_SCREEN_H), saved to gsu_hl_lines_left)
+    register line_cnt
+    ; Count of clipped top scanlines above y=0 (max(0, -y)), passed to hardware r12 loop to pre-advance xL/xR
+    register skip_lines
+    ; Vertical viewport ceiling #GSU_ISO_SCREEN_H (default 160 px) for off-screen rejection and bottom clipping
+    register limit_val
+    ; Frame Half-local screen anchor X in Q8.8 (((anchor_x - 128 * frame_half) & $FF) << 8), added to xL_start/xR_start
+    register anchor_x_eff
+    ; Left-edge horizontal slope cached_trap::dxL_dy (+8, signed Q8.8) accumulated across skipped and rendered scanlines
+    register dxL_val
+    ; Right-edge horizontal slope cached_trap::dxR_dy (+10, signed Q8.8) accumulated across skipped and rendered scanlines
+    register dxR_val
+    ; Current left-edge X: signed Q8.8 during clipping/step, then Frame Half-local pixel X aligned to checkerboard parity
+    register xL_val
+    ; Current right-edge X: signed Q8.8 during clipping/step, then Frame Half-local pixel X clamped to gsu_hl_max_x
+    register xR_val
+    ; Constant byte mask #$00FF used after swap to extract unsigned integer pixel X from non-negative Q8.8 xL/xR
+    register mask_ff
 
     ; Set normal opaque color plotting and highlight color
     ibt r0, #0
@@ -6922,9 +7470,30 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_stamp_cell_highlight hl_code
+    ; Cell Highlight code from Scene Render Descriptor cell_highlights[] (1=Move, 2=Attack, 3=Cursor) (ABI input, r1)
     register hl_code = r1
-    register ptr, arch_id, mask_val, arch_idx, arch_base
-    register trap_ptr, trap_rem, ax_val, ay_val, cur_half, hl_col
+    ; Bank-$70 scratch pointer (map_render_frame, arch_lut, cached_trap::tex_id) and .sizeof(cached_trap) stride temp
+    register ptr
+    ; Packed Map Cell archetype_id word ([7:6] rotation 0..3, [5:0] Shape Archetype ID) from map_render_frame
+    register arch_id
+    ; Multi-phase constant/mask temp (#$001F archetype mask, #3 rotation mask, #326 arch_lut offset, #24 tex_id offset)
+    register mask_val
+    ; Base Shape Archetype index (0..31), then arch_lut byte offset ((A << 2) | R) * 2 (0..126, bounds-checked < 128)
+    register arch_idx
+    ; Bank-$70 base pointer to ARCH_TRAPS (map_render_frame::arch_traps_ptr) added to arch_lut entry offset
+    register arch_base
+    ; Bank-$70 pointer walking Shape Archetype cached_trap entries (+26B/iter, live across gsu_draw_highlight_trap)
+    register trap_ptr
+    ; Remaining Scanline Trapezoid count for the active Shape Archetype (live across gsu_draw_highlight_trap)
+    register trap_rem
+    ; Signed 16-bit Map Cell screen anchor X (pixels) loaded from map_render_frame::anchor_x for gsu_draw_highlight_trap
+    register ax_val
+    ; Signed 16-bit Map Cell screen anchor Y (pixels) loaded from map_render_frame::anchor_y for gsu_draw_highlight_trap
+    register ay_val
+    ; Active Frame Half (0=Pass 0 left, 1=Pass 1 right) loaded from map_render_frame::frame_half for gsu_draw_highlight_trap
+    register cur_half
+    ; Resolved BG1 Cell Highlight palette index (GSU_HL_COLOR_MOVE/ATTACK/CURSOR, 1..15) passed to gsu_draw_highlight_trap
+    register hl_col
 
     ; Map highlight code (1..3) -> BG1 palette color index
     from hl_code
@@ -7148,20 +7717,138 @@ endfunction
 ; performing per-cell bounding box culling against active Frame Half and screen bounds.
 ; ==============================================================================
 function gsu_iso_render map_ptr, cam_ptr, basis_ptr, arch_traps_ptr, frame_half, debug_order_ptr
-    register map_ptr = r1, cam_ptr = r2, basis_ptr = r3, arch_traps_ptr = r4, frame_half = r5, debug_order_ptr = r6
-    register mul_b = r6, mul_lo = r4
-    register ptr, frame_ptr, cell_ptr, tmp, acc
-    register cols_v, rows_v, orig_x, orig_z, sin_yaw, cos_yaw
-    register start_v, step_v, cnt_v, back_m, back_e, front_m, front_e
-    register q5_val, quad_idx, cell_idx, packed_idx
-    register i_cur, j_cur, i_rem, j_rem
-    register drop_ns_b, drop_ew_b, solid_h, nb_coord, nb_h
-    register ax, ay, h_sh6, h_sh9
-    register xmin, xmax, ymin, ymax, max_drop, drop_ew_v
-    register dbg_ptr, packed_ij
-    register drop_val, trap_cnt, trap_ptr, u_off, v_off, tex_id
-    register arch_id, arch_a, lut_off, entry_off, panel_f, edge_arg
-    register desc_p, hl_code, ent_slot
+    ; Bank-$70 pointer to Map Grid (map_header + map_cell[]), saved to map_render_frame::map_ptr (ABI input, r1)
+    register map_ptr = r1
+    ; Bank-$70 pointer to Isometric Camera (iso_camera), saved to map_render_frame::cam_ptr (ABI input, r2)
+    register cam_ptr = r2
+    ; Bank-$70 pointer to iso_basis screen-basis vectors, saved to map_render_frame::basis_ptr (ABI input, r3)
+    register basis_ptr = r3
+    ; Bank-$70 pointer to arch_traps_table Shape Archetype Scanline Trapezoid cache (ABI input, r4)
+    register arch_traps_ptr = r4
+    ; Active Frame Half (0=left [0,128), 1=right [128,VIEWPORT_W), <0=unclipped) (ABI input, r5)
+    register frame_half = r5
+    ; Optional Bank-$70 buffer pointer for (i<<8)|j traversal trace (0=normal stamping) (ABI input, r6)
+    register debug_order_ptr = r6
+    ; Hardware lmult multiplier holding j_cur or i_cur during row setup and 8x8 Q11.5 projection (hardware-pinned r6)
+    register mul_b = r6
+    ; Hardware lmult low-16-bit product receiving j*cols cell index and Q11.5 i*sx / j*sz products (hardware-pinned r4)
+    register mul_lo = r4
+    ; General Bank-$70 pointer across map_render_frame, map_header, map_cell, iso_camera, arch_traps_table, and descriptor
+    register ptr
+    ; Secondary Bank-$70 pointer into map_render_frame and gsu_iso_is_prebaked paired with ptr during unpack and stepping
+    register frame_ptr
+    ; Bank-$70 byte cursor stepping sequentially across the active 8-byte map_cell (+0 base_height..+7 drop_ew)
+    register cell_ptr
+    ; Multi-phase scratch for masks ($001F/$000F/$00FF), $BACE magic, struct offsets, cull bounds, and sx_*_q5 deltas
+    register tmp
+    ; Intermediate accumulator for Q11.5 row-anchor partial sums (origin_*_q5 + j*sz_*_q5) and debug trace packing
+    register acc
+    ; Map Grid width in Map Cells (map_header::cols, 4..16), stored to map_render_frame and passed to sprite mask LUT build
+    register cols_v
+    ; Map Grid depth in Map Cells (map_header::rows, 4..16), stored to map_render_frame::rows
+    register rows_v
+    ; Signed 16-bit screen X pixel origin for Map Cell (0,0,h=0) (map_header::origin_x)
+    register orig_x
+    ; Signed 16-bit screen Y pixel origin for Map Cell (0,0,h=0) (map_header::origin_z)
+    register orig_z
+    ; Isometric Camera sin_yaw (Q2.14) governing I-loop order, EW Edge Panel partition, Q11.5 basis, and 8x8 quadrant bit 0
+    register sin_yaw
+    ; Isometric Camera cos_yaw (Q2.14) governing J-loop order, NS Edge Panel partition, Q11.5 basis, and 8x8 quadrant bit 1
+    register cos_yaw
+    ; Back-to-front starting Map Grid index (0 or rows-1 / cols-1) stored to map_render_frame::j_start then i_start
+    register start_v
+    ; Signed Map Grid traversal step (+1 or -1) stored to map_render_frame::j_step then i_step
+    register step_v
+    ; Map Grid axis iteration count (rows then cols) stored to map_render_frame::j_count and i_count
+    register cnt_v
+    ; Receding-edge panel_flags bitmask (PANEL_N/S then PANEL_W/E) stored to map_render_frame::back_ns/ew_mask
+    register back_m
+    ; Receding compass edge index (0=N/2=S then 3=W/1=E) stored to map_render_frame::back_ns/ew_edge
+    register back_e
+    ; Camera-facing panel_flags bitmask (PANEL_S/N then PANEL_E/W) stored to map_render_frame::front_ns/ew_mask
+    register front_m
+    ; Camera-facing compass edge index (2=S/0=N then 1=E/3=W) stored to map_render_frame::front_ns/ew_edge
+    register front_e
+    ; Q11.5 fixed-point scratch computing sx_x/y_q5, sz_x/y_q5, and origin_x/z_q5 in map_render_frame
+    register q5_val
+    ; Yaw quadrant index (0..3, (cos_neg<<1)|sin_neg) shifted << 6 to copy the 64B 8x8 traversal table from ROM Bank $04
+    register quad_idx
+    ; Current 8x8 diagonal traversal step (0..63, from map_render_frame::cell_idx) indexing map_render_frame::quad_table
+    register cell_idx
+    ; Packed 8x8 Map Cell index (j<<3)|i (0..63) from quad_table[cell_idx], unpacked to i_cur/j_cur and cell_ptr offset
+    register packed_idx
+    ; Active Map Grid column index i (0..cols-1) synced with map_render_frame::i_cur
+    register i_cur
+    ; Active Map Grid row index j (0..rows-1) synced with map_render_frame::j_cur
+    register j_cur
+    ; Remaining column count (cols..1) in generic inner I-loop synced with map_render_frame::i_rem
+    register i_rem
+    ; Remaining row count (rows..1) in generic outer J-loop synced with map_render_frame::j_rem
+    register j_rem
+    ; Pre-baked map_cell::drop_ns (+6) byte packing South (low nibble) and North (high nibble) Cell Skirt drops ($BACE fast path)
+    register drop_ns_b
+    ; Pre-baked map_cell::drop_ew (+7) byte packing East (low nibble) and West (high nibble) Cell Skirt drops ($BACE fast path)
+    register drop_ew_b
+    ; Active Map Cell solid Base Elevation in Half-Block steps (0 for liquids) for fallback Cell Skirt drop calculation
+    register solid_h
+    ; Camera-facing neighbor Map Grid index (j_cur +/- 1 for NS, i_cur +/- 1 for EW) checked in fallback skirt path
+    register nb_coord
+    ; Neighbor Map Cell surface elevation in Half-Block steps (0 out of bounds) and temporary neighbor byte offset
+    register nb_h
+    ; Map Cell screen X anchor accumulated in Q11.5, rounded (+16 >> 5) to signed pixels for anchor_x and bbox culling
+    register ax
+    ; Map Cell screen Y anchor accumulated in Q11.5 with -448*base_height shift, rounded (+16 >> 5) to signed pixels for anchor_y
+    register ay
+    ; base_height << 6 (64*h in Q11.5), combined with h_sh9 for (h<<6)-(h<<9) = -448*h (-14 px/Half-Block step)
+    register h_sh6
+    ; base_height << 9 (512*h in Q11.5), subtracted from h_sh6 to yield -448*base_height without lmult
+    register h_sh9
+    ; Map Cell screen-space bbox left X (anchor_x + bbox_xmin, signed px) tested against Frame Half and VIEWPORT_W
+    register xmin
+    ; Map Cell screen-space bbox right X (anchor_x + bbox_xmax, signed px) tested against Frame Half left bound (0 or 128)
+    register xmax
+    ; Map Cell screen-space bbox top Y (anchor_y + bbox_ymin, signed px) tested against GSU_ISO_SCREEN_H (160)
+    register ymin
+    ; Map Cell screen-space bbox bottom Y (anchor_y + bbox_ymax + drop_px, signed px) tested < 0 for vertical culling
+    register ymax
+    ; Largest Cell Skirt drop max(drop_ns, drop_ew) in Half-Block steps, scaled by 14 px/step to extend ymax
+    register max_drop
+    ; map_render_frame::drop_ew (Half-Block steps) compared against drop_ns to compute max_drop
+    register drop_ew_v
+    ; Bank-$70 write cursor synced with map_render_frame::debug_order_ptr when recording traversal trace
+    register dbg_ptr
+    ; Packed 16-bit Map Cell coordinate (i_cur << 8) | j_cur written to (dbg_ptr) in debug trace mode
+    register packed_ij
+    ; Active Cell Skirt drop height (drop_ns in Step 9A, drop_ew in Step 9B, Half-Block steps) choosing merged vs 1h stamping
+    register drop_val
+    ; Pre-compiled cached_trap Scanline Trapezoid count queued in Steps 9A/9B (skirts), Step 1B (floor), and Step 3 (archetype)
+    register trap_cnt
+    ; Bank-$70 pointer into arch_traps_table (flat_traps in Step 1B, then active Shape Archetype cached_trap[] in Step 3)
+    register trap_ptr
+    ; World-space Texture Atlas U offset in Q8.8 (i_cur << 13 for NS/floors/archetypes, j_cur << 13 for EW skirts)
+    register u_off
+    ; Stride-shifted Texture Atlas V offset ((j_cur * 32) << gsu_runtime_stride_shift) for Step 1B floor and Step 3 archetype
+    register v_off
+    ; map_render_frame::skirt_tex_id Texture Table index passed to gsu_iso_stamp_merged_skirt in Steps 9A and 9B
+    register tex_id
+    ; Raw map_render_frame::archetype_id byte in Step 3 packing rotation ([7:6]) and Shape Archetype ID ([5:0])
+    register arch_id
+    ; Masked base Shape Archetype ID (archetype_id & $1F) for Step 1B floor checks and Step 3 arch_lut indexing
+    register arch_a
+    ; Byte offset (((arch_a << 2) | rot) << 1) (0..126, checked < 128) into arch_traps_table::arch_lut (+326)
+    register lut_off
+    ; 16-bit byte offset from arch_traps_ptr read from arch_lut locating the Shape Archetype's [trap_count, cached_trap...] block
+    register entry_off
+    ; map_render_frame::panel_flags compass bitmask tested against receding (Step 2) and camera-facing (Step 5) Edge Panel masks
+    register panel_f
+    ; Compass edge index (0=N, 1=E, 2=S, 3=W) passed to gsu_iso_stamp_edge_panel in Steps 2 and 5
+    register edge_arg
+    ; Bank-$70 pointer to active gsu_scene_descriptor (Scene Render Descriptor) loaded from gsu_iso_active_desc_ptr
+    register desc_p
+    ; Tactical Cell Highlight code (1=Move, 2=Attack, 3=Cursor) from desc->cell_highlights[cell_idx], live across batch flush
+    register hl_code
+    ; Active entity slot index (0..7) from cell_entity_lut[cell_idx] for Pass-0 pre-projection and Step 4 Sprite Mask stamping
+    register ent_slot
 
     ; Ensure ROMBR is bank 4 for texture atlas and TEXTURE_TABLE
     ibt r0, #4
@@ -9229,9 +9916,32 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_iso_render_from_descriptor desc_ptr, frame_half
-    register desc_ptr = r1, frame_half = r2
-    register ptr, cam_yaw, cam_cx, cam_cy, cached_yaw
-    register a1, a2, a3, a4, a5, a6
+    ; Bank-$70 pointer to gsu_scene_descriptor (Scene Render Descriptor), published to gsu_iso_active_desc_ptr (ABI input, r1)
+    register desc_ptr = r1
+    ; Active Frame Half (0=Pass 0 left + camera/archetype sync, non-zero=Pass 1 right) (ABI input, r2)
+    register frame_half = r2
+    ; Bank-$70 word cursor reading cam_yaw/cam_center_x/cam_center_y from descriptor and writing center_x/center_y to ISO_CAM
+    register ptr
+    ; Isometric Camera yaw index (1..120, 3 deg/step) from desc->cam_yaw (+0), checked against CACHED_YAW
+    register cam_yaw
+    ; Isometric Camera screen X focal center (96 or 128 px) copied from desc->cam_center_x (+2) to ISO_CAM (+6)
+    register cam_cx
+    ; Isometric Camera screen Y focal center (default 80 px) copied from desc->cam_center_y (+4) to ISO_CAM (+8)
+    register cam_cy
+    ; Previously compiled yaw index from CACHED_YAW used to skip iso_camera_set_yaw and archetype recompilation when unchanged
+    register cached_yaw
+    ; Call arg 1 scratch holding #ISO_CAM (yaw/archetypes), then #MAP_BUF (gsu_iso_update_origin/gsu_iso_render)
+    register a1
+    ; Call arg 2 scratch holding #ISO_BASIS (gsu_iso_compile_archetypes), then #ISO_CAM (origin/render)
+    register a2
+    ; Call arg 3 scratch holding #LATTICE_V2 (Canonical Lattice for archetype compile), then #ISO_BASIS (gsu_iso_render)
+    register a3
+    ; Call arg 4 scratch holding #ARCH_TRAPS (arch_traps_table) for gsu_iso_compile_archetypes and gsu_iso_render
+    register a4
+    ; Call arg 5 scratch holding #CACHED_YAW (archetype compile), then Frame Half immediate (#0 Pass 0, #1 Pass 1)
+    register a5
+    ; Call arg 6 scratch holding #0 (debug_order_ptr=0, normal rendering) for gsu_iso_render on Pass 0 and Pass 1
+    register a6
 
     ; Ensure ROMBR = $04 (trig/reciprocal LUTs) and RAMBR = 0 ($70 working RAM)
     ibt r0, #$04

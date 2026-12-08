@@ -34,10 +34,52 @@ __GSU_MESH_ENGINE_DEFINED__ = 1
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_mesh_import_bank71
+    ; Return status code (SFX_IMPORT_OK or SFX_IMPORT_ERR_*), also stored in GSU_IMPORT_ERROR (ABI return, r3)
     register status_out = r3
-    register src_ptr, dst_ptr, magic, entry_count, atlas_width, stride_shift, expected
-    register w0, w1, w2, w3, word_val, cols_rows, cols, rows
-    register packed_hl, nibble_mask, load_mode, sin_val, cos_val, cam_ptr, default_yaw
+    ; Bank-$71 (Asset Staging Bank) read pointer for .tab, sfx_mesh_header, and companion sfx_mesh_grid
+    register src_ptr
+    ; Bank-$70 GSURAM destination pointer (TEXTURE_TABLE_RAM, MESH_HDR_CACHE, MAP_BUF)
+    register dst_ptr
+    ; Magic header word read from Bank $71 for .tab, mesh (SFX_MESH_MAGIC), and grid (SFX_MGRID_MAGIC) validation
+    register magic
+    ; Texture Table descriptor count (1..256), then reused to validate mesh vertex_count and face_count (1..640)
+    register entry_count
+    ; Texture Atlas pixel width from .tab header (+4), stored in gsu_runtime_atlas_width
+    register atlas_width
+    ; Log2 Texture Atlas row stride from .tab header (+6), passed to gsu_iso_set_stride_shift
+    register stride_shift
+    ; Expected constant or exclusive upper bound for magic and range checks (257, MESH_MAX_VERTS + 1, 17)
+    register expected
+    ; First 16-bit word of an 8-byte Texture Descriptor copied from Bank $71 to TEXTURE_TABLE_RAM
+    register w0
+    ; Second 16-bit word of an 8-byte Texture Descriptor copied from Bank $71 to TEXTURE_TABLE_RAM
+    register w1
+    ; Third 16-bit word of an 8-byte Texture Descriptor copied from Bank $71 to TEXTURE_TABLE_RAM
+    register w2
+    ; Fourth 16-bit word of an 8-byte Texture Descriptor copied from Bank $71 to TEXTURE_TABLE_RAM
+    register w3
+    ; Temporary 16-bit word transferred from Bank $71 to Bank $70 during header and floor grid copies
+    register word_val
+    ; Packed companion floor grid dimensions word (cols in low byte, rows in high byte) from $71:880A
+    register cols_rows
+    ; Companion tactical floor grid width in cells (1..16), unpacked from low byte of cols_rows
+    register cols
+    ; Companion tactical floor grid depth in cells (1..16), unpacked from high byte of cols_rows
+    register rows
+    ; Packed Cell Highlight palette word (cursor<<8 | attack<<4 | move) from sfx_mesh_grid_header
+    register packed_hl
+    ; 4-bit palette slot mask ($000F) used to unpack packed_hl indices
+    register nibble_mask
+    ; Stage reload policy read from GSU_LOAD_MODE (SFX_LOAD_MODE_MAP preserves existing camera yaw)
+    register load_mode
+    ; Existing ISO_CAM sin_yaw (Q2.14) checked to test whether the Isometric Camera is already initialized
+    register sin_val
+    ; Existing ISO_CAM cos_yaw (Q2.14) OR'd with sin_val to test prior camera initialization
+    register cos_val
+    ; Pointer into Bank-$70 ISO_CAM (+0 for iso_camera_set_yaw, then +6 for center_x/center_y/cam_x/cam_z)
+    register cam_ptr
+    ; Initial Isometric Camera yaw angle index (0..119) loaded from MESH_HDR_CACHE::default_yaw
+    register default_yaw
 
     ibt r0, #$04
     romb
@@ -373,12 +415,78 @@ endfunction
 ;   r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r11, r12, r13, r14
 ; ==============================================================================
 function gsu_mesh_build_scene
-    register mul_b = r6, mul_lo = r4
-    register vert_src, proj_dst, depth_dst, vx, vy, vz, rz_q4, rx_q4, tmp
-    register ot_ptr, face_ptr, flags, v0_off, v1_off, v2_off, v3_off
-    register proj_base, vert_ptr, min_x, max_x, min_y, max_y, cmp_val
-    register depth_base, sum3, x0, y0, dx1, dy1, dx2, dy2, cross1
-    register old_head, face_idx
+    ; Multiplier operand for fmult/lmult, also reused for ISO_CAM center_x/center_y adds (hardware-pinned r6)
+    register mul_b = r6
+    ; Signed 16-bit low product from lmult during screen-space backface cross-product tests (hardware-pinned r4)
+    register mul_lo = r4
+    ; Bank-$71 read pointer stepping through 6-byte (vx, vy, vz) Indexed Mesh vertices
+    register vert_src
+    ; Bank-$70 write pointer into MESH_PROJ_VERTS (Projected Vertex Cache, 4 bytes per (sx, sy) entry)
+    register proj_dst
+    ; Bank-$70 write pointer into MESH_VERT_DEPTH (2 bytes per signed integer vertex depth)
+    register depth_dst
+    ; Current mesh vertex world X coordinate in signed Q10.6 fixed-point
+    register vx
+    ; Current mesh vertex world Y (elevation) coordinate in signed Q10.6 fixed-point
+    register vy
+    ; Current mesh vertex world Z coordinate in signed Q10.6 fixed-point
+    register vz
+    ; Yaw-rotated depth (vx*sin + vz*cos) in Q12.4 fixed-point used for sy and OT depth calculation
+    register rz_q4
+    ; Yaw-rotated horizontal coordinate (vx*cos - vz*sin) in Q12.4 fixed-point used for sx
+    register rx_q4
+    ; Scratch intermediate for vz*sin, projected ry_q4, and (7/8)*rz_q4 depth arithmetic
+    register tmp
+    ; Bank-$70 pointer walking MESH_OT_HEADS, MESH_FACE_HALFMASK, and MESH_OT_NEXT
+    register ot_ptr
+    ; Bank-$71 read pointer into the current 20-byte mesh_face_entry record
+    register face_ptr
+    ; Face flags_color word ([9]=TEX, [8]=QUAD, [7:0]=flat palette slot)
+    register flags
+    ; Vertex 0 byte offset into MESH_PROJ_VERTS (idx*4), later halved to MESH_VERT_DEPTH offset (idx*2)
+    register v0_off
+    ; Vertex 1 byte offset into MESH_PROJ_VERTS (idx*4), later halved to MESH_VERT_DEPTH offset (idx*2)
+    register v1_off
+    ; Vertex 2 byte offset into MESH_PROJ_VERTS (idx*4), later halved to MESH_VERT_DEPTH offset (idx*2)
+    register v2_off
+    ; Vertex 3 byte offset into MESH_PROJ_VERTS (idx*4, equals v2_off for tris), halved for quad depth sum
+    register v3_off
+    ; Base address of Bank-$70 MESH_PROJ_VERTS (Projected Vertex Cache)
+    register proj_base
+    ; Element pointer into MESH_PROJ_VERTS or MESH_VERT_DEPTH for the current face vertex
+    register vert_ptr
+    ; Minimum projected screen X across the current face's vertices (frustum cull and Frame Half overlap)
+    register min_x
+    ; Maximum projected screen X across the current face's vertices (frustum cull and Frame Half overlap)
+    register max_x
+    ; Minimum projected screen Y across the current face's vertices (frustum cull and span guard)
+    register min_y
+    ; Maximum projected screen Y across the current face's vertices (frustum cull and span guard)
+    register max_y
+    ; Comparison constant/mask (MESH_FACE_FLAG_QUAD, viewport bounds, 120 span guard, 128, 256)
+    register cmp_val
+    ; Base address of Bank-$70 MESH_VERT_DEPTH table
+    register depth_base
+    ; Sum of integer vertex depths (d0 + d1 + d2) for the current face
+    register sum3
+    ; Projected screen X of vertex V0 used as origin for Backface Culling edge vectors
+    register x0
+    ; Projected screen Y of vertex V0 used as origin for Backface Culling edge vectors
+    register y0
+    ; First triangle edge X delta (x1 - x0 for tri0, or x2 - x0 for quad tri1)
+    register dx1
+    ; First triangle edge Y delta (y1 - y0 for tri0, or y2 - y0 for quad tri1)
+    register dy1
+    ; Second triangle edge X delta (x2 - x0 for tri0, or x3 - x0 for quad tri1)
+    register dx2
+    ; Second triangle edge Y delta (y2 - y0 for tri0, or y3 - y0 for quad tri1)
+    register dy2
+    ; Signed 16-bit first cross-product term (dx1 * dy2) compared against (dy1 * dx2) for CW Winding Order
+    register cross1
+    ; Previous head node index at MESH_OT_HEADS[bucket] chained into MESH_OT_NEXT[face_idx]
+    register old_head
+    ; Current face index (0..face_count-1) loaded from MESH_CUR_FACE_IDX for OT linking and half-mask storage
+    register face_idx
 
     ; --- 1. Project all vertices ($71:verts_offset -> $70:MESH_PROJ_VERTS & MESH_VERT_DEPTH) ---
     ; Execute inside 512B GSU instruction cache (474+ vertices + 256 OT bucket clears)
@@ -914,15 +1022,90 @@ endfunction
 ;   r0..r14
 ; ==============================================================================
 function gsu_mesh_render_pass
+    ; Active Frame Half (0 = Pass 0 X in [0..127], 1 = Pass 1 X in [128..VIEWPORT_W-1]) (ABI input, r1)
     register frame_half_in = r1
-    register ot_ptr, node_idx, cmp_val, tmp, half_mask_bit
-    register face_ptr, flags, v0_off, v1_off, v2_off, v3_off
-    register uv0, uv1, uv2, uv3
-    register proj_base, vert_ptr, min_x, max_x, min_y
-    register base_x, base_y, trap_ptr, trap_rem
-    register facedef_ptr, out_traps_ptr, u_mask, v_mask, uv_word, u0, v0
-    register hl_ptr, floor_cx, floor_cy, hl_color, half_span, cur_half
-    register slot_off, slot_ptr, ent_sx, ent_sy
+    ; Bank-$70 pointer into MESH_OT_HEADS, MESH_OT_NEXT, MESH_FACE_HALFMASK, and MESH_ENT_* tables
+    register ot_ptr
+    ; Current OT node ID (0..639 mesh face, 640..703 Cell Highlight, 704..711 entity Sprite Mask, $FFFF end)
+    register node_idx
+    ; Comparison constant/mask (MESH_OT_*, MESH_FACE_FLAG_*, Frame Half clip bounds, $00FF, MESH_OT_BUCKETS)
+    register cmp_val
+    ; Scratch intermediate for face_idx*20 stride, hl_idx*6 stride, and GSU_ISO_VIEWPORT_W clip bound
+    register tmp
+    ; Active Frame Half overlap test bit (1 for Pass 0, 2 for Pass 1) masked against MESH_FACE_HALFMASK
+    register half_mask_bit
+    ; Bank-$71 read pointer to the current 20-byte mesh_face_entry (faces_offset + face_idx*20)
+    register face_ptr
+    ; Face flags_color word ([9]=TEX, [8]=QUAD, [7:0]=flat palette slot)
+    register flags
+    ; Vertex 0 byte offset (idx*4) into MESH_PROJ_VERTS (Projected Vertex Cache)
+    register v0_off
+    ; Vertex 1 byte offset (idx*4) into MESH_PROJ_VERTS (Projected Vertex Cache)
+    register v1_off
+    ; Vertex 2 byte offset (idx*4) into MESH_PROJ_VERTS (Projected Vertex Cache)
+    register v2_off
+    ; Vertex 3 byte offset (idx*4) into MESH_PROJ_VERTS (unused for triangles)
+    register v3_off
+    ; Packed vertex 0 texel coordinates (v<<8 | u) in the 256x128 Bank-$71 hero Texture Atlas
+    register uv0
+    ; Packed vertex 1 texel coordinates (v<<8 | u) in the 256x128 Bank-$71 hero Texture Atlas
+    register uv1
+    ; Packed vertex 2 texel coordinates (v<<8 | u) in the 256x128 Bank-$71 hero Texture Atlas
+    register uv2
+    ; Packed vertex 3 texel coordinates (v<<8 | u) in the 256x128 Bank-$71 hero Texture Atlas
+    register uv3
+    ; Base address of Bank-$70 MESH_PROJ_VERTS (Projected Vertex Cache)
+    register proj_base
+    ; Pointer into MESH_PROJ_VERTS when unpacking vertex coords, then into MESH_TRI_PTS for flat-tri assembly
+    register vert_ptr
+    ; Minimum projected screen X across the face's vertices (Frame Half clip and base_x anchor)
+    register min_x
+    ; Maximum projected screen X across the face's vertices (Frame Half clip)
+    register max_x
+    ; Minimum projected screen Y across the face's vertices (clamped into base_y anchor)
+    register min_y
+    ; Clamped local anchor X (MESH_FACE_BASE_X) keeping relative vertex X overflow-free during compilation
+    register base_x
+    ; Clamped local anchor Y (MESH_FACE_BASE_Y, 0..159) for relative vertex Y and trapezoid stamping
+    register base_y
+    ; Pointer stepping through compiled flat_trap or cached_trap Scanline Trapezoids (MESH_TMP_* / MESH_HL_TRAPS)
+    register trap_ptr
+    ; Remaining Scanline Trapezoid count for the current flat triangle, textured face, or Cell Highlight
+    register trap_rem
+    ; Bank-$70 pointer populating MESH_TMP_FACEDEF (face_def) for compile_face_traps Mode 3
+    register facedef_ptr
+    ; Bank-$70 output buffer pointer (MESH_TMP_TEX_TRAPS) passed to compile_face_traps
+    register out_traps_ptr
+    ; Texel U extraction mask ($00FF, range 0..255) for the 256-wide hero Texture Atlas
+    register u_mask
+    ; Texel V extraction mask ($007F, range 0..127) for the 128-tall hero Texture Atlas
+    register v_mask
+    ; Current vertex packed UV word (v<<8 | u) being unpacked into relative Q8.8 du/dv offsets
+    register uv_word
+    ; Base vertex V0 integer U texel coordinate (0..255) subtracted from V1..V3 U values
+    register u0
+    ; Base vertex V0 integer V texel coordinate (0..127) subtracted from V1..V3 V values
+    register v0
+    ; Bank-$70 pointer to the active 6-byte MESH_HL_POOL[k] Cell Highlight entry (cx, cy, color)
+    register hl_ptr
+    ; Cell Highlight projected floor center screen X loaded from MESH_HL_POOL[k]
+    register floor_cx
+    ; Cell Highlight projected floor center screen Y loaded from MESH_HL_POOL[k]
+    register floor_cy
+    ; Cell Highlight BG1 palette color index passed to gsu_draw_highlight_trap
+    register hl_color
+    ; Horizontal half-span MESH_HL_HALF_SPAN_X used to reject off-half Cell Highlights before Q8.8 math
+    register half_span
+    ; Active Frame Half (MESH_CUR_FRAME_HALF) passed to gsu_draw_highlight_trap and gsu_punch_sprite_mask
+    register cur_half
+    ; Word-indexed byte offset (slot*2) into MESH_ENT_SLOT_PTR, MESH_ENT_SX, and MESH_ENT_SY
+    register slot_off
+    ; Pointer to the entity's gsu_entity_mask_slot descriptor passed to gsu_punch_sprite_mask
+    register slot_ptr
+    ; Projected top-left screen X of the entity Sprite Mask passed to gsu_punch_sprite_mask
+    register ent_sx
+    ; Projected top-left screen Y of the entity Sprite Mask passed to gsu_punch_sprite_mask
+    register ent_sy
 
     sm (MESH_CUR_FRAME_HALF), frame_half_in
     ibt r0, #0
@@ -1755,8 +1938,20 @@ endfunction
 ;   r0, r6, r7, r8, r9
 ; ==============================================================================
 function _gsu_mesh_project_pt
-    register vx = r3, vy = r4, vz = r5, mul_b = r6
-    register rz_q4, tmp, rx_q4
+    ; Input world X coordinate in signed Q10.6 fixed-point (ABI input, r3)
+    register vx = r3
+    ; Input world Y (elevation) coordinate in signed Q10.6 fixed-point (ABI input, r4)
+    register vy = r4
+    ; Input world Z coordinate in signed Q10.6 fixed-point (ABI input, r5)
+    register vz = r5
+    ; Multiplier operand for fmult, also reused for camera offsets and bucket clamp bounds (hardware-pinned r6)
+    register mul_b = r6
+    ; Yaw-rotated depth (vx*sin + vz*cos) in Q12.4 fixed-point used for sy and OT bucket calculation
+    register rz_q4
+    ; Scratch intermediate for vz*sin, projected ry_q4, and (7/8)*rz_q4 + 0.5*vy depth sum
+    register tmp
+    ; Yaw-rotated horizontal coordinate (vx*cos - vz*sin) in Q12.4 fixed-point used for sx
+    register rx_q4
 
     lm mul_b, (ISO_CAM + 2) ; sin_yaw (Q2.14)
     from vx
@@ -1855,14 +2050,78 @@ endfunction
 ;   r0..r14
 ; ==============================================================================
 function gsu_mesh_insert_descriptor_items desc_ptr
+    ; Pointer to Bank-$70 gsu_scene_descriptor (Scene Render Descriptor) (ABI input, r1)
     register desc_ptr = r1
-    register mul_b = r6, mul_lo = r4
-    register ptr, slot_ptr, cell_i, cell_j, cols, rows, y_q106, cmp_val
-    register origin_x, origin_z, half_step, cx_q106
-    register mask_w, mask_h, ent_sx, ent_sy, visible, slot_idx, slot_off
-    register ot_ptr, old_head, node_id
-    register hs_cos, hs_sin, hx_x, hx_y, hz_x, hz_y, abs_hx, abs_hz
-    register hl_code, hl_idx, tmp
+    ; Multiplier operand for lmult (cell_step_q106) and fmult (half-cell basis vectors) (hardware-pinned r6)
+    register mul_b = r6
+    ; Signed 16-bit low product from lmult for cell_i*step and cell_j*step (hardware-pinned r4)
+    register mul_lo = r4
+    ; General Bank-$70 pointer into gsu_scene_descriptor, MAP_BUF floor grid, MESH_ENT_*, MESH_TRI_PTS, and MESH_HL_POOL
+    register ptr
+    ; Pointer to the current 16-byte gsu_entity_mask_slot in desc->entities[]
+    register slot_ptr
+    ; Current Map Cell column index (0..cols-1) for entity or Cell Highlight projection
+    register cell_i
+    ; Current Map Cell row index (0..rows-1) for entity or Cell Highlight projection
+    register cell_j
+    ; Companion tactical floor grid width (MESH_INS_COLS) used for bounds checking and row-major stride
+    register cols
+    ; Companion tactical floor grid depth (MESH_INS_ROWS) used for entity row bounds checking
+    register rows
+    ; Signed Q10.6 floor Y elevation from MAP_BUF (SFX_MGRID_VOID_Y marks impassable/void cell)
+    register y_q106
+    ; Comparison constant/limit (GSU_SCENE_MAX_ENTITIES, SFX_MGRID_VOID_Y, 256, MESH_MAX_HIGHLIGHTS, grid bounds)
+    register cmp_val
+    ; Floor grid world X origin in Q10.6 (MESH_INS_OX) for cell (0, 0) corner
+    register origin_x
+    ; Floor grid world Z origin in Q10.6 (MESH_INS_OZ) for cell (0, 0) corner
+    register origin_z
+    ; Half of cell_step_q106 (MESH_INS_HALF_STEP) added to reach cell center and build highlight diamond basis
+    register half_step
+    ; Computed world X center of (cell_i, cell_j) in Q10.6 held across the cell_j*step lmult
+    register cx_q106
+    ; Entity Sprite Mask width in pixels (gsu_entity_mask_slot::mask_w, defaults to 16 when 0)
+    register mask_w
+    ; Entity Sprite Mask height in pixels (gsu_entity_mask_slot::mask_h, defaults to 24 when 0)
+    register mask_h
+    ; Computed projected top-left screen X of the entity Sprite Mask (signed 16-bit)
+    register ent_sx
+    ; Computed projected top-left screen Y of the entity Sprite Mask (signed 16-bit)
+    register ent_sy
+    ; Viewport visibility flag (0 = culled, 1 = visible) written to desc->entity_out[slot].visible
+    register visible
+    ; Current entity slot index (0..7) loaded from MESH_INS_IDX
+    register slot_idx
+    ; Byte offset into desc->entity_out[] (slot*8), then into MESH_ENT_* arrays (slot*2)
+    register slot_off
+    ; Bank-$70 pointer into MESH_OT_HEADS[bucket] and MESH_OT_NEXT[node_id] for OT prepend
+    register ot_ptr
+    ; Previous head node index at MESH_OT_HEADS[bucket] chained into MESH_OT_NEXT[node_id]
+    register old_head
+    ; Tagged OT node ID (MESH_OT_ENT_BASE + slot for entities, MESH_OT_HL_BASE + hl_idx for highlights)
+    register node_id
+    ; Intermediate fmult(half_step, cos_yaw) in Q12.4 for Cell Highlight diamond half-vectors
+    register hs_cos
+    ; Intermediate fmult(half_step, sin_yaw) in Q12.4 for Cell Highlight diamond half-vectors
+    register hs_sin
+    ; Projected screen-space X component of the +X half-cell basis vector for the highlight diamond
+    register hx_x
+    ; Projected screen-space Y component of the +X half-cell basis vector for the highlight diamond
+    register hx_y
+    ; Projected screen-space X component of the +Z half-cell basis vector for the highlight diamond
+    register hz_x
+    ; Projected screen-space Y component of the +Z half-cell basis vector for the highlight diamond
+    register hz_y
+    ; Absolute value |hx_x| summed with abs_hz to compute MESH_HL_HALF_SPAN_X
+    register abs_hx
+    ; Absolute value |hz_x| summed with abs_hx to compute MESH_HL_HALF_SPAN_X
+    register abs_hz
+    ; Per-cell tactical highlight code (0..3: none, move, attack, cursor) from desc->cell_highlights[]
+    register hl_code
+    ; Compiled highlight trap count (Tri1 offset), then active highlight pool index (MESH_HL_COUNT, 0..63)
+    register hl_idx
+    ; Scratch intermediate for count*12 (flat_trap stride) and hl_idx*6 (MESH_HL_POOL stride)
+    register tmp
 
     sm (MESH_ACTIVE_DESC_PTR), desc_ptr
 
@@ -2581,8 +2840,20 @@ endfunction
 ;   r0..r14
 ; ==============================================================================
 function gsu_mesh_render_from_descriptor desc_ptr, frame_half
-    register desc_ptr = r1, frame_half = r2
-    register ptr, cam_yaw, cam_cx, cam_cy, cam_ptr
+    ; Pointer to Bank-$70 gsu_scene_descriptor (Scene Render Descriptor) (ABI input, r1)
+    register desc_ptr = r1
+    ; Active Frame Half (0 = Pass 0 build + left half, 1 = Pass 1 right half) (ABI input, r2)
+    register frame_half = r2
+    ; Bank-$70 pointer reading gsu_scene_descriptor camera header, writing ISO_CAM + 6, and reloading MESH_ACTIVE_DESC_PTR
+    register ptr
+    ; Isometric Camera yaw angle index (1..120) loaded from desc->cam_yaw
+    register cam_yaw
+    ; Isometric Camera screen X focal center (96 or 128) loaded from desc->cam_center_x
+    register cam_cx
+    ; Isometric Camera screen Y focal center (default 80) loaded from desc->cam_center_y
+    register cam_cy
+    ; Pointer to Bank-$70 ISO_CAM struct passed to iso_camera_set_yaw
+    register cam_ptr
 
     ibt r0, #$04
     romb
