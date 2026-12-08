@@ -11,6 +11,7 @@ Workspace-wide FX3 rules and MCP routing live in [`../../../AGENTS.md`](../../..
 - **Cartridge & 4 MB Mode `$30` Linker Layout**: [`libSFX.cfg`](libSFX.cfg) and [`Map.cfg`](Map.cfg) (exact `4,194,304` B; never alias `$80–$BF` and `$40–$5F` as separate `MEMORY` blocks).
 - **Generated Asset Manifest & PPU Driver Symbols**: `gen/cb_assets.i` (emitted by [`tools/extract_assets.py`](tools/extract_assets.py)) and [`src/cpu/ppu/cb_ppu_defs.i`](src/cpu/ppu/cb_ppu_defs.i).
 - **EXRAM `$7F` HDMA Mirror & H/V-IRQ Architecture**: [`../../docs/adr/0007-cannonball-exram-hdma-and-hv-irq.md`](../../docs/adr/0007-cannonball-exram-hdma-and-hv-irq.md).
+- **CPU ↔ GSU Sub-Contracts (`road_reserved`, `$70:B200`/`$70:C000`, CH4 seam)**: [`docs/gsu-contracts.md`](docs/gsu-contracts.md).
 
 ---
 
@@ -45,5 +46,5 @@ Use `cb_lmult` from `include/cb_abi.i` for fixed-point multiplication instead of
   - Clean-room CI synthetic: `make clean all FALLBACK_SYNTHETIC=1 SFX_OPT_FLAGS="--Werror --stats"`
 - **Invariant Lint**: `python3 tools/check_invariants.py` (runs in `pre-commit` and CI; enforces `.include` allowlist, `RW_forced` on interrupts, and zero tracked `gen/`/`.pcm`/`.msu`/`.sfc` files).
 - **MCP Bridge (when `call_mcp_tool` is absent, e.g. `/swarm` workers)**: Run `../../../tools/mcp-cli.py <lsp|mesen|studio> <tool> '<json>'` instead of grepping `.s`/`.i`/`.cpu.sym` or invoking Mesen directly.
-- **Headless Telemetry & Edge Audit**: `./tools/run_telemetry.sh --frames 340 --png-frame 60 [--png-out /path/out.png]` (auto-reads `CannonBall.cpu.sym`, checks 1:1:1 V-IRQ/NMI lockstep, `late == 0`, and `256×239` overscan edges).
+- **Headless Telemetry & Budget Gate**: `./tools/run_telemetry.sh --frames 340 --profile-stages --assert-budget [--png-frame 60 --png-out /path/out.png]` (auto-reads `CannonBall.cpu.sym`, profiles `ENG`/`GSU`/`OAM`/`DMA6` ms, and enforces `late == 0`, `<16.64 ms`, and clean overscan edges).
 - **GSU Unit Tests**: Place synthetic-fixture tests in `../tests/cb_*/` so `run_sfx_test` and `pre-commit` discover them automatically.

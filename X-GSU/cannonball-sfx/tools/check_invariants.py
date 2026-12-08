@@ -5,6 +5,7 @@ Enforces mechanical project contracts so reviewers and CI catch violations autom
   1. Allowed shared X-GSU .include whitelist (blocks sibling gsu_iso/gsu_mesh/gsu_vector/oam_manager).
   2. RW_forced at NMI/IRQ callback entry whenever SFX_AUTO_READOUT_FIRST = YES.
   3. Clean-room git policy (zero tracked or staged files under gen/ or *.pcm/*.msu/*.sfc).
+  4. 65816 RW/RW_assume accumulator/index width-drift consistency across linear fallthroughs.
 
 Usage:
   python3 snes-sfx-demo/X-GSU/cannonball-sfx/tools/check_invariants.py [--project <dir>] [--staged]
@@ -199,6 +200,136 @@ def check_clean_room_git(project_dir: Path, staged_only: bool) -> list[str]:
     return errors
 
 
+def _parse_rw_mode(token: str) -> tuple[int | None, int | None]:
+    t = token.strip().lower()
+    if t.startswith("set:"):
+        t = t[4:]
+    a_w = 8 if "a8" in t else (16 if "a16" in t else None)
+    i_w = 8 if "i8" in t else (16 if "i16" in t else None)
+    return a_w, i_w
+
+
+RW_OP_RE = re.compile(
+    r"^\s*(RW_forced|RW_assume|RW_push|RW_pull|RW)\b(?:\s+([A-Za-z0-9_:]+))?",
+    re.IGNORECASE,
+)
+SEP_REP_RE = re.compile(r"^\s*(sep|rep)\s+#\$([0-9A-Fa-f]+)\b", re.IGNORECASE)
+TERM_OP_RE = re.compile(r"^\s*(rts|rtl|rti|bra|brl|jmp|jml)\b", re.IGNORECASE)
+GLOBAL_LABEL_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:")
+LOCAL_LABEL_RE = re.compile(r"^\s*(@[A-Za-z0-9_]+)\s*:")
+
+
+def check_rw_width_drift(project_dir: Path, asm_files: list[Path]) -> list[str]:
+    """Catch linear fallthrough RW_assume mismatches vs active 65816 M/X width state."""
+    errors: list[str] = []
+    for path in asm_files:
+        if path.suffix.lower() != ".s":
+            continue
+        rel = path.relative_to(project_dir)
+        a_w: int | None = None
+        i_w: int | None = None
+        stack: list[tuple[int | None, int | None]] = []
+        fallthrough = False
+
+        for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            code = strip_comment(raw).strip()
+            if not code:
+                continue
+
+            # Global routine labels start a fresh entry boundary
+            if GLOBAL_LABEL_RE.match(code):
+                a_w = None
+                i_w = None
+                stack.clear()
+                fallthrough = False
+                after = code.split(":", 1)[1].strip()
+                if not after:
+                    continue
+                code = after
+            elif LOCAL_LABEL_RE.match(code):
+                # Local branch targets may be reached from a branch OR linear fallthrough
+                after = code.split(":", 1)[1].strip()
+                if not after:
+                    continue
+                code = after
+
+            if m := RW_OP_RE.match(code):
+                op = m.group(1).lower()
+                arg = m.group(2) or ""
+                if op == "rw_push":
+                    stack.append((a_w, i_w))
+                    na, ni = _parse_rw_mode(arg)
+                    if na is not None:
+                        a_w = na
+                    if ni is not None:
+                        i_w = ni
+                    fallthrough = True
+                elif op == "rw_pull":
+                    if stack:
+                        a_w, i_w = stack.pop()
+                    else:
+                        a_w, i_w = None, None
+                    fallthrough = True
+                elif op in ("rw", "rw_forced"):
+                    na, ni = _parse_rw_mode(arg)
+                    if na is not None:
+                        a_w = na
+                    if ni is not None:
+                        i_w = ni
+                    fallthrough = True
+                elif op == "rw_assume":
+                    na, ni = _parse_rw_mode(arg)
+                    if fallthrough:
+                        if na is not None and a_w is not None and na != a_w:
+                            errors.append(
+                                f"[rw-width-drift] {rel}:{lineno}: RW_assume a{na} reached via linear fallthrough in a{a_w} mode"
+                            )
+                        if ni is not None and i_w is not None and ni != i_w:
+                            errors.append(
+                                f"[rw-width-drift] {rel}:{lineno}: RW_assume i{ni} reached via linear fallthrough in i{i_w} mode"
+                            )
+                    if na is not None:
+                        a_w = na
+                    if ni is not None:
+                        i_w = ni
+                    fallthrough = True
+                continue
+
+            if m := SEP_REP_RE.match(code):
+                is_sep = m.group(1).lower() == "sep"
+                mask = int(m.group(2), 16)
+                if mask & 0x20:
+                    a_w = 8 if is_sep else 16
+                if mask & 0x10:
+                    i_w = 8 if is_sep else 16
+                fallthrough = True
+                continue
+
+            if re.match(r"^\s*php\b", code, re.IGNORECASE):
+                stack.append((a_w, i_w))
+                fallthrough = True
+                continue
+
+            if re.match(r"^\s*plp\b", code, re.IGNORECASE):
+                if stack:
+                    a_w, i_w = stack.pop()
+                else:
+                    a_w, i_w = None, None
+                fallthrough = True
+                continue
+
+            if TERM_OP_RE.match(code):
+                a_w = None
+                i_w = None
+                fallthrough = False
+                continue
+
+            if not code.startswith("."):
+                fallthrough = True
+
+    return errors
+
+
 def main(argv: list[str]) -> int:
     default_project = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description="Validate cannonball-sfx mechanical invariants.")
@@ -224,6 +355,7 @@ def main(argv: list[str]) -> int:
     errors: list[str] = []
     errors.extend(check_includes(project_dir, asm_files))
     errors.extend(check_interrupt_rw_forced(project_dir, asm_files))
+    errors.extend(check_rw_width_drift(project_dir, asm_files))
     errors.extend(check_clean_room_git(project_dir, staged_only=False))
     if args.staged:
         errors.extend(check_clean_room_git(project_dir, staged_only=True))

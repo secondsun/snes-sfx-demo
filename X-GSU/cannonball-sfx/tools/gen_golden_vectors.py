@@ -480,6 +480,19 @@ def export_golden_vectors(
             r0_cx = 128 - (r0_h[y_bg2 * 2] >> 1)
             r1_cx = 128 - (r1_h[y_bg2 * 2] >> 1)
             wh0, wh1 = compute_ch4_merge_window(sc["road_ctrl"], w_bak, r0_cx, r1_cx, half_w)
+            # PPU self-consistency invariants (guards against Swarm 1 BUG 1/2 regressions)
+            assert 0 <= y_bg2 * 2 <= 446, f"{sc['name']}: y_bg2*2={y_bg2*2} exceeds valid curve range [0..446]"
+            if not synthetic:
+                assert rx[y_bg2 * 2] != 0x3210, f"{sc['name']}: scanline {sy} hit $3210 sentinel at idx {y_bg2*2}"
+            if sc["road_ctrl"] in (3, 4, 5, 6) and 0 < w_bak <= 0xF0:
+                if y_bg2 > 0 and sc["road_ctrl"] in (3, 4):
+                    assert r0_cx <= r1_cx, (
+                        f"{sc['name']} sy={sy}: inverted Road 0/1 polarity (r0_cx={r0_cx} > r1_cx={r1_cx})"
+                    )
+                if wh1 != 0:
+                    assert 0 <= wh0 < 255 and wh1 == 255, (
+                        f"{sc['name']} sy={sy}: invalid CH4 merge window ({wh0}, {wh1}); expected WH1=255"
+                    )
             ch4_samples.append({"scanline": sy, "road_row": row_idx, "wh0": wh0, "wh1": wh1})
 
         oroad_cases.append({

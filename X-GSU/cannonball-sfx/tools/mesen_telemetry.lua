@@ -16,11 +16,14 @@
 --     tools/mesen_telemetry.lua CannonBall.sfc
 -- ==============================================================================
 
-local SYM_FILE   = os.getenv("CB_SYM_FILE") or "CannonBall.cpu.sym"
-local MAX_FRAMES = tonumber(os.getenv("CB_FRAMES") or "340") or 340
-local PNG_FRAME  = tonumber(os.getenv("CB_PNG_FRAME") or "60") or 60
-local PNG_OUT    = os.getenv("CB_PNG_OUT")
-local EXPECT_MSU = tonumber(os.getenv("CB_EXPECT_MSU") or "1") or 1
+local SYM_FILE       = os.getenv("CB_SYM_FILE") or "CannonBall.cpu.sym"
+local MAX_FRAMES     = tonumber(os.getenv("CB_FRAMES") or "340") or 340
+local PNG_FRAME      = tonumber(os.getenv("CB_PNG_FRAME") or "60") or 60
+local PNG_OUT        = os.getenv("CB_PNG_OUT")
+local EXPECT_MSU     = tonumber(os.getenv("CB_EXPECT_MSU") or "1") or 1
+local PROFILE_STAGES = (tonumber(os.getenv("CB_PROFILE_STAGES") or "0") or 0) ~= 0
+local ASSERT_BUDGET  = (tonumber(os.getenv("CB_ASSERT_BUDGET") or "0") or 0) ~= 0
+if ASSERT_BUDGET then PROFILE_STAGES = true end
 
 local function load_symbols(path)
     local syms = {}
@@ -69,6 +72,77 @@ local seen_poses = {}
 local seen_fbufs = {}
 local seen_bg1bufs = {}
 local edge_report = nil
+
+-- Optional per-stage 60 Hz timing profiler (CB_PROFILE_STAGES=1)
+local MASTER_CLK_HZ = 21477272.0
+local stage_order = { "eng", "gsu", "oam", "mirror" }
+local stage_syms = {
+    eng    = "cb_engine_step_60hz",
+    gsu    = "cb_launch_gsu_frame",
+    oam    = "cb_latch_ferrari_oam",
+    mirror = "cb_hdma_mirror_sram_to_wram",
+}
+local st_stats = {}
+for _, k in ipairs(stage_order) do
+    st_stats[k] = { count = 0, sum_mc = 0, max_mc = 0 }
+end
+local frame_main_sum_mc = 0
+local frame_main_max_mc = 0
+local frame_main_count  = 0
+local cur_frame_mc      = 0
+local active_stage      = nil
+local active_start_mc   = 0
+local active_ret_pc     = nil
+local main_ticks_after_warmup = 0
+local fc_at_warmup = nil
+
+local function get_mc()
+    local st = emu.getState()
+    return st["snes.masterClock"] or st["masterClock"] or 0
+end
+
+local function close_active_stage(now_mc)
+    if not active_stage then return end
+    local dt = now_mc - active_start_mc
+    if dt >= 0 and dt < 1000000 then
+        local rec = st_stats[active_stage]
+        rec.count  = rec.count + 1
+        rec.sum_mc = rec.sum_mc + dt
+        if dt > rec.max_mc then rec.max_mc = dt end
+        cur_frame_mc = cur_frame_mc + dt
+    end
+    active_stage = nil
+    active_ret_pc = nil
+end
+
+if PROFILE_STAGES then
+    for _, key in ipairs(stage_order) do
+        local addr = SYMS[stage_syms[key]]
+        if addr then
+            emu.addMemoryCallback(function()
+                if frame <= 20 then return end
+                local now_mc = get_mc()
+                close_active_stage(now_mc)
+                active_stage = key
+                active_start_mc = now_mc
+            end, emu.callbackType.exec, addr, addr, emu.cpuType.snes, emu.memType.snesMemory)
+        end
+    end
+    local submit_addr = SYMS["cb_ppu_submit_bg1_frame"]
+    if submit_addr then
+        emu.addMemoryCallback(function()
+            if frame <= 20 then return end
+            close_active_stage(get_mc())
+            if cur_frame_mc > 0 then
+                frame_main_count  = frame_main_count + 1
+                frame_main_sum_mc = frame_main_sum_mc + cur_frame_mc
+                if cur_frame_mc > frame_main_max_mc then frame_main_max_mc = cur_frame_mc end
+                cur_frame_mc = 0
+            end
+            main_ticks_after_warmup = main_ticks_after_warmup + 1
+        end, emu.callbackType.exec, submit_addr, submit_addr, emu.cpuType.snes, emu.memType.snesMemory)
+    end
+end
 
 local function audit_screen_edges()
     local buf = emu.getScreenBuffer()
@@ -143,6 +217,7 @@ emu.addEventCallback(function()
     frame = frame + 1
 
     local fc_now = read_u16("cb_frame_counter") or 0
+    if frame == 20 then fc_at_warmup = fc_now end
     local msu_now = read_u8("cb_msu_detected") or 0
     if frame > 20 and msu_now == 1 and fc_now > 0 and fc_now <= frame then
         local dma_end = read_u16("cb_dma_end_scanline")
@@ -201,6 +276,44 @@ emu.addEventCallback(function()
         end
 
         local ok = true
+        if PROFILE_STAGES then
+            local measured_frames = math.max(1, frame - 20)
+            local lockstep_fps = ((fc - (fc_at_warmup or 0)) / measured_frames) * 60.0
+            local bg1_fps = (main_ticks_after_warmup / measured_frames) * 60.0
+            local function avg_ms(k)
+                local r = st_stats[k]
+                if r.count == 0 then return 0.0 end
+                return (r.sum_mc / r.count) * 1000.0 / MASTER_CLK_HZ
+            end
+            local function max_ms(k)
+                return st_stats[k].max_mc * 1000.0 / MASTER_CLK_HZ
+            end
+            local main_avg = (frame_main_count > 0) and ((frame_main_sum_mc / frame_main_count) * 1000.0 / MASTER_CLK_HZ) or 0.0
+            local main_max = frame_main_max_mc * 1000.0 / MASTER_CLK_HZ
+            print(string.format(
+                "[telemetry] stages: main=%.2fms(max=%.2fms) eng=%.2fms gsu=%.2fms(max=%.2fms) oam=%.2fms mirror=%.2fms lockstep_fps=%.1f bg1_fps=%.1f",
+                main_avg, main_max, avg_ms("eng"), avg_ms("gsu"), max_ms("gsu"), avg_ms("oam"), avg_ms("mirror"), lockstep_fps, bg1_fps
+            ))
+            if ASSERT_BUDGET then
+                if late_frames > 0 then
+                    print(string.format("[telemetry] BUDGET FAIL: late_frames=%d (>0)", late_frames))
+                    ok = false
+                end
+                if main_max >= 16.64 then
+                    print(string.format("[telemetry] BUDGET FAIL: main_max=%.2fms (>=16.64ms)", main_max))
+                    ok = false
+                end
+                if max_ms("gsu") >= 12.0 then
+                    print(string.format("[telemetry] BUDGET FAIL: gsu_max=%.2fms (>=12.0ms)", max_ms("gsu")))
+                    ok = false
+                end
+                if lockstep_fps < 59.5 then
+                    print(string.format("[telemetry] BUDGET FAIL: lockstep_fps=%.1f (<59.5)", lockstep_fps))
+                    ok = false
+                end
+            end
+        end
+
         if EXPECT_MSU == 1 then
             if msu ~= 1 then ok = false end
             if late_frames > 0 then ok = false end

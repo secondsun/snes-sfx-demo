@@ -13,6 +13,8 @@ else
 libsfx_dir     ?= ../../../libSFX
 endif
 
+headers        := $(wildcard *.i) $(wildcard ../../cannonball-sfx/src/gsu/cb_sprite_*.i) ../../cannonball-sfx/include/cb_abi.i
+
 include $(libsfx_dir)/libSFX.make
 
 asflags        += -I ../../ -I ../../cannonball-sfx/include

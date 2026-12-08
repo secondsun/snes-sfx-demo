@@ -2,7 +2,7 @@
 # Run standardized headless Mesen CE telemetry & edge audit on CannonBall.sfc.
 #
 # Usage:
-#   ./tools/run_telemetry.sh [--frames N] [--png-frame F] [--png-out PATH] [--expect-msu 0|1] [--timeout S] [project_dir]
+#   ./tools/run_telemetry.sh [--frames N] [--png-frame F] [--png-out PATH] [--expect-msu 0|1] [--profile-stages] [--assert-budget] [--timeout S] [project_dir]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,15 +13,19 @@ FRAMES=340
 PNG_FRAME=60
 PNG_OUT=""
 EXPECT_MSU=1
+PROFILE_STAGES=0
+ASSERT_BUDGET=0
 TIMEOUT=15
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --frames)     FRAMES="$2"; shift 2 ;;
-    --png-frame)  PNG_FRAME="$2"; shift 2 ;;
-    --png-out)    PNG_OUT="$2"; shift 2 ;;
-    --expect-msu) EXPECT_MSU="$2"; shift 2 ;;
-    --timeout)    TIMEOUT="$2"; shift 2 ;;
+    --frames)         FRAMES="$2"; shift 2 ;;
+    --png-frame)      PNG_FRAME="$2"; shift 2 ;;
+    --png-out)        PNG_OUT="$2"; shift 2 ;;
+    --expect-msu)     EXPECT_MSU="$2"; shift 2 ;;
+    --profile-stages) PROFILE_STAGES=1; shift ;;
+    --assert-budget)  ASSERT_BUDGET=1; PROFILE_STAGES=1; shift ;;
+    --timeout)        TIMEOUT="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,6p' "$0"
       exit 0
@@ -71,4 +75,6 @@ CB_FRAMES="${FRAMES}" \
 CB_PNG_FRAME="${PNG_FRAME}" \
 CB_PNG_OUT="${PNG_OUT}" \
 CB_EXPECT_MSU="${EXPECT_MSU}" \
+CB_PROFILE_STAGES="${PROFILE_STAGES}" \
+CB_ASSERT_BUDGET="${ASSERT_BUDGET}" \
   "${MESEN_BIN}" --testrunner --timeout="${TIMEOUT}" "${LUA}" "${ROM}"

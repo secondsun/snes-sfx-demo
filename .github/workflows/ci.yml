@@ -75,6 +75,10 @@ jobs:
           python3 X-GSU/cannonball-sfx/tools/check_invariants.py
           make -C X-GSU/cannonball-sfx clean all FALLBACK_SYNTHETIC=1 SFX_OPT_FLAGS="--Werror --stats"
 
-      - name: Build R10 Spill Hardware Unit Test ROM
+      - name: Build SuperFX Unit Test ROMs
         working-directory: snes-sfx-demo
-        run: make -C X-GSU/tests/test_spill_alloc clean all
+        run: |
+          make -C X-GSU/tests/test_spill_alloc clean all
+          make -C X-GSU/tests/cb_road_proj clean all
+          make -C X-GSU/tests/cb_sprite_ot clean all
+          make -C X-GSU/tests/cb_sprite_blit clean all
