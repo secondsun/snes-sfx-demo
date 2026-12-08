@@ -1,9 +1,9 @@
 ; ==============================================================================
-; SuperFX.sgs — SuperFX 3 (FX3) Entry Point & Phase 0 2x1 Mosaic Test Grid
+; SuperFX.sgs — SuperFX 3 (FX3) Entry Point & Pure Renderer Dispatch
 ;
 ; Runs from ROM Bank $03 (GSUCODE, $03:8000) under sfx-optimizer --Werror.
-; Uses ONLY allowed shared X-GSU headers (common/{stack,function,control,util}.i)
-; and standalone MERGE-free cb_lmult from include/cb_abi.i.
+; Uses ONLY allowed shared X-GSU headers (common/{stack,function,control,util}.i,
+; gsu_maths/gsu_recip.i) and standalone MERGE-free cb_lmult from include/cb_abi.i.
 ; ==============================================================================
 
 .include "libSFX.i"
@@ -24,8 +24,14 @@ gsu_stack_ram:
 .include "../common/control.i"
 .include "../common/util.i"
 
+; Swarm 2 Pure Renderer Kernels (Bank $03 GSUCODE + ROM3 recip LUT)
+.include "src/gsu/cb_road_proj.i"
+.include "src/gsu/cb_sprite_ot.i"
+.include "src/gsu/cb_sprite_mask.i"
+.include "src/gsu/cb_sprite_blit.i"
+
 ; ==============================================================================
-; GSUCODE (Bank $03): Entry Point & Phase 0 Diagnostic Kernel
+; GSUCODE (Bank $03): Entry Point & Command Dispatch
 ; ==============================================================================
 .segment "GSUCODE"
 
@@ -42,12 +48,50 @@ cb_gsu_entry:
 
         ; Dispatch on CannonballSceneDesc::cmd at $70:0200
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::cmd)
-        ibt     r1, #CB_CMD_TEST_GRID
+
+        ibt     r1, #CB_CMD_RENDER_FRAME
         cmp     r1
-        bne     @gsu_halt
+        beq     @cmd_render_frame
         nop
 
+        ibt     r1, #CB_CMD_TEST_GRID
+        cmp     r1
+        beq     @cmd_test_grid
+        nop
+
+        ibt     r1, #CB_CMD_CLEAR_FB
+        cmp     r1
+        beq     @cmd_clear_fb
+        nop
+
+        bra     @gsu_halt
+        nop
+
+@cmd_render_frame:
+        ; 1. ORoad scanline projector -> CH1..CH4 HDMA + clip_y[192] + road_screen_cx[192]
+        lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
+        and     #CB_FLAG_DRAW_ROAD
+        beq     @chk_sprite_pass
+        nop
+        call    cb_road_render_frame
+
+@chk_sprite_pass:
+        ; 2. Sprite frame pipeline (clear + Z-OT + Far + Ferrari mask + Near + dirty mask)
+        lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
+        and     #(CB_FLAG_DRAW_SPRITES | CB_FLAG_PUNCH_MASK | CB_FLAG_CLEAR_FB)
+        beq     @gsu_halt
+        nop
+        call    cb_sprite_render_frame
+        bra     @gsu_halt
+        nop
+
+@cmd_test_grid:
         call    cb_render_test_grid
+        bra     @gsu_halt
+        nop
+
+@cmd_clear_fb:
+        call    cb_sprite_clear_fb
 
 @gsu_halt:
         ; Flush dual 8-pixel plot caches and settle asynchronous RAM write pipeline
