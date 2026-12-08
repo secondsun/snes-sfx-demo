@@ -1,0 +1,44 @@
+; ==============================================================================
+; Test.sgs — Bank-$03 ROM FX3 Test Entry Point for cb_road_render_frame
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+cb_gsu_zp:
+        .res CB_SRAM_STACK_OFF          ; $70:0000..$70:007F (128 B lms/sms scratch)
+gsu_stack_ram:
+        .export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF (384 B stack)
+
+.include "cb_road_proj.i"
+
+.segment "GSUCODE"
+
+cb_test_gsu_entry:
+.export cb_test_gsu_entry
+        init_stack
+
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        call    cb_road_render_frame
+
+        ; Flush dual 8-pixel plot caches and settle asynchronous RAM write pipeline
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        stop
+        nop
