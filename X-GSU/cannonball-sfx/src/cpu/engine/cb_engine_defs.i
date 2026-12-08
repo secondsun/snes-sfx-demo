@@ -38,8 +38,11 @@ CB_BD_SKY_LOWER_MID     = 12
 
 ; PPU driver symbols invoked by engine modules
 .global cb_backdrop_cur
-.global cb_pal_tick_crossfade
+.global cb_pal_load_stage_immediate, cb_pal_start_crossfade, cb_pal_tick_crossfade
+.global cb_ppu_load_stage_skybox
+.global cb_stage_sky_tiles_tbl, cb_stage_sky_map_tbl
 .global cb_oam_build_hud_gauges
+.globalzp cb_dma_state
 .else
 .ifndef CB_ASSETS_SYNTHETIC
 CB_ASSETS_SYNTHETIC     = 0
@@ -150,6 +153,23 @@ CB_SCEN_FL_COLLIDABLE   = $04           ; Roadside bump collision enabled
 .global cb_stage1_hill_table
 .global cb_stage1_scenery_script, cb_stage1_scenery_script_end
 .global cb_stage1_scenery_count
+
+; --- cb_stages_table.s (15-Stage Progression, Branching & Dynamic Skybox) ---
+CB_STAGE_TOTAL          = 15            ; Stages 0..14 (OutRun Rev B pyramid)
+CB_STAGE_GOAL_START     = 10            ; Stages 10..14 -> Goal Endings E..A (0..4)
+CB_STAGE_EVENT_NONE     = 0
+CB_STAGE_EVENT_CHECKPT  = 1
+CB_STAGE_EVENT_GOAL     = 2
+
+.global cb_eng_stage_lookup, cb_eng_stage_level, cb_eng_stage_col
+.global cb_eng_route_bits, cb_eng_goal_reached, cb_eng_goal_id
+.global cb_eng_fork_choice, cb_stage_event
+.global cb_eng_spline_addr, cb_eng_spline_bank
+.global cb_eng_curve_addr, cb_eng_hill_addr
+.global cb_sky_swap_state, cb_sky_swap_vofs
+.global cb_stages_init, cb_stage_load, cb_stage_fork_check
+.global cb_stage_is_goal, cb_stage_get_info, cb_stage_poll_event
+.global cb_stage_sky_tick
 
 ; --- cb_oinitengine.s (ZP hot state + LORAM state + ROM2 code) ---
 .globalzp cb_eng_horizon_y, cb_eng_road_span, cb_eng_crest_top

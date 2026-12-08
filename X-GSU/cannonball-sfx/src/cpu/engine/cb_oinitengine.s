@@ -198,6 +198,7 @@ cb_engine_init:
         sta     a:cb_eng_rng
 
         RW a8
+        jsl     cb_stages_init
         jsl     cb_oferrari_init
         jsl     cb_otraffic_init
         jsl     cb_olevelobjs_init
@@ -281,9 +282,15 @@ _cb_read_gsu_road_feedback:
 ; ------------------------------------------------------------------------------
 _cb_sample_stage1_profile:
         RW_assume a8i16
-        ; 1) Curve rate: cb_stage1_curve_rate[seg] (signed byte -> signed word)
-        ldx     a:cb_eng_road_seg
-        lda     f:cb_stage1_curve_rate,x
+        ; 1) Curve rate: active stage curve_rate[seg] via 24-bit [ZPAD],y
+        RW a16
+        lda     a:cb_eng_curve_addr
+        sta     z:ZPAD+0
+        RW a8
+        lda     a:cb_eng_spline_bank
+        sta     z:ZPAD+2
+        ldy     a:cb_eng_road_seg
+        lda     [ZPAD],y
         RW a16
         and     #$00FF
         bit     #$0080
@@ -292,7 +299,9 @@ _cb_sample_stage1_profile:
 @cr_pos:
         sta     a:cb_eng_cur_curve
 
-        ; 2) Hill bin: index = (seg >> 3) * 20 = (bin * 16) + (bin * 4)
+        ; 2) Hill bin: active stage hill_table[(seg >> 3) * 20] via 24-bit [ZPAD],y
+        lda     a:cb_eng_hill_addr
+        sta     z:ZPAD+0
         lda     a:cb_eng_road_seg
         lsr     a
         lsr     a
@@ -305,27 +314,45 @@ _cb_sample_stage1_profile:
         asl     a                               ; bin * 16
         clc
         adc     a:cb_eng_tmp                    ; bin * 20
-        tax
+        tay
 
-        lda     f:cb_stage1_hill_table+0,x
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_hbase
-        lda     f:cb_stage1_hill_table+2,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_hstart
-        lda     f:cb_stage1_hill_table+4,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_hend
-        lda     f:cb_stage1_hill_table+6,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+0
-        lda     f:cb_stage1_hill_table+8,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+2
-        lda     f:cb_stage1_hill_table+10,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+4
-        lda     f:cb_stage1_hill_table+12,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+6
-        lda     f:cb_stage1_hill_table+14,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+8
-        lda     f:cb_stage1_hill_table+16,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_hill_deltas+10
-        lda     f:cb_stage1_hill_table+18,x
+        iny
+        iny
+        lda     [ZPAD],y
         sta     a:cb_eng_incline
 
         ; 3) Stage 1 road_ctrl & road_width progression:
@@ -382,6 +409,17 @@ _cb_sample_stage1_profile:
         brl     @prof_done
 
 @chk_fork_ramp:
+        ; On Level 4 Goal stages (10..14), widen into a 6-lane Finish Boulevard!
+        lda     a:cb_eng_stage_level
+        cmp     #4
+        bcc     @not_goal_fin
+        lda     #CB_ROAD_BOTH_P0
+        sta     a:cb_eng_road_ctrl
+        lda     #$00D4
+        sta     a:cb_eng_road_width
+        brl     @prof_done
+@not_goal_fin:
+        lda     a:cb_eng_road_seg
         cmp     #410
         bcs     @chk_split_wide
         ; Ramp $00 -> $F5 crossing $F0 cleanly (CH4 turns off smoothly past $F0!)
@@ -475,25 +513,33 @@ _cb_advance_course_progress:
         cmp     #CB_STAGE1_PLAY_SEGS
         bcc     @store_seg
 
-        ; --- Stage 1 Checkpoint / Lap Loop! ---
-        sec
-        sbc     #CB_STAGE1_PLAY_SEGS
-        sta     a:cb_eng_road_seg
-        inc     a:cb_eng_lap
-
-        ; Checkpoint Time Extension (+40s, capped at 99s) & +10,000 bonus score
-        lda     a:cb_eng_timer_sec
-        clc
-        adc     #40
-        cmp     #100
-        bcc     @t_ext_ok
-        lda     #99
-@t_ext_ok:
-        sta     a:cb_eng_timer_sec
-        lda     #10000
-        jsl     cb_engine_add_score
+        ; --- Stage Checkpoint Fork / Goal Ending Transition! ---
         RW a8
-        jsl     cb_olevelobjs_reset_lap
+        lda     #$00                            ; 0 = auto-detect Left/Right from cb_car_x
+        jsl     cb_stage_fork_check
+        bcc     @fork_next_stage
+
+        ; Level 4 Goal Ending reached!
+        ; In headless/attract auto-cruise mode, loop smoothly back to Stage 0
+        lda     a:cb_ferrari_manual
+        bne     @goal_hold_manual
+        lda     #$00                            ; Stage 0 (Coconut Beach)
+        ldx     #$0000                          ; Live smooth crossfade + skybox swap
+        jsl     cb_stage_load
+        RW a16
+        lda     #80
+        sta     a:cb_eng_timer_sec
+        lda     #$0001
+        sta     a:cb_eng_lap
+        bra     @after_seg_wrap
+
+@goal_hold_manual:
+        RW a16
+        lda     #(CB_STAGE1_PLAY_SEGS - 1)
+        sta     a:cb_eng_road_seg
+        bra     @after_seg_wrap
+
+@fork_next_stage:
         RW a16
         bra     @after_seg_wrap
 
@@ -561,6 +607,9 @@ _cb_advance_course_progress:
         bcc     @sv_ok
         lda     #12
 @sv_ok:
+        ; Add glitch-free vertical-swap offset (0 normal, -64 during VBlank skybox DMA)
+        clc
+        adc     a:cb_sky_swap_vofs
         sta     a:cb_eng_sky_vscroll
 
         ; 4) Score accumulation proportional to speed (speed >> 3 per frame)
@@ -616,7 +665,7 @@ _cb_write_scene_desc_and_latch:
         sta     f:CB_DESC_LONG + CannonballSceneDesc::back_buf
         lda     a:cb_eng_stage
         sta     f:CB_DESC_LONG + CannonballSceneDesc::stage_id
-        lda     #$0000
+        lda     a:cb_eng_stage_lookup
         sta     f:CB_DESC_LONG + CannonballSceneDesc::stage_lookup
         lda     z:cb_eng_spr_count
         sta     f:CB_DESC_LONG + CannonballSceneDesc::sprite_count
@@ -664,9 +713,9 @@ _cb_write_scene_desc_and_latch:
         sta     f:CB_DESC_LONG + CannonballSceneDesc::sky_hscroll
         lda     a:cb_eng_sky_vscroll
         sta     f:CB_DESC_LONG + CannonballSceneDesc::sky_vscroll
-        lda     #(^cb_stage1_spline)            ; Bank $85 (ROM5)
+        lda     a:cb_eng_spline_bank            ; Active stage ROM bank ($85..$88)
         sta     f:CB_DESC_LONG + CannonballSceneDesc::spline_bank
-        lda     #.loword(cb_stage1_spline)
+        lda     a:cb_eng_spline_addr
         sta     f:CB_DESC_LONG + CannonballSceneDesc::spline_addr
 
         ; Copy live stage backdrop colors from cb_backdrop_cur
@@ -796,6 +845,10 @@ cb_engine_step_60hz:
         ; Ensure CPU owns Bank $70 SRAM
         lda     #CB_GSU_SCMR_CPU
         sta     GSU_SCMR
+
+        ; 0) Step dynamic BG2 skybox vertical-swap & chunked VBlank-window DMA
+        ;    (Runs first while PPU is still in VBlank/top-overscan forced blank!)
+        jsl     cb_stage_sky_tick
 
         ; 1) Read previous frame's @gsu-road feedback (horizon_y & hill crest scan_rows)
         jsr     _cb_read_gsu_road_feedback
