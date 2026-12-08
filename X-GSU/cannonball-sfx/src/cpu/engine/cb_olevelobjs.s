@@ -522,7 +522,7 @@ cb_olevelobjs_init:
 @set_cursor:
         sty     a:cb_obj_script_idx
 
-        ; --- Pre-place Iconic Start Arch at z_half = 88 (sweeps OVER Ferrari ~f=40..56!) ---
+        ; --- Pre-place Iconic Start Arch dead-center at z_half = 88 (sweeps OVER Ferrari ~f=35..52!) ---
         lda     #88
         sta     z:cb_proj_z_half
         lda     #.loword(-300)
@@ -530,7 +530,7 @@ cb_olevelobjs_init:
         lda     #CB_SPR_PILLAR_L
         sta     z:cb_proj_desc_id
         stz     z:cb_proj_yw
-        lda     #CB_SCEN_FL_COLLIDABLE
+        lda     #(CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE)
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
@@ -541,7 +541,7 @@ cb_olevelobjs_init:
         lda     #CB_SPR_PILLAR_R
         sta     z:cb_proj_desc_id
         stz     z:cb_proj_yw
-        lda     #CB_SCEN_FL_COLLIDABLE
+        lda     #(CB_SCEN_FL_NO_WIDE_ADD | CB_SCEN_FL_COLLIDABLE)
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
@@ -557,9 +557,10 @@ cb_olevelobjs_init:
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 .else
+        ; Seamless left+right Start Banner halves (112/113, 240x60) joined at X=128
         lda     #88
         sta     z:cb_proj_z_half
-        lda     #.loword(-128)
+        lda     #.loword(-148)
         sta     z:cb_proj_xw
         lda     #CB_SPR_ARCH_L
         sta     z:cb_proj_desc_id
@@ -571,7 +572,7 @@ cb_olevelobjs_init:
 
         lda     #88
         sta     z:cb_proj_z_half
-        lda     #128
+        lda     #148
         sta     z:cb_proj_xw
         lda     #CB_SPR_ARCH_R
         sta     z:cb_proj_desc_id
@@ -582,9 +583,8 @@ cb_olevelobjs_init:
         jsr     _cb_obj_alloc_and_spawn
 .endif
 
-        ; --- Pre-place Flanking Coconut Beach Palms & Billboards along start ---
-        ; Pair 1: far palms (z_half = 36, 44)
-        lda     #36
+        ; --- Pre-place Iconic Flanking Coconut Beach Palms & Signpost (lean <=20 cols) ---
+        lda     #42
         sta     z:cb_proj_z_half
         lda     #.loword(-340)
         sta     z:cb_proj_xw
@@ -595,7 +595,7 @@ cb_olevelobjs_init:
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
-        lda     #44
+        lda     #64
         sta     z:cb_proj_z_half
         lda     #340
         sta     z:cb_proj_xw
@@ -606,21 +606,9 @@ cb_olevelobjs_init:
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
-        ; Pair 2: mid palms + right OutRun billboard (z_half = 70, 82)
-        lda     #70
+        lda     #118
         sta     z:cb_proj_z_half
-        lda     #.loword(-340)
-        sta     z:cb_proj_xw
-        lda     #CB_SPR_PALM_L
-        sta     z:cb_proj_desc_id
-        stz     z:cb_proj_yw
-        lda     #CB_SCEN_FL_COLLIDABLE
-        sta     z:cb_proj_flags
-        jsr     _cb_obj_alloc_and_spawn
-
-        lda     #82
-        sta     z:cb_proj_z_half
-        lda     #380
+        lda     #370
         sta     z:cb_proj_xw
         lda     #CB_SPR_BILLBOARD_1
         sta     z:cb_proj_desc_id
@@ -628,8 +616,7 @@ cb_olevelobjs_init:
         stz     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
-        ; Pair 3: near-mid palms (z_half = 155, 170)
-        lda     #155
+        lda     #152
         sta     z:cb_proj_z_half
         lda     #.loword(-340)
         sta     z:cb_proj_xw
@@ -637,17 +624,6 @@ cb_olevelobjs_init:
         sta     z:cb_proj_desc_id
         stz     z:cb_proj_yw
         lda     #CB_SCEN_FL_COLLIDABLE
-        sta     z:cb_proj_flags
-        jsr     _cb_obj_alloc_and_spawn
-
-        lda     #170
-        sta     z:cb_proj_z_half
-        lda     #340
-        sta     z:cb_proj_xw
-        lda     #CB_SPR_PALM_R
-        sta     z:cb_proj_desc_id
-        stz     z:cb_proj_yw
-        lda     #(CB_SCEN_FL_HFLIP | CB_SCEN_FL_COLLIDABLE)
         sta     z:cb_proj_flags
         jsr     _cb_obj_alloc_and_spawn
 
@@ -773,21 +749,27 @@ cb_olevelobjs_tick:
         sta     z:cb_proj_z_half
 
 @calc_eff_xw:
-        ; Cache CB_OBJ_FLAGS once & compute effective world X (+road_width on wide right side)
+        ; Cache CB_OBJ_FLAGS once & expand roadside X symmetrically by +-(road_width >> 1)
+        ; around the centered 6-lane highway axis cb_road_screen_cx = (r0_cx + r1_cx) >> 1!
         lda     a:cb_obj_slots + CB_OBJ_FLAGS,x
         sta     z:cb_obj_flags_cur
-        lda     a:cb_obj_slots + CB_OBJ_XW,x
-        bmi     @store_xw                       ; Left-side (xw < 0) keeps Road 0 left edge
-        tay
-        lda     z:cb_obj_flags_cur
         bit     #CB_SCEN_FL_NO_WIDE_ADD
-        bne     @xw_from_y
-        tya
+        bne     @xw_raw
+        lda     a:cb_eng_road_width
+        beq     @xw_raw
+        lsr     a                               ; half_rw = road_width >> 1
+        sta     z:cb_proj_xw
+        lda     a:cb_obj_slots + CB_OBJ_XW,x
+        bmi     @xw_wide_l
         clc
-        adc     a:cb_eng_road_width
+        adc     z:cb_proj_xw
         bra     @store_xw
-@xw_from_y:
-        tya
+@xw_wide_l:
+        sec
+        sbc     z:cb_proj_xw
+        bra     @store_xw
+@xw_raw:
+        lda     a:cb_obj_slots + CB_OBJ_XW,x
 @store_xw:
         sta     z:cb_proj_xw
 

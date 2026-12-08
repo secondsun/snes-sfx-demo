@@ -26,7 +26,7 @@ CB_TRF_LANE_CD          = 12            ; word: lane change cooldown
 CB_TRF_BUMPED           = 14            ; word: 1 if already bumped Ferrari this pass
 CB_TRF_STRIDE           = 16
 
-CB_TRAFFIC_TARGET_CNT   = 4             ; Keep 4 concurrent cars active (max 6) for lean DMA
+CB_TRAFFIC_TARGET_CNT   = 3             ; Keep 3 concurrent AI cars active (max 6) for <=20 dirty cols
 
 ; ==============================================================================
 ; LORAM State (Bank $00, accessible via a:sym with DB = $80)

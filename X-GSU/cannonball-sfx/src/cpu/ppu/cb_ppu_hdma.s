@@ -286,58 +286,42 @@ cb_hdma_init_empty_tables:
 ; ------------------------------------------------------------------------------
 ; cb_hdma_mirror_sram_to_wram
 ; Copies 2,752 B ($0AC0) of CH1..CH4 HDMA tables from Bank $70 CB_OUT[buf] into
-; EXRAM ($7F) cb_wram_hdma[buf] using an 8x-unrolled 16-bit copy (zero DMA
-; channels — 100% safe during active display while HDMA reads the other buffer).
+; EXRAM ($7F) cb_wram_hdma[buf] via General DMA Channel 6 (DMA6_ON = $40) ->
+; WMDATA ($2180) (~16 scanlines = 1.02 ms; saves ~93 sl vs CPU copy loop).
+; Channel 6 is strictly independent from HDMA CH0..CH4 ($1F) & VBlank DMA7 ($80).
 ; In:       A (8-bit) = buffer index (0 -> OUT0/wram0, 1 -> OUT1/wram1)
-; Preconditions: GSU_SCMR = $00 (RAN/RON cleared).
-; Clobbers: A, X, Y
+; Preconditions: GSU_SCMR = $00 (RAN/RON cleared), DB = $80.
+; Clobbers: A, X
 ; ------------------------------------------------------------------------------
 cb_hdma_mirror_sram_to_wram:
         RW_push set:a8i16
-        phb
         and     #$01
         bne     @mirror_buf1
 
-        ; Mirror CB_OUT0 ($70:0600) -> cb_wram_hdma0 ($7F:0000)
-        lda     #$70
-        pha
-        plb                                     ; DB = $70
-        RW a16
-        ldx     #$0000
-@m0_loop:
-        .repeat 8, w_i
-            lda a:CB_SRAM_OUT0_OFF + (w_i * 2),x
-            sta f:cb_wram_hdma0 + (w_i * 2),x
-        .endrepeat
-        txa
-        clc
-        adc     #16
-        tax
-        cpx     #CB_HDMA_MIRROR_BYTES
-        bcc     @m0_loop
-        bra     @mirror_done
+        ; Source: CB_OUT0 ($70:0600) -> Dest: cb_wram_hdma0 ($7F:0000)
+        ldx     #CB_SRAM_OUT0_OFF
+        stx     A1T6L
+        ldx     #.loword(cb_wram_hdma0)
+        bra     @do_dma6
 
 @mirror_buf1:
-        RW_assume a8
-        ; Mirror CB_OUT1 ($70:1100) -> cb_wram_hdma1 ($7F:0B00)
-        lda     #$70
-        pha
-        plb                                     ; DB = $70
-        RW a16
-        ldx     #$0000
-@m1_loop:
-        .repeat 8, w_i
-            lda a:CB_SRAM_OUT1_OFF + (w_i * 2),x
-            sta f:cb_wram_hdma1 + (w_i * 2),x
-        .endrepeat
-        txa
-        clc
-        adc     #16
-        tax
-        cpx     #CB_HDMA_MIRROR_BYTES
-        bcc     @m1_loop
-@mirror_done:
-        plb
+        ; Source: CB_OUT1 ($70:1100) -> Dest: cb_wram_hdma1 ($7F:0B00)
+        ldx     #CB_SRAM_OUT1_OFF
+        stx     A1T6L
+        ldx     #.loword(cb_wram_hdma1)
+
+@do_dma6:
+        stx     WMADDL                          ; WRAM EXRAM ($7F) low/mid offset
+        lda     #$01
+        sta     WMADDH                          ; WRAM bank $7F (bit 0 = 1)
+        lda     #^CB_OUT0_LONG                  ; Bank $70 (FX3 SRAM)
+        sta     A1B6
+        ldx     #((<WMDATA << 8) | DMA_DIR_MEM_TO_PPU | DMA_TRANS_1 | DMA_INCREMENT)
+        stx     DMAP6                           ; DMAP6 = $00, BBAD6 = $80 (<WMDATA)
+        ldx     #CB_HDMA_MIRROR_BYTES           ; $0AC0 = 2,752 bytes
+        stx     DAS6L
+        lda     #DMA6_ON                        ; Trigger Channel 6 DMA ($40)
+        sta     MDMAEN
         RW_pull
         rtl
 

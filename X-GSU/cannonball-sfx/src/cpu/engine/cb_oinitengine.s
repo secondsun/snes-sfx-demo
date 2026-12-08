@@ -641,8 +641,7 @@ _cb_write_scene_desc_and_latch:
         sta     f:CB_DESC_LONG + CannonballSceneDesc::road_pos_lo
         lda     a:cb_eng_road_seg
         sta     f:CB_DESC_LONG + CannonballSceneDesc::road_pos_hi
-        lda     a:cb_eng_road_pos_lo
-        and     #$00FF
+        lda     #$0000                          ; Keep 0 so road_pos_lo + road_pos_fine has zero $FF->$00 pop!
         sta     f:CB_DESC_LONG + CannonballSceneDesc::road_pos_fine
         lda     a:cb_eng_road_ctrl
         sta     f:CB_DESC_LONG + CannonballSceneDesc::road_ctrl
@@ -817,11 +816,16 @@ cb_engine_step_60hz:
 @no_resamp:
 
         ; 6) Build fresh sprite render queue ($70:A200): AI traffic + Stage 1 scenery
+        ;    z_speed = (speed * 3) >> 2 (153 @ 205 km/h, 219 @ 293 km/h -> ~1.35s OutRun zoom!)
         RW a16
         stz     z:cb_eng_spr_count
         stz     z:cb_eng_queue_off
         lda     a:cb_ferrari_speed
+        asl     a
+        clc
+        adc     a:cb_ferrari_speed              ; speed * 3 (0..879)
         lsr     a
+        lsr     a                               ; >> 2 (0..219, always fits in 8 bits!)
         sta     z:cb_eng_half_speed
         lda     a:cb_car_x
         cmp     #$8000
