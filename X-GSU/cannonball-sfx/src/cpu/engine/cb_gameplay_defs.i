@@ -20,11 +20,11 @@
 .include "cb_engine_defs.i"
 
 .ifndef CB_USE_EXT_WORLD
-CB_USE_EXT_WORLD        = 0
+CB_USE_EXT_WORLD        = 1
 .endif
 
 .ifndef CB_USE_EXT_AUDIO
-CB_USE_EXT_AUDIO        = 0
+CB_USE_EXT_AUDIO        = 1
 .endif
 
 ; ==============================================================================
