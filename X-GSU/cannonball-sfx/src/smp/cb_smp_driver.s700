@@ -1,0 +1,570 @@
+; ==============================================================================
+; cb_smp_driver.s700 — CannonBall 8-Channel SPC700 BRR SFX & Engine-Loop Driver
+;
+; Assembled with ca65 -D TARGET_SMP (libSFX SMP_Assembler.i).
+; Linked into SMPCODE (load = ROM0, run = SMPRAM $0200).
+;
+; Voice Map:
+;   Voice 0: Dedicated continuous Ferrari engine loop (SRCN 18, dynamic pitch/vol)
+;   Voice 1: Dedicated continuous looped SFX (skid / slip / safety / cheers / wave)
+;   Voice 2: Dedicated voice / chime / countdown / UI tone channel
+;   Voice 3..7: 5-voice round-robin one-shot SFX pool with stereo pan
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_smp_defs.i700"
+
+.export cb_smp_entry
+
+; ==============================================================================
+; SMPZPAGE ($0002..$00EF) — Fast Direct-Page Driver State
+; ==============================================================================
+.segment "SMPZPAGE": zeropage
+
+smp_last_seq:   .res 1                  ; Last processed CPUIO0 sequence token
+smp_cmd:        .res 1                  ; Current command opcode (CPUIO1)
+smp_p1:         .res 1                  ; Current param 1 (CPUIO2)
+smp_p2:         .res 1                  ; Current param 2 (CPUIO3)
+
+smp_eng_on:     .res 1                  ; 0 = Voice 0 idle, 1 = Voice 0 keyed on
+smp_loop_id:    .res 1                  ; $FF = Voice 1 idle, else active sfx_id
+smp_rr_voice:   .res 1                  ; Next round-robin voice (3..7)
+
+smp_ovr_flag:   .res 1                  ; Non-zero = pitch override armed for next SFX
+smp_ovr_plo:    .res 1                  ; Override pitch LSB
+smp_ovr_phi:    .res 1                  ; Override pitch MSB
+
+smp_vol_l:      .res 1                  ; Computed left volume ($00..$7F)
+smp_vol_r:      .res 1                  ; Computed right volume ($00..$7F)
+smp_srcn:       .res 1                  ; Resolved BRR directory index
+smp_adsr1:      .res 1                  ; Resolved ADSR1
+smp_adsr2:      .res 1                  ; Resolved ADSR2
+smp_plo:        .res 1                  ; Resolved pitch LSB
+smp_phi:        .res 1                  ; Resolved pitch MSB
+smp_vbase:      .res 1                  ; Target voice DSP base ($00, $10, .., $70)
+smp_vmask:      .res 1                  ; Target voice bitmask ($01, $02, .., $80)
+smp_tmp0:       .res 1                  ; Scratch 0
+smp_tmp1:       .res 1                  ; Scratch 1
+smp_wr_ptr:     .res 2                  ; 16-bit background BRR stream write pointer
+
+; ==============================================================================
+; SMPCODE ($0200..$07FF) — SPC700 Driver Code & Lookup Tables
+; ==============================================================================
+.segment "SMPCODE"
+
+cb_smp_entry:
+        clrp                            ; Direct page = $0000
+        mov     x, #$EF
+        mov     sp, x
+        mov     CONTROL, #$00           ; Disable timers & IPL ROM at $FFC0..$FFFF
+
+        ; ----------------------------------------------------------------------
+        ; 1. Initialize S-DSP (Soft Reset + Mute + Echo Write Disabled)
+        ; ----------------------------------------------------------------------
+        DSP_set FLG,   #$E0             ; Reset=1, Mute=1, ECEN=1 (echo write OFF)
+        DSP_set KON,   #$00
+        DSP_set KOF,   #$FF
+        DSP_set MVOLL, #CB_SPC_MASTER_VOL_INIT
+        DSP_set MVOLR, #CB_SPC_MASTER_VOL_INIT
+        DSP_set EVOLL, #$00
+        DSP_set EVOLR, #$00
+        DSP_set EFB,   #$00
+        DSP_set PMON,  #$00
+        DSP_set NON,   #$00
+        DSP_set EON,   #$00
+        DSP_set DIR,   #CB_SMP_DIR_PAGE ; BRR Sample Directory at $0800
+        DSP_set ESA,   #$00
+        DSP_set EDL,   #$00
+
+        ; Zero all 8 voices' DSP control registers ($00..$77)
+        mov     x, #$00
+@clr_voices:
+        mov     a, x
+        and     a, #$0F
+        cmp     a, #$08
+        bcs     @clr_next
+        mov     DSPADDR, x
+        mov     DSPDATA, #$00
+@clr_next:
+        inc     x
+        cmp     x, #$80
+        bne     @clr_voices
+
+        ; Allow DSP soft-reset / KOF to settle (~256 cycles)
+        mov     y, #$40
+@init_wait:
+        dbnz    y, @init_wait
+
+        DSP_set KOF, #$00
+        DSP_set FLG, #$20               ; Reset=0, Mute=0, ECEN=1 (echo write OFF!)
+
+        ; ----------------------------------------------------------------------
+        ; 2. Initialize Driver ZP State & Post Ready Handshake ($AA / $55)
+        ; ----------------------------------------------------------------------
+        mov     smp_eng_on,   #$00
+        mov     smp_loop_id,  #$FF
+        mov     smp_rr_voice, #CB_SPC_VOICE_POOL_MIN
+        mov     smp_ovr_flag, #$00
+        ; Snapshot current CPU->SPC latch on CPUIO0 so leftover IPL exec token
+        ; is NOT mistaken for a command when entering smp_main_loop!
+        mov     a, CPUIO0
+        mov     smp_last_seq, a
+
+        mov     CPUIO1, #CB_SPC_READY_SIG
+        mov     CPUIO2, #$00
+        mov     CPUIO3, #$00
+        mov     CPUIO0, #CB_SPC_READY_TOKEN
+
+; ------------------------------------------------------------------------------
+; Main Command Polling Loop
+; ------------------------------------------------------------------------------
+smp_main_loop:
+        mov     a, CPUIO0
+        cmp     a, smp_last_seq
+        beq     smp_main_loop
+
+        ; Latch packet atomically (65816 wrote CPUIO1..3 before updating CPUIO0)
+        mov     smp_last_seq, a
+        mov     a, CPUIO1
+        mov     smp_cmd, a
+        mov     a, CPUIO2
+        mov     smp_p1, a
+        mov     a, CPUIO3
+        mov     smp_p2, a
+
+        ; Dispatch opcode
+        mov     a, smp_cmd
+        cmp     a, #CB_SPC_CMD_PLAY_SFX
+        beq     @do_play_sfx
+        cmp     a, #CB_SPC_CMD_SET_ENGINE
+        beq     @do_set_engine
+        cmp     a, #CB_SPC_CMD_PLAY_LOOP
+        beq     @do_play_loop
+        cmp     a, #CB_SPC_CMD_STOP_LOOP
+        beq     @do_stop_loop
+        cmp     a, #CB_SPC_CMD_STOP_ALL
+        beq     @do_stop_all
+        cmp     a, #CB_SPC_CMD_MASTER_VOL
+        beq     @do_master_vol
+        cmp     a, #CB_SPC_CMD_SET_PITCH
+        beq     @do_set_pitch
+        cmp     a, #CB_SPC_CMD_STOP_VOICE
+        beq     @do_stop_voice
+        cmp     a, #CB_SPC_CMD_STREAM_ADDR
+        beq     @do_stream_addr
+        cmp     a, #CB_SPC_CMD_STREAM_2B
+        beq     @do_stream_2b
+        cmp     a, #CB_SPC_CMD_STREAM_1B
+        beq     @do_stream_1b
+        bra     @ack_cmd
+
+@do_play_sfx:
+        call    !smp_cmd_play_sfx
+        bra     @ack_cmd
+@do_set_engine:
+        call    !smp_cmd_set_engine
+        bra     @ack_cmd
+@do_play_loop:
+        call    !smp_cmd_play_loop
+        bra     @ack_cmd
+@do_stop_loop:
+        call    !smp_cmd_stop_loop
+        bra     @ack_cmd
+@do_stop_all:
+        call    !smp_cmd_stop_all
+        bra     @ack_cmd
+@do_master_vol:
+        call    !smp_cmd_master_vol
+        bra     @ack_cmd
+@do_set_pitch:
+        call    !smp_cmd_set_pitch
+        bra     @ack_cmd
+@do_stop_voice:
+        call    !smp_cmd_stop_voice
+        bra     @ack_cmd
+@do_stream_addr:
+        mov     smp_wr_ptr,   smp_p1
+        mov     smp_wr_ptr+1, smp_p2
+        bra     @ack_cmd
+@do_stream_2b:
+        mov     y, #$00
+        mov     a, smp_p1
+        mov     [smp_wr_ptr]+y, a
+        inc     y
+        mov     a, smp_p2
+        mov     [smp_wr_ptr]+y, a
+        incw    smp_wr_ptr
+        incw    smp_wr_ptr
+        bra     @ack_cmd
+@do_stream_1b:
+        mov     y, #$00
+        mov     a, smp_p1
+        mov     [smp_wr_ptr]+y, a
+        incw    smp_wr_ptr
+
+@ack_cmd:
+        mov     CPUIO0, smp_last_seq    ; Echo sequence token as ACK
+        jmp     !smp_main_loop
+
+; ==============================================================================
+; Command Handlers
+; ==============================================================================
+
+; ------------------------------------------------------------------------------
+; CMD $01: PLAY_SFX (p1 = sfx_id 0..22, p2 = [vol_hi:4 | pan:4] or $00=default)
+; ------------------------------------------------------------------------------
+smp_cmd_play_sfx:
+        mov     a, smp_p1
+        cmp     a, #CB_SPC_TOTAL_SFX_COUNT
+        bcs     @sfx_ret
+
+        ; Resolve SRCN, pitch, ADSR
+        call    !smp_resolve_sfx_params
+
+        ; Compute stereo vol_l / vol_r from smp_p2
+        mov     a, smp_p2
+        bne     @unpack_vp
+        mov     smp_vol_l, #CB_SPC_DEFAULT_VOL
+        mov     smp_vol_r, #CB_SPC_DEFAULT_VOL
+        bra     @pick_voice
+
+@unpack_vp:
+        ; High nibble -> base volume (0 -> default $68, else (hi << 3) | 7)
+        mov     a, smp_p2
+        and     a, #$F0
+        bne     @has_vol_nib
+        mov     a, #CB_SPC_DEFAULT_VOL
+        bra     @store_base_vol
+@has_vol_nib:
+        lsr     a                       ; (hi << 4) >> 1 = hi << 3 ($08..$78)
+        or      a, #$07                 ; $0F..$7F
+@store_base_vol:
+        mov     smp_tmp0, a             ; base volume
+
+        ; Low nibble -> pan index (0=hard L .. 8=center .. 15=hard R)
+        mov     a, smp_p2
+        and     a, #$0F
+        mov     x, a
+
+        ; Left volume = (base_vol * pan_l[x]) >> 8
+        mov     a, !smp_pan_l_tbl+x
+        mov     y, smp_tmp0
+        mul     ya
+        mov     smp_vol_l, y
+
+        ; Right volume = (base_vol * pan_r[x]) >> 8
+        mov     a, !smp_pan_r_tbl+x
+        mov     y, smp_tmp0
+        mul     ya
+        mov     smp_vol_r, y
+
+@pick_voice:
+        ; Voices (12..15) and Countdown/UI synth tones (19..22) -> dedicated Voice 2
+        mov     a, smp_p1
+        cmp     a, #19
+        bcs     @use_voice2
+        cmp     a, #12
+        bcc     @use_pool
+        cmp     a, #16
+        bcc     @use_voice2
+
+@use_pool:
+        mov     a, smp_rr_voice
+        mov     smp_tmp0, a             ; Selected voice (3..7)
+        inc     a
+        cmp     a, #(CB_SPC_VOICE_POOL_MAX + 1)
+        bcc     @rr_ok
+        mov     a, #CB_SPC_VOICE_POOL_MIN
+@rr_ok:
+        mov     smp_rr_voice, a
+        mov     a, smp_tmp0
+        bra     @fire_voice
+
+@use_voice2:
+        mov     a, #CB_SPC_VOICE_ANNOUNCE
+
+@fire_voice:
+        call    !smp_trigger_voice
+@sfx_ret:
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $02: SET_ENGINE (p1 = pitch_val [pitch = p1 << 5], p2 = vol $00..$7F)
+; ------------------------------------------------------------------------------
+smp_cmd_set_engine:
+        mov     a, smp_p2
+        and     a, #$7F
+        bne     @eng_active
+
+        ; Volume == 0 -> mute & key off Voice 0 if active
+        mov     a, smp_eng_on
+        beq     @eng_ret
+        DSP_set V0VOLL, #$00
+        DSP_set V0VOLR, #$00
+        DSP_set KOF,    #$01
+        mov     smp_eng_on, #$00
+@eng_ret:
+        ret
+
+@eng_active:
+        mov     smp_tmp0, a             ; Clamped volume ($01..$7F)
+
+        ; Compute 14-bit pitch = smp_p1 << 5
+        ;   pitch_hi = smp_p1 >> 3
+        ;   pitch_lo = (smp_p1 << 5) & $E0
+        mov     a, smp_p1
+        lsr     a
+        lsr     a
+        lsr     a
+        mov     smp_phi, a
+
+        mov     a, smp_p1
+        xcn     a                       ; << 4
+        asl     a                       ; << 5
+        and     a, #$E0
+        mov     smp_plo, a
+
+        ; Update Voice 0 pitch & stereo volume seamlessly (no re-trigger)
+        DSP_set V0PITCHL, smp_plo
+        DSP_set V0PITCHH, smp_phi
+        DSP_set V0VOLL,   smp_tmp0
+        DSP_set V0VOLR,   smp_tmp0
+
+        ; Key on Voice 0 if it was previously stopped
+        mov     a, smp_eng_on
+        bne     @eng_ret
+
+        DSP_set V0SRCN,  #18            ; ENGINE_LOOP
+        DSP_set V0ADSR1, #$FF           ; Instant attack, max sustain
+        DSP_set V0ADSR2, #$E0
+        DSP_set V0GAIN,  #$00
+        DSP_set KOF,     #$00
+        DSP_set KON,     #$01
+        mov     smp_eng_on, #$01
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $03: PLAY_LOOP (p1 = sfx_id 0..22, p2 = vol $00..$7F, 0=stop) -> Voice 1
+; ------------------------------------------------------------------------------
+smp_cmd_play_loop:
+        mov     a, smp_p2
+        and     a, #$7F
+        beq     smp_cmd_stop_loop
+        mov     smp_tmp0, a             ; Clamped volume
+
+        mov     a, smp_p1
+        cmp     a, #CB_SPC_TOTAL_SFX_COUNT
+        bcs     smp_cmd_stop_loop
+
+        ; Already playing this exact loop ID on Voice 1? Just update volume/pitch!
+        cmp     a, smp_loop_id
+        bne     @start_new_loop
+
+        DSP_set V1VOLL, smp_tmp0
+        DSP_set V1VOLR, smp_tmp0
+        mov     a, smp_ovr_flag
+        beq     @loop_ret
+        DSP_set V1PITCHL, smp_ovr_plo
+        DSP_set V1PITCHH, smp_ovr_phi
+        mov     smp_ovr_flag, #$00
+@loop_ret:
+        ret
+
+@start_new_loop:
+        mov     smp_loop_id, a
+        call    !smp_resolve_sfx_params
+        mov     smp_vol_l, smp_tmp0
+        mov     smp_vol_r, smp_tmp0
+        mov     a, #CB_SPC_VOICE_LOOP
+        call    !smp_trigger_voice
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $04: STOP_LOOP -> Key off Voice 1
+; ------------------------------------------------------------------------------
+smp_cmd_stop_loop:
+        DSP_set V1VOLL, #$00
+        DSP_set V1VOLR, #$00
+        DSP_set KOF,    #$02
+        mov     smp_loop_id, #$FF
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $05: STOP_ALL -> Key off all 8 voices & reset state
+; ------------------------------------------------------------------------------
+smp_cmd_stop_all:
+        DSP_set KOF, #$FF
+        mov     smp_eng_on,   #$00
+        mov     smp_loop_id,  #$FF
+        mov     smp_ovr_flag, #$00
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $06: MASTER_VOL (p1 = MVOLL, p2 = MVOLR)
+; ------------------------------------------------------------------------------
+smp_cmd_master_vol:
+        mov     a, smp_p1
+        and     a, #$7F
+        DSP_set MVOLL, a
+        mov     a, smp_p2
+        and     a, #$7F
+        DSP_set MVOLR, a
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $07: SET_PITCH (p1 = pitch_hi, p2 = pitch_lo) -> Override next SFX
+; ------------------------------------------------------------------------------
+smp_cmd_set_pitch:
+        mov     a, smp_p1
+        and     a, #$3F                 ; 14-bit pitch MSB
+        mov     smp_ovr_phi, a
+        mov     a, smp_p2
+        mov     smp_ovr_plo, a
+        mov     smp_ovr_flag, #$01
+        ret
+
+; ------------------------------------------------------------------------------
+; CMD $08: STOP_VOICE (p1 = voice bitmask $01..$FF)
+; ------------------------------------------------------------------------------
+smp_cmd_stop_voice:
+        mov     a, smp_p1
+        DSP_set KOF, a
+        and     a, #$01
+        beq     @chk_v1
+        mov     smp_eng_on, #$00
+@chk_v1:
+        mov     a, smp_p1
+        and     a, #$02
+        beq     @sv_ret
+        mov     smp_loop_id, #$FF
+@sv_ret:
+        ret
+
+; ==============================================================================
+; Internal Helper Subroutines
+; ==============================================================================
+
+; ------------------------------------------------------------------------------
+; smp_resolve_sfx_params
+; In:  A = sfx_id (0..22)
+; Out: smp_srcn, smp_plo, smp_phi, smp_adsr1, smp_adsr2 populated
+;      (Applies & clears smp_ovr_flag if set)
+; ------------------------------------------------------------------------------
+smp_resolve_sfx_params:
+        cmp     a, #CB_SPC_ROM_SFX_COUNT
+        bcs     @is_synth
+
+        ; Standard ROM BRR sample (0..18)
+        mov     smp_srcn,  a
+        mov     smp_plo,   #CB_SPC_DEFAULT_PITCH_LO
+        mov     smp_phi,   #CB_SPC_DEFAULT_PITCH_HI
+        mov     smp_adsr1, #$FF         ; Instant attack, full sustain
+        mov     smp_adsr2, #$E0
+        bra     @apply_ovr
+
+@is_synth:
+        ; Built-in synth tone (19..22 -> index 0..3)
+        setc
+        sbc     a, #CB_SPC_ROM_SFX_COUNT
+        mov     x, a
+        mov     a, !smp_synth_srcn_tbl+x
+        mov     smp_srcn, a
+        mov     a, !smp_synth_plo_tbl+x
+        mov     smp_plo, a
+        mov     a, !smp_synth_phi_tbl+x
+        mov     smp_phi, a
+        mov     a, !smp_synth_adsr1_tbl+x
+        mov     smp_adsr1, a
+        mov     a, !smp_synth_adsr2_tbl+x
+        mov     smp_adsr2, a
+
+@apply_ovr:
+        mov     a, smp_ovr_flag
+        beq     @res_done
+        mov     smp_plo, smp_ovr_plo
+        mov     smp_phi, smp_ovr_phi
+        mov     smp_ovr_flag, #$00
+@res_done:
+        ret
+
+; ------------------------------------------------------------------------------
+; smp_trigger_voice
+; Keys off target voice, programs all DSP voice registers, and keys on cleanly.
+; In: A = voice number (0..7)
+;     smp_vol_l, smp_vol_r, smp_plo, smp_phi, smp_srcn, smp_adsr1, smp_adsr2
+; ------------------------------------------------------------------------------
+smp_trigger_voice:
+        mov     x, a
+        mov     a, !smp_voice_mask_tbl+x
+        mov     smp_vmask, a
+        mov     a, x
+        xcn     a                       ; Voice DSP register base = voice * $10
+        mov     smp_vbase, a
+
+        ; Key off voice first so re-triggers are click-free
+        DSP_set KOF, smp_vmask
+        mov     y, #$14                 ; ~80 SPC cycles (>2 DSP samples)
+@kof_wait:
+        dbnz    y, @kof_wait
+        DSP_set KOF, #$00
+
+        ; Program voice registers VnVOLL..VnGAIN
+        mov     x, smp_vbase
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_vol_l
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_vol_r
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_plo
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_phi
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_srcn
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_adsr1
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, smp_adsr2
+        inc     x
+        mov     DSPADDR, x
+        mov     DSPDATA, #$00           ; GAIN unused in ADSR mode
+
+        ; Key ON target voice
+        DSP_set KON, smp_vmask
+        ret
+
+; ==============================================================================
+; Lookup Tables (Resident in SMPCODE)
+; ==============================================================================
+
+smp_voice_mask_tbl:
+        .byte $01, $02, $04, $08, $10, $20, $40, $80
+
+; Stereo pan attenuation tables (pan 0=hard L .. 8=center .. 15=hard R)
+smp_pan_l_tbl:
+        .byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF
+        .byte $FF, $DF, $BF, $9F, $7F, $5F, $3F, $1F
+smp_pan_r_tbl:
+        .byte $1F, $3F, $5F, $7F, $9F, $BF, $DF, $FF
+        .byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF
+
+; Built-in synth SFX parameter tables (IDs 19..22):
+;   0: COUNTDOWN_BEEP (~440 Hz square, ~180 ms decay)
+;   1: COUNTDOWN_GO   (~880 Hz square, ~350 ms decay)
+;   2: UI_TICK        (~1250 Hz 25% pulse, ~30 ms crisp tick)
+;   3: UI_CONFIRM     (~1000 Hz 25% pulse, ~150 ms chime)
+smp_synth_srcn_tbl:
+        .byte CB_SPC_SRCN_SQUARE, CB_SPC_SRCN_SQUARE, CB_SPC_SRCN_PULSE, CB_SPC_SRCN_PULSE
+smp_synth_plo_tbl:
+        .byte $00, $00, $00, $00
+smp_synth_phi_tbl:
+        .byte $07, $0E, $14, $10
+smp_synth_adsr1_tbl:
+        .byte $CF, $BF, $FF, $DF
+smp_synth_adsr2_tbl:
+        .byte $14, $10, $1F, $16

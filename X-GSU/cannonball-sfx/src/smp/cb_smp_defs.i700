@@ -1,0 +1,70 @@
+; ==============================================================================
+; cb_smp_defs.i700 — Shared SPC700 / 65816 Audio Driver Constants & Memory Map
+;
+; Included by both src/smp/cb_smp_driver.s700 (TARGET_SMP) and
+; src/cpu/audio/cb_audio.s (65816). Pure numeric constants only.
+; ==============================================================================
+
+.ifndef ::__CB_SMP_DEFS_DEFINED__
+::__CB_SMP_DEFS_DEFINED__ = 1
+
+; ------------------------------------------------------------------------------
+; 1. SPC700 RAM Memory Map ($0000..$FFFF, 64 KB)
+; ------------------------------------------------------------------------------
+CB_SMP_CODE_ADDR        = $0200         ; SMPCODE driver run address ($0200..$07FF)
+CB_SMP_DIR_PAGE         = $08           ; DSP DIR register value ($08 -> $0800)
+CB_SMP_DIR_ADDR         = $0800         ; 64 x 4 B BRR sample directory ($0800..$08FF)
+CB_SMP_SYNTH_ADDR       = $0900         ; Built-in synth BRR waveforms ($0900..$09FF)
+CB_SMP_POOL_START       = $0A00         ; Uploaded BRR SFX pool start
+CB_SMP_POOL_END         = $FF80         ; Pool ceiling (leaves $FF80..$FFFF safe for IPL)
+
+; Built-in synth BRR offsets inside $0900..$09FF
+CB_SMP_WAVE_SQUARE      = $0900         ; 36 B looped square wave (countdown beep/go)
+CB_SMP_WAVE_PULSE       = $0924         ; 36 B looped 25% pulse wave (UI tick/confirm)
+CB_SMP_WAVE_SILENCE     = $0948         ; 18 B looped silence fallback
+
+; ------------------------------------------------------------------------------
+; 2. APU I/O Protocol ($2140..$2143 <-> CPUIO0..CPUIO3)
+;    CPUIO0 = sequence token ($01..$FF; driver posts $AA on ready)
+;    CPUIO1 = command opcode (CB_SPC_CMD_*)
+;    CPUIO2 = param1
+;    CPUIO3 = param2
+; ------------------------------------------------------------------------------
+CB_SPC_READY_TOKEN      = $AA
+CB_SPC_READY_SIG        = $55
+
+CB_SPC_CMD_NOP          = $00
+CB_SPC_CMD_PLAY_SFX     = $01           ; p1 = sfx_id (0..22), p2 = [vol_hi:4|pan:4] ($00=def)
+CB_SPC_CMD_SET_ENGINE   = $02           ; p1 = pitch_val (pitch=p1<<5), p2 = vol ($00..$7F)
+CB_SPC_CMD_PLAY_LOOP    = $03           ; p1 = sfx_id (0..22), p2 = vol ($00..$7F, 0=stop)
+CB_SPC_CMD_STOP_LOOP    = $04           ; Stop Voice 1 continuous loop
+CB_SPC_CMD_STOP_ALL     = $05           ; Key off all 8 voices & reset engine/loop state
+CB_SPC_CMD_MASTER_VOL   = $06           ; p1 = MVOLL ($00..$7F), p2 = MVOLR ($00..$7F)
+CB_SPC_CMD_SET_PITCH    = $07           ; p1 = pitch_hi, p2 = pitch_lo (override next SFX)
+CB_SPC_CMD_STOP_VOICE   = $08           ; p1 = voice bitmask ($01..$FF) -> KOF
+CB_SPC_CMD_STREAM_ADDR  = $09           ; p1 = addr_lo, p2 = addr_hi -> set smp_wr_ptr
+CB_SPC_CMD_STREAM_2B    = $0A           ; p1 = b0, p2 = b1 -> write 2 bytes & smp_wr_ptr += 2
+CB_SPC_CMD_STREAM_1B    = $0B           ; p1 = b0 -> write 1 byte & smp_wr_ptr += 1
+
+; ------------------------------------------------------------------------------
+; 3. Voice Allocation & Sample Counts
+; ------------------------------------------------------------------------------
+CB_SPC_VOICE_ENGINE     = 0             ; Voice 0: Dedicated continuous Ferrari engine loop
+CB_SPC_VOICE_LOOP       = 1             ; Voice 1: Dedicated looped SFX (skid/slip/cheers/wave)
+CB_SPC_VOICE_ANNOUNCE   = 2             ; Voice 2: Dedicated voice/chime/countdown/UI
+CB_SPC_VOICE_POOL_MIN   = 3             ; Voices 3..7: 5-voice round-robin one-shot SFX pool
+CB_SPC_VOICE_POOL_MAX   = 7
+
+CB_SPC_ROM_SFX_COUNT    = 19            ; 19 BRR samples from cb_sfx_brr_table (0..18)
+CB_SPC_TOTAL_SFX_COUNT  = 23            ; 0..18 ROM BRR + 19..22 built-in synth tones
+CB_SPC_SRCN_SQUARE      = 19            ; DIR entry 19 -> CB_SMP_WAVE_SQUARE
+CB_SPC_SRCN_PULSE       = 20            ; DIR entry 20 -> CB_SMP_WAVE_PULSE
+CB_SPC_SRCN_SILENCE     = 21            ; DIR entry 21 -> CB_SMP_WAVE_SILENCE
+
+; Default 16 kHz playback pitch on 32 kHz S-DSP ($0800 = 0.5x = 16 kHz)
+CB_SPC_DEFAULT_PITCH_LO = $00
+CB_SPC_DEFAULT_PITCH_HI = $08
+CB_SPC_DEFAULT_VOL      = $68
+CB_SPC_MASTER_VOL_INIT  = $70
+
+.endif ; __CB_SMP_DEFS_DEFINED__
