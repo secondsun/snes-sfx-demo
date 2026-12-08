@@ -1,0 +1,72 @@
+; ==============================================================================
+; cb_sprite_blit/Test.sgs — SuperFX 3 Unit Tests for Paired-Scanline (2N/2N+1)
+;                           Zoom Blitter, Hill Clipping, Ferrari Mask & Frame
+;
+; Executes directly from ROM Bank $03 (GSU_PBR = $03) under sfx-optimizer --Werror.
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+TEST_CASE_IDX:
+.export TEST_CASE_IDX
+        .res 2                          ; $70:0000
+TEST_RESULT:
+.export TEST_RESULT
+        .res 124                        ; $70:0002..$70:007D (62 words)
+_test_zp_pad:
+        .res 2                          ; $70:007E..$70:007F
+gsu_stack_ram:
+.export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF (384 B)
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/control.i"
+.include "../../common/util.i"
+
+.include "../../cannonball-sfx/src/gsu/cb_sprite_ot.i"
+.include "../../cannonball-sfx/src/gsu/cb_sprite_mask.i"
+.include "../../cannonball-sfx/src/gsu/cb_sprite_blit.i"
+
+.segment "GSUCODE"
+
+test_setup:
+.export test_setup
+        nop
+        nop
+
+test_start:
+.export test_start
+        init_stack
+
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        ; Every test step drives the full top-level cb_sprite_render_frame pipeline!
+        call    cb_sprite_render_frame
+
+        ; Record cached blitter span size into TEST_RESULT[0] so Lua verifies <= 512 B
+        iwt     r0, #(.loword(cb_blit_cache_end) - .loword(cb_blit_cache_start))
+        sm      (TEST_RESULT + 0), r0
+
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+
+test_stop:
+.export test_stop
+        stop
+        nop

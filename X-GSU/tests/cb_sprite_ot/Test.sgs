@@ -1,0 +1,246 @@
+; ==============================================================================
+; cb_sprite_ot/Test.sgs — SuperFX 3 Unit Tests for cb_lmult, 256-Bucket Z-Radix
+;                         OT, Far/Near z_player Split & Differential FB Clear
+;
+; Executes directly from ROM Bank $03 (GSU_PBR = $03) under sfx-optimizer --Werror.
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+TEST_CASE_IDX:
+.export TEST_CASE_IDX
+        .res 2                          ; $70:0000
+TEST_RESULT:
+.export TEST_RESULT
+        .res 124                        ; $70:0002..$70:007D (62 words)
+_test_zp_pad:
+        .res 2                          ; $70:007E..$70:007F
+gsu_stack_ram:
+.export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF (384 B)
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/control.i"
+.include "../../common/util.i"
+
+.include "../../cannonball-sfx/src/gsu/cb_sprite_ot.i"
+
+.segment "GSUCODE"
+
+; ------------------------------------------------------------------------------
+; Helper: Walk built OT buckets [r1 .. r2] descending (r1 >= r2), storing each
+; visited node's queue index ((node_ptr - $A200) >> 5) into (r7) and counting
+; visited nodes in r8.
+; In:  r1 = start_bucket (0..255), r2 = end_bucket (0..255), r7 = out word ptr
+; Out: r8 = count of nodes visited, r7 advanced by 2 * r8
+; ------------------------------------------------------------------------------
+function record_ot_walk
+        ibt     r8, #0
+        from    r1
+        cmp     r2
+        blt     @rec_done
+        nop
+
+        iwt     r6, #CB_SRAM_OT_HEAD_OFF
+        iwt     r5, #CB_SRAM_QUEUE_OFF
+
+@rec_bkt_loop:
+        from    r1
+        add     r1
+        to      r3
+        add     r6
+        to      r4
+        ldw     (r3)                    ; r4 = ot_head[r1]
+
+@rec_node_loop:
+        moves   r4, r4
+        beq     @rec_next_bkt
+        nop
+
+        ; Compute queue index = (r4 - $A200) >> 5
+        from    r4
+        sub     r5
+        lsr
+        lsr
+        lsr
+        lsr
+        lsr
+        stw     (r7)
+        inc     r7
+        inc     r7
+        inc     r8
+
+        to      r4
+        ldw     (r4)                    ; r4 = cmd->next_ptr
+        bra     @rec_node_loop
+        nop
+
+@rec_next_bkt:
+        from    r1
+        cmp     r2
+        beq     @rec_done
+        nop
+        dec     r1
+        bra     @rec_bkt_loop
+        nop
+
+@rec_done:
+        return
+endfunction
+
+test_setup:
+.export test_setup
+        nop
+        nop
+
+test_start:
+.export test_start
+        init_stack
+
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        lm      r0, (TEST_CASE_IDX)
+        sub     #1
+        bne     @chk_c2
+        nop
+        iwt     r15, #@case_1_lmult
+        nop
+@chk_c2:
+        lm      r0, (TEST_CASE_IDX)
+        sub     #2
+        bne     @chk_c3
+        nop
+        iwt     r15, #@case_2_ot_sort
+        nop
+@chk_c3:
+        lm      r0, (TEST_CASE_IDX)
+        sub     #3
+        bne     @chk_c4
+        nop
+        iwt     r15, #@case_3_far_near_split
+        nop
+@chk_c4:
+        lm      r0, (TEST_CASE_IDX)
+        sub     #4
+        bne     @chk_c5
+        nop
+        iwt     r15, #@case_4_ot_filter_clamp
+        nop
+@chk_c5:
+        iwt     r15, #@case_5_diff_clear
+        nop
+
+; ------------------------------------------------------------------------------
+; Case 1: All 9 cb_lmult Q8.8 vectors from osprites_vectors.json
+;   Lua populates (a_i, b_i) at TEST_RESULT + 32..66; GSU writes products to
+;   TEST_RESULT + 0..16.
+; ------------------------------------------------------------------------------
+@case_1_lmult:
+        iwt     r1, #(TEST_RESULT + 32)
+        iwt     r2, #TEST_RESULT
+        ibt     r7, #9
+@c1_loop:
+        to      r5
+        ldw     (r1)
+        inc     r1
+        inc     r1
+        to      r6
+        ldw     (r1)
+        inc     r1
+        inc     r1
+
+        cb_lmult r5, r3
+        from    r3
+        stw     (r2)
+        inc     r2
+        inc     r2
+
+        dec     r7
+        bne     @c1_loop
+        nop
+        iwt     r15, #@finish_case
+        nop
+
+; ------------------------------------------------------------------------------
+; Case 2: 256-Bucket Z-Radix OT Full Painter's Order (255 -> 0)
+;   Lua populates the 8 canonical osprites_vectors.json commands into $70:A200.
+; ------------------------------------------------------------------------------
+@case_2_ot_sort:
+        call    cb_sprite_ot_build
+        iwt     r1, #255
+        ibt     r2, #0
+        iwt     r7, #(TEST_RESULT + 2)
+        call    record_ot_walk
+        sm      (TEST_RESULT + 0), r8
+        iwt     r15, #@finish_case
+        nop
+
+; ------------------------------------------------------------------------------
+; Case 3: Far Pass (255 .. z_player+1) & Near Pass (z_player .. 0) Split
+;   z_player = 64 from osprites_vectors.json
+; ------------------------------------------------------------------------------
+@case_3_far_near_split:
+        call    cb_sprite_ot_build
+
+        ; Far pass: 255 down to 65 -> TEST_RESULT[0] = count, [1..6] = IDs
+        iwt     r1, #255
+        iwt     r2, #65
+        iwt     r7, #(TEST_RESULT + 2)
+        call    record_ot_walk
+        sm      (TEST_RESULT + 0), r8
+
+        ; Near pass: 64 down to 0 -> TEST_RESULT[8] = count, [9..10] = IDs
+        iwt     r1, #64
+        ibt     r2, #0
+        iwt     r7, #(TEST_RESULT + 18)
+        call    record_ot_walk
+        sm      (TEST_RESULT + 16), r8
+
+        iwt     r15, #@finish_case
+        nop
+
+; ------------------------------------------------------------------------------
+; Case 4: OT Filtering (disabled, dst_w==0, dst_h==0) & z_bucket Clamping (<0, >255)
+; ------------------------------------------------------------------------------
+@case_4_ot_filter_clamp:
+        call    cb_sprite_ot_build
+        iwt     r1, #255
+        ibt     r2, #0
+        iwt     r7, #(TEST_RESULT + 2)
+        call    record_ot_walk
+        sm      (TEST_RESULT + 0), r8
+        iwt     r15, #@finish_case
+        nop
+
+; ------------------------------------------------------------------------------
+; Case 5: Cold-Boot Sentinel ($CB52) & Differential Per-Buffer cb_sprite_clear_fb
+; ------------------------------------------------------------------------------
+@case_5_diff_clear:
+        call    cb_sprite_clear_fb
+        iwt     r15, #@finish_case
+        nop
+
+@finish_case:
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+
+test_stop:
+.export test_stop
+        stop
+        nop
