@@ -1016,17 +1016,17 @@ cb_demo_step_60hz:
 @lat_wr:
         lda     z:cb_demo_ferrari_x
         sta     f:$700000 + CbOamLatch::ferrari_x,x
-        lda     #186                            ; Bottom of Ferrari tires at active Y = 186
+        lda     #168                            ; Center Y=168 -> 40px Rev B Testarossa fits Y=148..188 (<191)
         sta     f:$700000 + CbOamLatch::ferrari_y,x
         lda     z:cb_demo_ferrari_pose
         sta     f:$700000 + CbOamLatch::ferrari_pose,x
         lda     z:cb_demo_ferrari_flags
         sta     f:$700000 + CbOamLatch::ferrari_flags,x
 
-        ; Animate rear-wheel tire smoke puffs behind Ferrari rear tires
+        ; Animate rear-wheel tire smoke puffs symmetrically behind rear tires (Y=172..187)
         lda     z:cb_demo_ferrari_x
         sec
-        sbc     #28
+        sbc     #30                             ; [-30..-14], symmetric with [+14..+30]
         sta     f:$700000 + CbOamLatch::smoke_l_x,x
         lda     #172
         sta     f:$700000 + CbOamLatch::smoke_l_y,x
