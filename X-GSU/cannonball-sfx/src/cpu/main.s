@@ -228,11 +228,17 @@ Main:
         lda     #$00
         jsl     cb_launch_gsu_frame
 
-        ; Mirror Frame 0 HDMA -> WRAM, latch Ferrari OAM & sync BG1 Buffer 0
+        ; Mirror Frame 0 HDMA -> WRAM, sync Frame 0 Ferrari CHR & latch OAM, sync BG1 Buffer 0
         lda     #$00
         jsl     cb_hdma_mirror_sram_to_wram
         lda     #$00
         jsl     cb_hdma_select_buffer
+        lda     f:CB_OUT0_LONG + CB_OUT_OAM_LATCH_OFF + CbOamLatch::ferrari_pose
+        cmp     z:cb_ferrari_vram_pose
+        beq     @boot_oam_latch
+        sta     z:cb_ferrari_target_pose
+        jsl     cb_oam_dma_ferrari_chr
+@boot_oam_latch:
         ldx     #CB_SRAM_OUT0_OFF
         jsl     cb_latch_ferrari_oam
         OAM_memcpy cb_oam_low
@@ -281,11 +287,24 @@ cb_main_frame_60hz:
         lda     z:cb_main_back_buf
         jsl     cb_launch_gsu_frame
 
-        ; 3) Mirror GSU-generated CB_OUT[back_buf] CH1..CH4 HDMA -> EXRAM ($7F)
+        ; 3) Pre-stage Ferrari + Smoke Shadow OAM in active display BEFORE DMA6 mirror
+        ;    (100% interruptible by V=16 cb_virq_display, while cb_dma_state==0 & SCMR==0!)
+        lda     z:cb_main_back_buf
+        and     #$01
+        beq     @latch_out0
+        ldx     #CB_SRAM_OUT1_OFF
+        bra     @do_latch_oam
+@latch_out0:
+        ldx     #CB_SRAM_OUT0_OFF
+@do_latch_oam:
+        jsl     cb_latch_ferrari_oam
+
+        ; 4) Mirror GSU-generated CB_OUT[back_buf] CH1..CH4 HDMA -> EXRAM ($7F) via DMA6
+        ;    (Runs strictly after V=16 and well before V=208 -> never delays either V-IRQ!)
         lda     z:cb_main_back_buf
         jsl     cb_hdma_mirror_sram_to_wram
 
-        ; 4) Submit synchronized BG1 + Road HDMA + Ferrari OAM flip for V=209 IRQ
+        ; 5) Submit synchronized BG1 + Road HDMA + Ferrari OAM flip for V=209 IRQ
         lda     #$00
         xba
         lda     z:cb_main_back_buf
@@ -393,8 +412,10 @@ _cb_init_road_feedback_sram:
         sta     f:CB_OUT1_LONG + CB_OUT_HORIZON_Y_OFF
         sta     f:CB_OUT0_LONG + CB_OUT_DIRTY_LO_OFF
         sta     f:CB_OUT0_LONG + CB_OUT_DIRTY_HI_OFF
+        sta     f:CB_OUT0_LONG + CB_OUT_DIRTY_CNT_OFF
         sta     f:CB_OUT1_LONG + CB_OUT_DIRTY_LO_OFF
         sta     f:CB_OUT1_LONG + CB_OUT_DIRTY_HI_OFF
+        sta     f:CB_OUT1_LONG + CB_OUT_DIRTY_CNT_OFF
         RW a8
         RW_pull
         rts
