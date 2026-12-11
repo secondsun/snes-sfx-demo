@@ -55,10 +55,13 @@ endfunction
 ; Plots one vehicle into the active SCMR=$3D OBJ arena at native 1x1 resolution
 ; using a zero-stall R14-pipelined inner loop (9 cycles/pixel, skips color 0).
 ; In:       CB_OBJ_ZP_* populated, romb set, CMODE = CB_CMODE_NORMAL ($00),
-;           r2 = start arena_y, r7 = u_fp_start, r8 = start arena_x, r9 = vis_w
-; Clobbers: r0..r6, r11..r14, flags
+;           arena_y = start Y (pinned r2 for plot), u_fp_start, arena_x, vis_w
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function _cb_obj_blit_one_hot
+function _cb_obj_blit_one_hot arena_y, u_fp_start, arena_x, vis_w
+        register plot_x = r1, arena_y = r2, mul_lo = r4, mul_b = r6
+        register row_ptr, u_fp, tmp
+
         ibt     r0, #<(-1)
         sms     (CB_OBJ_ZP_PREV_VINT), r0
 
@@ -66,32 +69,32 @@ function _cb_obj_blit_one_hot
         ; Compute v_int = min(v_fp >> 8, src_h - 1), reuse row_ptr if unchanged!
         lms     r0, (CB_OBJ_ZP_VFP)
         hib
-        lms     r11, (CB_OBJ_ZP_SRC_H_M1)
-        cmp     r11
+        lms     tmp, (CB_OBJ_ZP_SRC_H_M1)
+        cmp     tmp
         blt     @ov_clamped
         nop
-        move    r0, r11
+        move    r0, tmp
 @ov_clamped:
-        lms     r11, (CB_OBJ_ZP_PREV_VINT)
-        cmp     r11
+        lms     tmp, (CB_OBJ_ZP_PREV_VINT)
+        cmp     tmp
         bne     @ov_calc
         nop
-        lms     r3, (CB_OBJ_ZP_PREV_RPTR)
+        lms     row_ptr, (CB_OBJ_ZP_PREV_RPTR)
         bra     @ov_adv
         nop
 @ov_calc:
         sms     (CB_OBJ_ZP_PREV_VINT), r0
-        lms     r6, (CB_OBJ_ZP_SRC_W)
+        lms     mul_b, (CB_OBJ_ZP_SRC_W)
         lmult
         lms     r0, (CB_OBJ_ZP_SRC_ADDR)
-        to      r3
-        add     r4
-        sms     (CB_OBJ_ZP_PREV_RPTR), r3
+        to      row_ptr
+        add     mul_lo
+        sms     (CB_OBJ_ZP_PREV_RPTR), row_ptr
 
 @ov_adv:
         lms     r0, (CB_OBJ_ZP_VFP)
-        lms     r11, (CB_OBJ_ZP_VSTEP)
-        add     r11
+        lms     tmp, (CB_OBJ_ZP_VSTEP)
+        add     tmp
         bcc     @ov_vfp_st
         nop
         iwt     r0, #$FFFF
@@ -99,33 +102,33 @@ function _cb_obj_blit_one_hot
         sms     (CB_OBJ_ZP_VFP), r0
 
         ; Pipelined R14 1x1 native pixel loop (CMODE=$00 skips color 0!)
-        move    r1, r8                          ; r1 = arena_x
-        move    r5, r7                          ; r5 = u_fp_start
-        lms     r6, (CB_OBJ_ZP_USTEP)           ; r6 = +-u_step
-        move    r12, r9                         ; r12 = vis_w
+        move    plot_x, arena_x                 ; plot X = arena_x
+        move    u_fp, u_fp_start                ; u_fp = u_fp_start
+        lms     mul_b, (CB_OBJ_ZP_USTEP)        ; mul_b = +-u_step
+        move    r12, vis_w                      ; r12 = vis_w
 
         ; Pre-issue ROM fetch for pixel 0
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
-        with    r5
-        add     r6
+        add     row_ptr
+        with    u_fp
+        add     mul_b
 
         move    r13, r15
 @obj_x_loop:
         getc                                    ; pixel i ready!
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3                              ; start ROM fetch for pixel i+1
-        plot                                    ; plot pixel i at (r1++, r2)
-        with    r5
-        add     r6                              ; advance u_fp (overlaps fetch!)
+        add     row_ptr                         ; start ROM fetch for pixel i+1
+        plot                                    ; plot pixel i at (plot_x++, arena_y)
+        with    u_fp
+        add     mul_b                           ; advance u_fp (overlaps fetch!)
         loop                                    ; (overlaps fetch!)
         nop                                     ; (overlaps fetch! -> 5 cyc before getc!)
 
-        inc     r2
+        inc     arena_y
         lms     r0, (CB_OBJ_ZP_ROWS_REM)
         dec     r0
         sms     (CB_OBJ_ZP_ROWS_REM), r0
@@ -143,35 +146,37 @@ cb_obj_cache_end:
 ; Clears ONLY `obj_tile_rows * 512 B` (0..2,560 B) of the active OBJ arena
 ; ($70:D800 for back_buf==0, $70:E400 for back_buf==1) via 4x-unrolled stw loop.
 ; In:       CannonballSceneDesc::back_buf, CannonballSceneDesc::obj_tile_rows
-; Clobbers: r0..r2, r12, r13, flags
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function _cb_obj_clear_arena
-        lm      r2, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_tile_rows)
-        moves   r2, r2
+        register num_rows, ptr
+
+        lm      num_rows, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_tile_rows)
+        moves   num_rows, num_rows
         bmi     @clr_ret
         nop
         beq     @clr_ret
         nop
-        ibt     r1, #CB_OBJ_MAX_ROWS
-        from    r2
-        cmp     r1
+        ibt     ptr, #CB_OBJ_MAX_ROWS
+        from    num_rows
+        cmp     ptr
         blt     @rows_ok
         nop
-        move    r2, r1
+        move    num_rows, ptr
 @rows_ok:
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::back_buf)
         and     #1
         bne     @clr_buf1
         nop
-        iwt     r1, #CB_SRAM_OBJ_FB0_OFF        ; $70:D800
+        iwt     ptr, #CB_SRAM_OBJ_FB0_OFF       ; $70:D800
         bra     @clr_go
         nop
 @clr_buf1:
-        iwt     r1, #CB_SRAM_OBJ_FB1_OFF        ; $70:E400
+        iwt     ptr, #CB_SRAM_OBJ_FB1_OFF       ; $70:E400
 @clr_go:
-        ; Each row = 512 B = 256 words = 64 iterations of 4 words (r2 << 6)
-        from    r2
-        add     r2
+        ; Each row = 512 B = 256 words = 64 iterations of 4 words (num_rows << 6)
+        from    num_rows
+        add     num_rows
         .repeat 5
             add r0
         .endrepeat
@@ -180,19 +185,19 @@ function _cb_obj_clear_arena
 
         cache
         move    r13, r15
-        stw     (r1)
-        inc     r1
-        inc     r1
-        stw     (r1)
-        inc     r1
-        inc     r1
-        stw     (r1)
-        inc     r1
-        inc     r1
-        stw     (r1)
-        inc     r1
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        stw     (ptr)
+        inc     ptr
         loop
-        inc     r1
+        inc     ptr
 
 @clr_ret:
         return
@@ -208,9 +213,12 @@ endfunction
 ; In:       CannonballSceneDesc at $70:0200, CbObjVehicleCmd queue at $70:F000,
 ;           SCMR = $3D and SCBR = $36/$39 configured by 65816
 ; Out:      Active OBJ arena populated in Bank $70 (caller runs rpix;rpix+8 NOP+stop)
-; Clobbers: r0..r9, r11..r14, flags
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function cb_obj_render_vehicles
+        register cmd_ptr, ptr, tmp, flags
+        register arena_x, arena_y, vis_w, dst_h, u_step, u_fp_start
+
         ibt     r0, #$00
         ramb
         ibt     r0, #CB_CMODE_NORMAL            ; Color 0 transparent
@@ -220,20 +228,20 @@ function cb_obj_render_vehicles
         call    _cb_obj_clear_arena
 
         ; 2. Validate obj_veh_count in [1 .. CB_MAX_OBJ_VEHICLES (8)]
-        lm      r1, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_veh_count)
-        moves   r1, r1
+        lm      ptr, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_veh_count)
+        moves   ptr, ptr
         bmi     @obj_done_tramp
         nop
         beq     @obj_done_tramp
         nop
-        ibt     r2, #CB_MAX_OBJ_VEHICLES
-        from    r1
-        cmp     r2
+        ibt     tmp, #CB_MAX_OBJ_VEHICLES
+        from    ptr
+        cmp     tmp
         blt     @vc_ok
         nop
-        move    r1, r2
+        move    ptr, tmp
 @vc_ok:
-        sms     (CB_OBJ_ZP_CMD_REM), r1
+        sms     (CB_OBJ_ZP_CMD_REM), ptr
         iwt     r0, #CB_SRAM_OBJ_QUEUE_OFF      ; $70:F000
         sms     (CB_OBJ_ZP_CMD_PTR), r0
 
@@ -250,107 +258,107 @@ function cb_obj_render_vehicles
         nop
 
 @veh_loop:
-        lms     r8, (CB_OBJ_ZP_CMD_PTR)
+        lms     cmd_ptr, (CB_OBJ_ZP_CMD_PTR)
 
         ; Check CB_SPR_FLAG_ENABLED ($0080)
-        ibt     r1, #CbObjVehicleCmd::flags
-        with    r1
-        add     r8
-        to      r9
-        ldw     (r1)                            ; r9 = flags
-        iwt     r2, #CB_SPR_FLAG_ENABLED
-        from    r9
-        and     r2
+        ibt     ptr, #CbObjVehicleCmd::flags
+        with    ptr
+        add     cmd_ptr
+        to      flags
+        ldw     (ptr)
+        iwt     tmp, #CB_SPR_FLAG_ENABLED
+        from    flags
+        and     tmp
         beq     @veh_next_tramp
         nop
 
         ; Validate src_w (+12) > 0 and src_h (+14) > 0
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::src_w
-        to      r2
-        ldw     (r1)
-        moves   r2, r2
+        to      tmp
+        ldw     (ptr)
+        moves   tmp, tmp
         bmi     @veh_next_tramp
         nop
         beq     @veh_next_tramp
         nop
-        sms     (CB_OBJ_ZP_SRC_W), r2
+        sms     (CB_OBJ_ZP_SRC_W), tmp
 
-        inc     r1
-        inc     r1
-        to      r3
-        ldw     (r1)
-        moves   r3, r3
+        inc     ptr
+        inc     ptr
+        to      tmp
+        ldw     (ptr)
+        moves   tmp, tmp
         bmi     @veh_next_tramp
         nop
         beq     @veh_next_tramp
         nop
-        from    r3
+        from    tmp
         sub     #1
         sms     (CB_OBJ_ZP_SRC_H_M1), r0
 
         ; Validate & clamp arena_x (+0), dst_w (+4) inside [0 .. 128)
-        to      r4
-        ldw     (r8)                            ; r4 = arena_x
-        moves   r4, r4
+        to      arena_x
+        ldw     (cmd_ptr)                       ; arena_x
+        moves   arena_x, arena_x
         bmi     @veh_next_tramp
         nop
-        iwt     r1, #CB_OBJ_ARENA_W
-        from    r4
-        cmp     r1
+        iwt     ptr, #CB_OBJ_ARENA_W
+        from    arena_x
+        cmp     ptr
         bge     @veh_next_tramp
         nop
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::dst_w
-        to      r5
-        ldw     (r1)                            ; r5 = dst_w
-        moves   r5, r5
+        to      vis_w
+        ldw     (ptr)                           ; dst_w
+        moves   vis_w, vis_w
         bmi     @veh_next_tramp
         nop
         beq     @veh_next_tramp
         nop
-        iwt     r1, #CB_OBJ_ARENA_W
-        from    r1
-        sub     r4                              ; max_w = 128 - arena_x
-        cmp     r5
+        iwt     ptr, #CB_OBJ_ARENA_W
+        from    ptr
+        sub     arena_x                         ; max_w = 128 - arena_x
+        cmp     vis_w
         bge     @vw_ok
         nop
-        move    r5, r0                          ; clamp vis_w <= 128 - arena_x
+        move    vis_w, r0                       ; clamp vis_w <= 128 - arena_x
 @vw_ok:
 
         ; Validate & clamp arena_y (+2), dst_h (+6) inside [0 .. 40)
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::arena_y
-        to      r2
-        ldw     (r1)                            ; r2 = arena_y
-        moves   r2, r2
+        to      arena_y
+        ldw     (ptr)                           ; arena_y
+        moves   arena_y, arena_y
         bmi     @veh_next_tramp
         nop
-        ibt     r1, #CB_OBJ_ARENA_H
-        from    r2
-        cmp     r1
+        ibt     ptr, #CB_OBJ_ARENA_H
+        from    arena_y
+        cmp     ptr
         bge     @veh_next_tramp
         nop
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::dst_h
-        to      r6
-        ldw     (r1)                            ; r6 = dst_h
-        moves   r6, r6
+        to      dst_h
+        ldw     (ptr)                           ; dst_h
+        moves   dst_h, dst_h
         bmi     @veh_next_mid
         nop
         beq     @veh_next_mid
         nop
-        ibt     r1, #CB_OBJ_ARENA_H
-        from    r1
-        sub     r2                              ; max_h = 40 - arena_y
-        cmp     r6
+        ibt     ptr, #CB_OBJ_ARENA_H
+        from    ptr
+        sub     arena_y                         ; max_h = 40 - arena_y
+        cmp     dst_h
         bge     @vh_ok
         nop
-        move    r6, r0
+        move    dst_h, r0
 @vh_ok:
         bra     @vh_go
         nop
@@ -358,66 +366,64 @@ function cb_obj_render_vehicles
         iwt     r15, #@veh_next
         nop
 @vh_go:
-        sms     (CB_OBJ_ZP_ROWS_REM), r6
+        sms     (CB_OBJ_ZP_ROWS_REM), dst_h
 
         ; Setup v_fp = 0, v_step (+18), u_step (+16) + HFLIP handling
         ibt     r0, #0
         sms     (CB_OBJ_ZP_VFP), r0
 
-        ibt     r1, #CbObjVehicleCmd::v_step
-        with    r1
-        add     r8
-        ldw     (r1)
+        ibt     ptr, #CbObjVehicleCmd::v_step
+        with    ptr
+        add     cmd_ptr
+        ldw     (ptr)
         sms     (CB_OBJ_ZP_VSTEP), r0
 
-        ibt     r1, #CbObjVehicleCmd::u_step
-        with    r1
-        add     r8
-        to      r3
-        ldw     (r1)                            ; r3 = u_step
+        ibt     ptr, #CbObjVehicleCmd::u_step
+        with    ptr
+        add     cmd_ptr
+        to      u_step
+        ldw     (ptr)
 
-        from    r9
+        from    flags
         and     #CB_SPR_FLAG_HFLIP
         bne     @veh_hflip
         nop
-        sms     (CB_OBJ_ZP_USTEP), r3
-        ibt     r7, #0                          ; u_fp_start = 0
+        sms     (CB_OBJ_ZP_USTEP), u_step
+        ibt     u_fp_start, #0                  ; u_fp_start = 0
         bra     @veh_rom_cfg
         nop
 
 @veh_hflip:
         ibt     r0, #0
-        sub     r3
+        sub     u_step
         sms     (CB_OBJ_ZP_USTEP), r0           ; -u_step
         lms     r0, (CB_OBJ_ZP_SRC_W)
         lob
         swap
-        to      r7
+        to      u_fp_start
         sub     #1                              ; u_fp_start = (src_w << 8) - 1
 
 @veh_rom_cfg:
         ; Bind raw unquantized traffic ROM bank & offset
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::src_bank
-        ldw     (r1)
+        ldw     (ptr)
         romb
 
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::src_addr
-        ldw     (r1)
+        ldw     (ptr)
         sms     (CB_OBJ_ZP_SRC_ADDR), r0
 
-        ; Invoke cached native 1x1 blitter: r2=arena_y, r7=u_fp_start, r8=arena_x, r9=vis_w
-        move    r8, r4
-        move    r9, r5
-        call    _cb_obj_blit_one_hot
+        ; Invoke cached native 1x1 blitter
+        call    _cb_obj_blit_one_hot arena_y, u_fp_start, arena_x, vis_w
 
 @veh_next:
         lms     r0, (CB_OBJ_ZP_CMD_PTR)
-        ibt     r1, #.sizeof(CbObjVehicleCmd)
-        add     r1
+        ibt     ptr, #.sizeof(CbObjVehicleCmd)
+        add     ptr
         sms     (CB_OBJ_ZP_CMD_PTR), r0
         lms     r0, (CB_OBJ_ZP_CMD_REM)
         dec     r0

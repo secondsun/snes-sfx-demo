@@ -10,9 +10,9 @@
 ;      cb_blit_cache_start) invoked ONCE in `cb_sprite_walk_ot_range` — ZERO
 ;      per-sprite cache flushes!
 ;   2. Compact <= 512 B hot kernel `_cb_blit_hot_kernel` using Bank $70 ZP
-;      (`lms`/`sms`) scratch, row-pointer memoization (`PREV_VINT`/`PREV_RPTR`),
-;      same-row fast path (`@pair_x_same`: 10 cyc/pair, 1 ROM fetch -> plot;plot),
-;      and R14-pipelined different-row path (`@pair_x_diff`: 0-stall odd fetch).
+;      (`lms`/`sms`) scratch, same-row fast path (`@pair_x_same`: 10 cyc/pair,
+;      1 ROM fetch -> plot;plot), and R14-pipelined different-row path
+;      (`@pair_x_diff`: 0-stall odd fetch).
 ;   3. Interleaved Z-radix OT dispatch supports both `CbSpriteCmd` ($A200..$B1FF)
 ;      and conditional Pass 1 `CbObjVehicleCmd` BG1 silhouette punch proxy nodes
 ;      (`CB_OBJ_PUNCH_NODES`, $B240..$B27F).
@@ -54,136 +54,138 @@ endfunction
 ; Hot paired-scanline (2N / 2N+1) normal blitter leaf with 1-shot 2-zone
 ; trunk/trim switch AND cached shared single-scanline (lead/trail) helper,
 ; residing strictly inside [cb_blit_cache_start .. cb_blit_cache_end] (<= 512 B).
-; In:       CB_SPR_ZP_* populated (SPLIT_V = $FFFF or 2..254), romb = src_bank,
-;           CMODE = normal, r7 = u_fp_start, r8 = gx_start (2*lx0), r9 = vis_w
-; Clobbers: r0..r6, r11..r14, flags
+; In:       CB_SPR_ZP_* populated (SPLIT_V = $7FFF or 2..254), romb = src_bank,
+;           CMODE = normal, u_fp_start, gx_start (2*lx0), vis_w
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function _cb_blit_hot_kernel
+function _cb_blit_hot_kernel u_fp_start, gx_start, vis_w
+        register plot_x = r1, plot_y = r2, mul_lo = r4, mul_b = r6
+        register row_even, u_fp, v_fp, v_int_e, src_addr
+
         ; --- Step A: Optional Leading Odd Scanline (when y0 & 1 == 1) ---
-        lms     r2, (CB_SPR_ZP_Y0)
-        from    r2
+        lms     plot_y, (CB_SPR_ZP_Y0)
+        from    plot_y
         and     #1
         beq     @lead_done
         nop
-        with    r2
-        lsr                                     ; r2 = GSU Y = y0 >> 1
+        with    plot_y
+        lsr                                     ; plot_y = GSU Y = y0 >> 1
         ibt     r0, #2                          ; mode 2 = leading odd line
         sms     (CB_SPR_ZP_TRAIL), r0
-        from    r8
-        to      r1
-        add     #1                              ; r1 = 2*lx0 + 1 (odd col)
+        from    gx_start
+        to      plot_x
+        add     #1                              ; plot_x = 2*lx0 + 1 (odd col)
         iwt     r15, #@single_line_go
         nop
 
 @lead_done:
         ; --- Step B: Compute Full (2N, 2N+1) Pair Count & Trailing Even Flag ---
-        lms     r2, (CB_SPR_ZP_Y0)              ; Guaranteed EVEN (or == y1)
+        lms     plot_y, (CB_SPR_ZP_Y0)          ; Guaranteed EVEN (or == y1)
         lms     r0, (CB_SPR_ZP_Y1)
-        sub     r2                              ; r0 = rem_lines >= 0
-        move    r11, r0
+        sub     plot_y                          ; r0 = rem_lines >= 0
+        move    v_fp, r0
         and     #1
         sms     (CB_SPR_ZP_TRAIL), r0
 
-        with    r2
-        lsr                                     ; r2 = starting GSU Y = y0 >> 1
-        from    r11
+        with    plot_y
+        lsr                                     ; plot_y = starting GSU Y = y0 >> 1
+        from    v_fp
         lsr                                     ; r0 = pair_cnt = rem_lines >> 1
         bne     @have_pairs
         nop
         iwt     r15, #@pairs_done_novfp
         nop
 @have_pairs:
-        add     r2                              ; r0 = gsu_y_end = r2 + pair_cnt
-        lms     r11, (CB_SPR_ZP_FLAGS)
-        from    r11
-        to      r11
+        add     plot_y                          ; r0 = gsu_y_end = plot_y + pair_cnt
+        lms     v_fp, (CB_SPR_ZP_FLAGS)
+        with    v_fp
         and     #CB_SPR_FLAG_FAST_2Y
         beq     @pair_init_norm
         nop
         ; FAST_2Y mode: tag bit 15 of PAIR_CNT, pre-double VSTEP once!
-        iwt     r1, #$8000
-        or      r1
+        iwt     plot_x, #$8000
+        or      plot_x
         sms     (CB_SPR_ZP_PAIR_CNT), r0
         lms     r0, (CB_SPR_ZP_VSTEP)
         add     r0
         sms     (CB_SPR_ZP_VSTEP), r0
-        lms     r11, (CB_SPR_ZP_VFP)            ; r11 = live running v_fp!
+        lms     v_fp, (CB_SPR_ZP_VFP)           ; live running v_fp!
         bra     @pair_loop_f2y
         nop
 @pair_init_norm:
         sms     (CB_SPR_ZP_PAIR_CNT), r0        ; holds gsu_y_end (bit 15 = 0)
-        lms     r11, (CB_SPR_ZP_VFP)            ; r11 = live running v_fp!
+        lms     v_fp, (CB_SPR_ZP_VFP)           ; live running v_fp!
 
         ; --- Step C: Hot Paired-Scanline (2N & 2N+1) Loop (6 LMS, 0 SMS/row!) ---
 @pair_loop:
-        ; 1) v_int_even -> r13 (guaranteed < src_h by floor reciprocal_table!)
-        from    r11
+        ; 1) v_int_even (guaranteed < src_h by floor reciprocal_table!)
+        from    v_fp
         hib
-        move    r13, r0                         ; r13 = v_int_even
+        move    v_int_e, r0
 
         ; 1b) 1-Shot 2-Zone Trunk Switch
         lms     r0, (CB_SPR_ZP_SPLIT_V)
-        from    r13
+        from    v_int_e
         cmp     r0
         blt     @pe_no_trunk
         nop
-        lms     r7, (CB_SPR_ZP_TRUNK_UFP)
-        lms     r8, (CB_SPR_ZP_TRUNK_GX)
-        lms     r9, (CB_SPR_ZP_TRUNK_W)
+        lms     u_fp_start, (CB_SPR_ZP_TRUNK_UFP)
+        lms     gx_start, (CB_SPR_ZP_TRUNK_GX)
+        lms     vis_w, (CB_SPR_ZP_TRUNK_W)
         iwt     r0, #$7FFF
         sms     (CB_SPR_ZP_SPLIT_V), r0
-        moves   r9, r9
+        moves   vis_w, vis_w
         bne     @pe_no_trunk
         nop
         return                                  ; Trunk clipped off-screen -> skip rest!
 @pe_no_trunk:
-        lms     r6, (CB_SPR_ZP_SRC_W)           ; r6 = src_w
-        lms     r12, (CB_SPR_ZP_SRC_ADDR)       ; r12 = src_addr
-        from    r13
-        lmult                                   ; r4 = v_int_even * src_w (r6)
-        from    r12
-        to      r3
-        add     r4                              ; r3 = row_even_ptr
+        lms     mul_b, (CB_SPR_ZP_SRC_W)        ; src_w
+        lms     src_addr, (CB_SPR_ZP_SRC_ADDR)  ; src_addr
+        from    v_int_e
+        lmult                                   ; mul_lo = v_int_even * src_w
+        from    src_addr
+        to      row_even
+        add     mul_lo                          ; row_even_ptr
 
-        ; 2) Advance live v_fp (r11) for odd row and next pair (ZERO SMS!)
-        lms     r1, (CB_SPR_ZP_VSTEP)
-        with    r11
-        add     r1                              ; r11 = v_fp_odd
-        from    r11
+        ; 2) Advance live v_fp for odd row and next pair (ZERO SMS!)
+        lms     plot_x, (CB_SPR_ZP_VSTEP)
+        with    v_fp
+        add     plot_x                          ; v_fp_odd
+        from    v_fp
         hib                                     ; r0 = v_int_odd
-        with    r11
-        add     r1                              ; r11 = next pair v_fp
+        with    v_fp
+        add     plot_x                          ; next pair v_fp
 
-        cmp     r13
+        cmp     v_int_e
         beq     @pair_x_same_go
         nop
 @po_diff_row:
-        lmult                                   ; r4 = v_int_odd (r0) * src_w (r6)
-        with    r4
-        add     r12                             ; r4 = row_odd_ptr
+        lmult                                   ; mul_lo = v_int_odd (r0) * src_w
+        with    mul_lo
+        add     src_addr                        ; mul_lo = row_odd_ptr
 
         ; --- General Path: row_even != row_odd (R14-pipelined, 0-stall odd fetch!) ---
-        move    r1, r8
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
-        from    r5
+        move    plot_x, gx_start
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
+        from    u_fp
         hib
         to      r14
-        add     r3
+        add     row_even
         move    r13, r15
 @pair_x_diff:
         getc
         to      r14
-        add     r4
-        with    r5
-        add     r6
+        add     mul_lo
+        with    u_fp
+        add     mul_b
         plot
-        from    r5
+        from    u_fp
         hib
         getc
         to      r14
-        add     r3
+        add     row_even
         loop
         plot
         bra     @pair_next
@@ -191,98 +193,98 @@ function _cb_blit_hot_kernel
 
         ; --- FAST_2Y Outer Loop (distant sprites: 4 LMS, 0 SMS, 1 ROM fetch/pair!) ---
 @pair_loop_f2y:
-        from    r11
+        from    v_fp
         hib
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         lmult
-        lms     r12, (CB_SPR_ZP_SRC_ADDR)
-        from    r12
-        to      r3
-        add     r4
-        lms     r1, (CB_SPR_ZP_VSTEP)           ; pre-doubled 2*v_step
-        with    r11
-        add     r1
+        lms     src_addr, (CB_SPR_ZP_SRC_ADDR)
+        from    src_addr
+        to      row_even
+        add     mul_lo
+        lms     plot_x, (CB_SPR_ZP_VSTEP)       ; pre-doubled 2*v_step
+        with    v_fp
+        add     plot_x
 
 @pair_x_same_go:
         ; --- Fast Path: row_even == row_odd (10 cycles / pair, ZERO R14 stalls!) ---
-        move    r1, r8
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
-        from    r5
+        move    plot_x, gx_start
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
+        from    u_fp
         hib
         to      r14
-        add     r3
-        with    r5
-        add     r6
+        add     row_even
+        with    u_fp
+        add     mul_b
         move    r13, r15
 @pair_x_same:
         getc
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
+        add     row_even
         plot
-        with    r5
-        add     r6
+        with    u_fp
+        add     mul_b
         loop
         plot
 
 @pair_next:
-        inc     r2
+        inc     plot_y
         lms     r0, (CB_SPR_ZP_PAIR_CNT)        ; bit 15 = FAST_2Y, lo byte = gsu_y_end
-        move    r1, r0
+        move    plot_x, r0
         lob
-        cmp     r2
+        cmp     plot_y
         beq     @pairs_done
         nop
-        moves   r1, r1
+        moves   plot_x, plot_x
         bmi     @pair_loop_f2y
         nop
         iwt     r15, #@pair_loop
         nop
 
 @pairs_done:
-        sms     (CB_SPR_ZP_VFP), r11            ; Commit final v_fp for optional Step D
+        sms     (CB_SPR_ZP_VFP), v_fp           ; Commit final v_fp for optional Step D
 @pairs_done_novfp:
         ; --- Step D: Optional Trailing Even Scanline (when rem_lines & 1 == 1) ---
         lms     r0, (CB_SPR_ZP_TRAIL)
         moves   r0, r0
         beq     @hot_ret
         nop
-        move    r1, r8                          ; r1 = 2*lx0 (even col)
+        move    plot_x, gx_start                ; plot_x = 2*lx0 (even col)
 
         ; --- Shared 100%-Cached Single-Scanline Loop (Step A & Step D!) ---
 @single_line_go:
         lms     r0, (CB_SPR_ZP_VFP)
         hib
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         lmult
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
-        to      r3
-        add     r4
+        to      row_even
+        add     mul_lo
 
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
-        from    r5
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
+        from    u_fp
         hib
         to      r14
-        add     r3
-        with    r5
-        add     r6
+        add     row_even
+        with    u_fp
+        add     mul_b
         move    r13, r15
 @sl_x_norm:
         getc
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
+        add     row_even
         plot
-        with    r5
-        add     r6
+        with    u_fp
+        add     mul_b
         loop
-        inc     r1
+        inc     plot_x
 
         ; If mode == 2 (leading odd line), advance v_fp & y0 and resume at @lead_done!
         lms     r0, (CB_SPR_ZP_TRAIL)
@@ -290,8 +292,8 @@ function _cb_blit_hot_kernel
         beq     @hot_ret
         nop
         lms     r0, (CB_SPR_ZP_VFP)
-        lms     r11, (CB_SPR_ZP_VSTEP)
-        add     r11
+        lms     v_fp, (CB_SPR_ZP_VSTEP)
+        add     v_fp
         sms     (CB_SPR_ZP_VFP), r0
         lms     r0, (CB_SPR_ZP_Y0)
         inc     r0
@@ -306,62 +308,70 @@ endfunction
 ; ------------------------------------------------------------------------------
 ; _cb_ot_find_nonempty (lives INSIDE [cb_blit_cache_start .. cb_blit_cache_end]!)
 ; Scans descending OT buckets in 7 cached FX3 cycles/empty-bucket!
-; In:       r3 = &ot_head[cur], r12 = remaining buckets to scan (>= 1)
-; Out:      r1 = head node ptr (0 if none), r3 = next bucket ptr, r12 = rem after match
-; Clobbers: r1, r3, r12, r13, flags
+; In:       bkt_ptr = &ot_head[cur], bkt_rem = remaining buckets to scan (>= 1)
+; Out:      head_node = head node ptr (0 if none),
+;           CB_SPR_ZP_TMP0 = next bucket ptr, CB_SPR_ZP_TMP1 = rem after match
+; Clobbers: r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function _cb_ot_find_nonempty
+function _cb_ot_find_nonempty bkt_ptr, bkt_rem : head_node
+        move    r12, bkt_rem
         move    r13, r15
 @ot_f_loop:
-        to      r1
-        ldw     (r3)
-        moves   r1, r1
+        to      head_node
+        ldw     (bkt_ptr)
+        moves   head_node, head_node
         bne     @ot_f_hit
         nop
-        dec     r3
+        dec     bkt_ptr
         loop
-        dec     r3
-        ibt     r1, #0
-        return
+        dec     bkt_ptr
+        ibt     head_node, #0
+        bra     @ot_f_store
+        nop
 @ot_f_hit:
-        dec     r3
-        dec     r3
+        dec     bkt_ptr
+        dec     bkt_ptr
         dec     r12
-        return
+@ot_f_store:
+        sms     (CB_SPR_ZP_TMP0), bkt_ptr
+        sms     (CB_SPR_ZP_TMP1), r12
+        return  head_node
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; _cb_mark_dirty_cached (lives INSIDE [cb_blit_cache_start .. cb_blit_cache_end]!)
-; Updates ZP dirty column mask [cx0..cx1] (0..31) & ZP blit counter in pure
-; cached registers with ZERO ROM reads and ZERO uncached calls!
-; In:       r1 = cx0 (0..31), r2 = cx1 (0..31), cx0 <= cx1
-; Out:      CB_SPR_ZP_DIRTY_LO/HI updated, CB_SPR_ZP_BLIT_CNT++
-; Clobbers: r0, r3, r4, r12, r13, flags (preserves r1, r2, r8, r9)
+; Updates ZP dirty column mask [cx0..cx1] (0..31) & per-column max bottom Y in
+; pure cached registers with ZERO ROM reads and ZERO uncached calls!
+; In:       cx0 (0..31), cx1 (0..31), cx0 <= cx1
+; Out:      CB_SPR_ZP_DIRTY_LO/HI and CB_SPR_COL_MAX_Y updated
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function _cb_mark_dirty_cached
+function _cb_mark_dirty_cached cx0, cx1
+        register col_ptr, max_y, tmp, mask_acc
+
         ; 1. Update exact per-column max bottom Y (CB_SPR_COL_MAX_Y[cx0..cx1]) inside 512B cache
-        from    r2
-        sub     r1
+        from    cx1
+        sub     cx0
         add     #1
         move    r12, r0
-        lms     r4, (CB_SPR_ZP_Y1)
-        iwt     r3, #CB_SPR_COL_MAX_Y
-        with    r3
-        add     r1
+        lms     max_y, (CB_SPR_ZP_Y1)
+        iwt     col_ptr, #CB_SPR_COL_MAX_Y
+        with    col_ptr
+        add     cx0
         move    r13, r15
 @md_maxy_loop:
-        ldb     (r3)
-        cmp     r4
+        ldb     (col_ptr)
+        cmp     max_y
         bge     @md_maxy_next
         nop
-        from    r4
-        stb     (r3)
+        from    max_y
+        stb     (col_ptr)
 @md_maxy_next:
         loop
-        inc     r3
+        inc     col_ptr
 
         ; 2. Set dirty column mask bits [cx0..cx1] in CB_SPR_ZP_DIRTY_LO/HI
-        from    r1
+        from    cx0
         and     #15
         move    r12, r0
         ibt     r0, #1
@@ -372,53 +382,53 @@ function _cb_mark_dirty_cached
         loop
         add     r0
 @md_bit_ok:
-        move    r3, r0
+        move    tmp, r0
 
-        from    r2
-        sub     r1
+        from    cx1
+        sub     cx0
         add     #1
         move    r12, r0
-        ibt     r4, #0
-        move    r0, r3
-        ibt     r3, #16
-        from    r1
-        cmp     r3
+        ibt     mask_acc, #0
+        move    r0, tmp
+        ibt     tmp, #16
+        from    cx0
+        cmp     tmp
         bge     @md_hi_start
         nop
 
         move    r13, r15
 @md_lo_loop:
-        to      r4
-        or      r4
+        to      mask_acc
+        or      mask_acc
         add     r0
         beq     @md_cross_hi
         nop
         loop
         nop
         lms     r0, (CB_SPR_ZP_DIRTY_LO)
-        or      r4
+        or      mask_acc
         sms     (CB_SPR_ZP_DIRTY_LO), r0
         return
 
 @md_cross_hi:
         lms     r0, (CB_SPR_ZP_DIRTY_LO)
-        or      r4
+        or      mask_acc
         sms     (CB_SPR_ZP_DIRTY_LO), r0
         dec     r12
         beq     @md_ret
         nop
         ibt     r0, #1
-        ibt     r4, #0
+        ibt     mask_acc, #0
 
 @md_hi_start:
         move    r13, r15
 @md_hi_loop:
-        to      r4
-        or      r4
+        to      mask_acc
+        or      mask_acc
         loop
         add     r0
         lms     r0, (CB_SPR_ZP_DIRTY_HI)
-        or      r4
+        or      mask_acc
         sms     (CB_SPR_ZP_DIRTY_HI), r0
 @md_ret:
         return
@@ -429,65 +439,69 @@ cb_blit_cache_end:
 
 ; ==============================================================================
 ; Shadow-Mode Fallback Kernel (Outside 512B Normal Cache Window)
+; In:       CB_SPR_ZP_* populated, romb = src_bank, u_fp_start, gx_start, vis_w
 ; ==============================================================================
-function _cb_blit_shadow_kernel
+function _cb_blit_shadow_kernel u_fp_start, gx_start, vis_w
+        register plot_x = r1, plot_y = r2, mul_lo = r4, mul_b = r6
+        register row_even, u_fp, tmp
+
         ; Step A: Optional Leading Odd Scanline (shadow = color 1)
-        lms     r2, (CB_SPR_ZP_Y0)
-        from    r2
+        lms     plot_y, (CB_SPR_ZP_Y0)
+        from    plot_y
         and     #1
         beq     @sh_lead_done
         nop
 
-        with    r2
+        with    plot_y
         lsr
         lms     r0, (CB_SPR_ZP_VFP)
         hib
-        lms     r11, (CB_SPR_ZP_SRC_H_M1)
-        cmp     r11
+        lms     tmp, (CB_SPR_ZP_SRC_H_M1)
+        cmp     tmp
         blt     @sh_lv_ok
         nop
-        move    r0, r11
+        move    r0, tmp
 @sh_lv_ok:
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         lmult
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
-        to      r3
-        add     r4
+        to      row_even
+        add     mul_lo
 
         lms     r0, (CB_SPR_ZP_VFP)
-        lms     r11, (CB_SPR_ZP_VSTEP)
-        add     r11
+        lms     tmp, (CB_SPR_ZP_VSTEP)
+        add     tmp
         bcc     @sh_lvfp_st
         nop
         iwt     r0, #$FFFF
 @sh_lvfp_st:
         sms     (CB_SPR_ZP_VFP), r0
 
-        from    r8
-        to      r1
+        from    gx_start
+        to      plot_x
         add     #1
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
         move    r13, r15
 @sh_lead_x:
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
-        to      r11
+        add     row_even
+        to      tmp
         getb
-        moves   r11, r11
+        moves   tmp, tmp
         beq     @sh_l0
         nop
-        ibt     r11, #1
+        ibt     tmp, #1
 @sh_l0:
-        from    r11
+        from    tmp
         color
         plot
-        inc     r1
-        with    r5
-        add     r6
+        inc     plot_x
+        with    u_fp
+        add     mul_b
         loop
         nop
 
@@ -496,15 +510,15 @@ function _cb_blit_shadow_kernel
         sms     (CB_SPR_ZP_Y0), r0
 
 @sh_lead_done:
-        lms     r2, (CB_SPR_ZP_Y0)
+        lms     plot_y, (CB_SPR_ZP_Y0)
         lms     r0, (CB_SPR_ZP_Y1)
-        sub     r2
-        move    r11, r0
+        sub     plot_y
+        move    tmp, r0
         and     #1
         sms     (CB_SPR_ZP_TRAIL), r0
-        with    r2
+        with    plot_y
         lsr
-        from    r11
+        from    tmp
         lsr
         sms     (CB_SPR_ZP_PAIR_CNT), r0
         bne     @sh_pair_loop
@@ -515,21 +529,21 @@ function _cb_blit_shadow_kernel
 @sh_pair_loop:
         lms     r0, (CB_SPR_ZP_VFP)
         hib
-        lms     r11, (CB_SPR_ZP_SRC_H_M1)
-        cmp     r11
+        lms     tmp, (CB_SPR_ZP_SRC_H_M1)
+        cmp     tmp
         blt     @sh_pe_ok
         nop
-        move    r0, r11
+        move    r0, tmp
 @sh_pe_ok:
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         lmult
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
-        to      r3
-        add     r4
+        to      row_even
+        add     mul_lo
 
         lms     r0, (CB_SPR_ZP_VFP)
-        lms     r11, (CB_SPR_ZP_VSTEP)
-        add     r11
+        lms     tmp, (CB_SPR_ZP_VSTEP)
+        add     tmp
         bcc     @sh_pev_st
         nop
         iwt     r0, #$FFFF
@@ -537,64 +551,64 @@ function _cb_blit_shadow_kernel
         sms     (CB_SPR_ZP_VFP), r0
 
         hib
-        lms     r11, (CB_SPR_ZP_SRC_H_M1)
-        cmp     r11
+        lms     tmp, (CB_SPR_ZP_SRC_H_M1)
+        cmp     tmp
         blt     @sh_po_ok
         nop
-        move    r0, r11
+        move    r0, tmp
 @sh_po_ok:
         lmult
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
-        with    r4
+        with    mul_lo
         add     r0
 
         lms     r0, (CB_SPR_ZP_VFP)
-        lms     r11, (CB_SPR_ZP_VSTEP)
-        add     r11
+        lms     tmp, (CB_SPR_ZP_VSTEP)
+        add     tmp
         bcc     @sh_pov_st
         nop
         iwt     r0, #$FFFF
 @sh_pov_st:
         sms     (CB_SPR_ZP_VFP), r0
 
-        move    r1, r8
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
+        move    plot_x, gx_start
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
         move    r13, r15
 @sh_pair_x:
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
-        to      r11
+        add     row_even
+        to      tmp
         getb
-        moves   r11, r11
+        moves   tmp, tmp
         beq     @sh_pe0
         nop
-        ibt     r11, #1
+        ibt     tmp, #1
 @sh_pe0:
-        from    r11
+        from    tmp
         color
         plot
         to      r14
-        add     r4
-        to      r11
+        add     mul_lo
+        to      tmp
         getb
-        moves   r11, r11
+        moves   tmp, tmp
         beq     @sh_po0
         nop
-        ibt     r11, #1
+        ibt     tmp, #1
 @sh_po0:
-        from    r11
+        from    tmp
         color
         plot
-        with    r5
-        add     r6
+        with    u_fp
+        add     mul_b
         loop
         nop
 
-        inc     r2
+        inc     plot_y
         lms     r0, (CB_SPR_ZP_PAIR_CNT)
         dec     r0
         sms     (CB_SPR_ZP_PAIR_CNT), r0
@@ -611,41 +625,41 @@ function _cb_blit_shadow_kernel
 
         lms     r0, (CB_SPR_ZP_VFP)
         hib
-        lms     r11, (CB_SPR_ZP_SRC_H_M1)
-        cmp     r11
+        lms     tmp, (CB_SPR_ZP_SRC_H_M1)
+        cmp     tmp
         blt     @sh_tv_ok
         nop
-        move    r0, r11
+        move    r0, tmp
 @sh_tv_ok:
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         lmult
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
-        to      r3
-        add     r4
+        to      row_even
+        add     mul_lo
 
-        move    r1, r8
-        move    r5, r7
-        lms     r6, (CB_SPR_ZP_USTEP)
-        move    r12, r9
+        move    plot_x, gx_start
+        move    u_fp, u_fp_start
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        move    r12, vis_w
         move    r13, r15
 @sh_trail_x:
-        from    r5
+        from    u_fp
         hib
         to      r14
-        add     r3
-        to      r11
+        add     row_even
+        to      tmp
         getb
-        moves   r11, r11
+        moves   tmp, tmp
         beq     @sh_t0
         nop
-        ibt     r11, #1
+        ibt     tmp, #1
 @sh_t0:
-        from    r11
+        from    tmp
         color
         plot
-        inc     r1
-        with    r5
-        add     r6
+        inc     plot_x
+        with    u_fp
+        add     mul_b
         loop
         nop
 
@@ -657,266 +671,268 @@ endfunction
 ; cb_sprite_blit_cmd
 ; Clips a single CbSpriteCmd, updates dirty_col_mask, initializes ZP blitter
 ; state, and dispatches into the pre-cached _cb_blit_hot_kernel (ZERO cache flush).
-; In:       r1 = Bank $70 byte offset of CbSpriteCmd ($A200 + i*32)
-; Out:      Pixels plotted; CB_SPR_CUR_DIRTY_LO/HI and CB_SPR_BLIT_COUNT updated
-; Clobbers: r0..r9, r11..r14, flags
+; In:       cmd_ptr = Bank $70 byte offset of CbSpriteCmd ($A200 + i*32)
+; Out:      Pixels plotted; CB_SPR_ZP_DIRTY_LO/HI and CB_SPR_ZP_BLIT_CNT updated
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_sprite_blit_cmd
-        move    r8, r1
+function cb_sprite_blit_cmd cmd_ptr
+        register mul_lo = r4, mul_b = r6
+        register ptr, val_a, val_b, val_c, u_fp_start, gx_start, vis_w
 
         ; Fast-path dispatch for unclipped FX3-projected sprites (CB_SPR_FLAG_PRECLIPPED)
         ibt     r0, #CbSpriteCmd::flags
-        add     r8
-        to      r2
-        ldw     (r0)
-        iwt     r3, #CB_SPR_FLAG_PRECLIPPED
-        from    r2
-        and     r3
+        to      ptr
+        add     cmd_ptr
+        to      val_a
+        ldw     (ptr)
+        iwt     val_b, #CB_SPR_FLAG_PRECLIPPED
+        from    val_a
+        and     val_b
         bne     @pre_go
         nop
         iwt     r15, #@blit_general
         nop
 
 @pre_go:
-        sms     (CB_SPR_ZP_FLAGS), r2
-        from    r8
-        to      r1
+        sms     (CB_SPR_ZP_FLAGS), val_a
+        from    cmd_ptr
+        to      ptr
         add     #CbSpriteCmd::screen_x
-        to      r5
-        ldw     (r1)                            ; r5 = lx0 (0..127)
-        sms     (CB_SPR_ZP_LX0), r5
-        sms     (CB_SPR_ZP_SCREEN_X), r5
-        inc     r1
-        inc     r1
-        to      r3
-        ldw     (r1)                            ; r3 = y0 (24..175)
-        sms     (CB_SPR_ZP_Y0), r3
-        inc     r1
-        inc     r1
-        to      r9
-        ldw     (r1)                            ; r9 = vis_w = dst_w
-        sms     (CB_SPR_ZP_DST_W), r9
-        inc     r1
-        inc     r1
-        ldw     (r1)                            ; r0 = dst_h
-        add     r3
+        to      val_c
+        ldw     (ptr)                           ; lx0 (0..127)
+        sms     (CB_SPR_ZP_LX0), val_c
+        sms     (CB_SPR_ZP_SCREEN_X), val_c
+        inc     ptr
+        inc     ptr
+        to      val_b
+        ldw     (ptr)                           ; y0 (24..175)
+        sms     (CB_SPR_ZP_Y0), val_b
+        inc     ptr
+        inc     ptr
+        to      vis_w
+        ldw     (ptr)                           ; vis_w = dst_w
+        sms     (CB_SPR_ZP_DST_W), vis_w
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)                           ; r0 = dst_h
+        add     val_b
         sms     (CB_SPR_ZP_Y1), r0              ; y1 = y0 + dst_h
-        inc     r1
-        inc     r1
-        ldw     (r1)
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)
         sms     (CB_SPR_ZP_SRC_BANK), r0
         romb                                    ; src_bank (+0C)
-        inc     r1
-        inc     r1
-        ldw     (r1)
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)
         sms     (CB_SPR_ZP_SRC_ADDR), r0        ; src_addr (+0E)
-        inc     r1
-        inc     r1
-        to      r4
-        ldw     (r1)                            ; r4 = src_w (+10)
-        sms     (CB_SPR_ZP_SRC_W), r4
-        inc     r1
-        inc     r1
-        ldw     (r1)                            ; r0 = src_h (+12)
+        inc     ptr
+        inc     ptr
+        to      mul_lo
+        ldw     (ptr)                           ; src_w (+10)
+        sms     (CB_SPR_ZP_SRC_W), mul_lo
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)                           ; r0 = src_h (+12)
         dec     r0
         sms     (CB_SPR_ZP_SRC_H_M1), r0
-        inc     r1
-        inc     r1
-        to      r3
-        ldw     (r1)                            ; r3 = u_step (+14)
-        inc     r1
-        inc     r1
-        ldw     (r1)                            ; r0 = v_step (+16)
+        inc     ptr
+        inc     ptr
+        to      val_b
+        ldw     (ptr)                           ; u_step (+14)
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)                           ; r0 = v_step (+16)
         sms     (CB_SPR_ZP_VSTEP), r0
         lsr                                     ; Half-texel vertical center bias
         sms     (CB_SPR_ZP_VFP), r0
 
-        from    r2
+        from    val_a
         and     #CB_SPR_FLAG_HFLIP
         bne     @pre_hflip
         nop
-        sms     (CB_SPR_ZP_USTEP), r3
-        from    r3
-        to      r7
+        sms     (CB_SPR_ZP_USTEP), val_b
+        from    val_b
+        to      u_fp_start
         lsr                                     ; Half-texel horizontal center bias
         bra     @pre_dirty
         nop
 @pre_hflip:
         ibt     r0, #0
-        sub     r3
+        sub     val_b
         sms     (CB_SPR_ZP_USTEP), r0
-        from    r4
+        from    mul_lo
         lob
         swap
         sub     #1
-        move    r7, r0
+        move    u_fp_start, r0
 @pre_dirty:
         lms     r0, (CB_SPR_ZP_BLIT_CNT)
         inc     r0
         sms     (CB_SPR_ZP_BLIT_CNT), r0
-        move    r8, r5
-        with    r8
-        add     r8                              ; r8 = gx_start = 2 * lx0
-        from    r5
-        to      r2
-        add     r9
-        sms     (CB_SPR_ZP_LX1), r2
-        dec     r2                              ; r2 = lx1 - 1
-        move    r1, r5
-        with    r1
+        move    gx_start, val_c
+        with    gx_start
+        add     gx_start                        ; gx_start = 2 * lx0
+        from    val_c
+        to      val_a
+        add     vis_w
+        sms     (CB_SPR_ZP_LX1), val_a
+        dec     val_a                           ; lx1 - 1
+        move    ptr, val_c
+        with    ptr
         lsr
-        with    r1
-        lsr                                     ; r1 = lx0 >> 2
-        with    r2
+        with    ptr
+        lsr                                     ; cx0 = lx0 >> 2
+        with    val_a
         lsr
-        with    r2
-        lsr                                     ; r2 = (lx1 - 1) >> 2
-        call    _cb_mark_dirty_cached
+        with    val_a
+        lsr                                     ; cx1 = (lx1 - 1) >> 2
+        call    _cb_mark_dirty_cached ptr, val_a
         ; Direct cached hot-kernel fast-path for tiny sprites (vis_w < 6) or wide
         ; banners/grandstands (src_w >= 160) — skips uncached footer dispatch!
         ibt     r0, #6
-        from    r9
+        from    vis_w
         cmp     r0
         blt     @pre_direct_hot
         nop
         lms     r0, (CB_SPR_ZP_SRC_W)
-        iwt     r1, #160
-        cmp     r1
+        iwt     ptr, #160
+        cmp     ptr
         bge     @pre_direct_hot
         nop
-        call    _cb_blit_dispatch_normal
+        call    _cb_blit_dispatch_normal u_fp_start, gx_start, vis_w
         return
 @pre_direct_hot:
         iwt     r0, #$7FFF
         sms     (CB_SPR_ZP_SPLIT_V), r0
-        call    _cb_blit_hot_kernel
+        call    _cb_blit_hot_kernel u_fp_start, gx_start, vis_w
         return
 
 @blit_general:
         ; 1. Sequential read of screen_x (+04), screen_y (+06), dst_w (+08), dst_h (+0A)
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbSpriteCmd::screen_x
-        to      r5
-        ldw     (r1)                            ; r5 = screen_x
-        sms     (CB_SPR_ZP_SCREEN_X), r5
-        inc     r1
-        inc     r1
-        to      r3
-        ldw     (r1)                            ; r3 = screen_y
-        inc     r1
-        inc     r1
-        to      r7
-        ldw     (r1)                            ; r7 = dst_w
-        sms     (CB_SPR_ZP_DST_W), r7
-        moves   r7, r7
+        to      val_c
+        ldw     (ptr)                           ; screen_x
+        sms     (CB_SPR_ZP_SCREEN_X), val_c
+        inc     ptr
+        inc     ptr
+        to      val_b
+        ldw     (ptr)                           ; screen_y
+        inc     ptr
+        inc     ptr
+        to      u_fp_start
+        ldw     (ptr)                           ; dst_w
+        sms     (CB_SPR_ZP_DST_W), u_fp_start
+        moves   u_fp_start, u_fp_start
         bmi     @early_exit_top
         nop
         beq     @early_exit_top
         nop
 
         ; Horizontal logical clip [0 .. 127] (lx1 in [1 .. 128])
-        with    r7
-        add     r5                              ; r7 = screen_x + dst_w
-        move    r2, r5
-        moves   r2, r2
+        with    u_fp_start
+        add     val_c                           ; screen_x + dst_w
+        move    val_a, val_c
+        moves   val_a, val_a
         bpl     @lx0_ok
         nop
-        ibt     r2, #0
+        ibt     val_a, #0
 @lx0_ok:
-        iwt     r4, #CB_LOGICAL_W
-        from    r7
-        cmp     r4
+        iwt     mul_lo, #CB_LOGICAL_W
+        from    u_fp_start
+        cmp     mul_lo
         blt     @lx1_ok
         nop
-        move    r7, r4
+        move    u_fp_start, mul_lo
 @lx1_ok:
-        from    r2
-        cmp     r7
+        from    val_a
+        cmp     u_fp_start
         blt     @lx_vis_ok
         nop
 @early_exit_top:
         iwt     r15, #blit_done
         nop
 @lx_vis_ok:
-        sms     (CB_SPR_ZP_LX0), r2
-        from    r2
-        sub     r5                              ; r0 = dx = lx0 - screen_x (>= 0)
+        sms     (CB_SPR_ZP_LX0), val_a
+        from    val_a
+        sub     val_c                           ; r0 = dx = lx0 - screen_x (>= 0)
         sms     (CB_SPR_ZP_TMP1), r0
-        from    r7
-        to      r9
-        sub     r2                              ; r9 = vis_w (>= 1)
-        sms     (CB_SPR_ZP_TMP0), r7            ; temp save lx1 for dirty-col mark
+        from    u_fp_start
+        to      vis_w
+        sub     val_a                           ; vis_w (>= 1)
+        sms     (CB_SPR_ZP_TMP0), u_fp_start    ; temp save lx1 for dirty-col mark
 
         ; dst_h (+0A)
-        inc     r1
-        inc     r1
-        to      r7
-        ldw     (r1)                            ; r7 = dst_h
-        moves   r7, r7
+        inc     ptr
+        inc     ptr
+        to      u_fp_start
+        ldw     (ptr)                           ; dst_h
+        moves   u_fp_start, u_fp_start
         bmi     @early_exit_tramp
         nop
         beq     @early_exit_tramp
         nop
-        with    r7
-        add     r3                              ; r7 = y_bot_excl = screen_y + dst_h
+        with    u_fp_start
+        add     val_b                           ; y_bot_excl = screen_y + dst_h
 
         ; 2. Sequential read of src_bank (+0C), src_addr (+0E), src_w (+10), src_h (+12)
-        inc     r1
-        inc     r1
-        ldw     (r1)
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)
         sms     (CB_SPR_ZP_SRC_BANK), r0
         romb                                    ; bind sprite ROM bank early
-        inc     r1
-        inc     r1
-        ldw     (r1)
+        inc     ptr
+        inc     ptr
+        ldw     (ptr)
         sms     (CB_SPR_ZP_SRC_ADDR), r0
-        inc     r1
-        inc     r1
-        to      r2
-        ldw     (r1)                            ; r2 = src_w
-        moves   r2, r2
+        inc     ptr
+        inc     ptr
+        to      val_a
+        ldw     (ptr)                           ; src_w
+        moves   val_a, val_a
         bmi     @early_exit_tramp
         nop
         beq     @early_exit_tramp
         nop
-        sms     (CB_SPR_ZP_SRC_W), r2
-        inc     r1
-        inc     r1
-        to      r2
-        ldw     (r1)                            ; r2 = src_h
-        moves   r2, r2
+        sms     (CB_SPR_ZP_SRC_W), val_a
+        inc     ptr
+        inc     ptr
+        to      val_a
+        ldw     (ptr)                           ; src_h
+        moves   val_a, val_a
         bmi     @early_exit_tramp
         nop
         beq     @early_exit_tramp
         nop
-        from    r2
+        from    val_a
         sub     #1
         sms     (CB_SPR_ZP_SRC_H_M1), r0
 
         ; u_step (+14), v_step (+16), flags (+18), clip_bottom (+1A)
-        inc     r1
-        inc     r1
-        to      r5
-        ldw     (r1)                            ; r5 = u_step (temp)
-        inc     r1
-        inc     r1
-        to      r6
-        ldw     (r1)                            ; r6 = v_step
-        sms     (CB_SPR_ZP_VSTEP), r6
-        inc     r1
-        inc     r1
-        to      r2
-        ldw     (r1)                            ; r2 = flags
-        sms     (CB_SPR_ZP_FLAGS), r2
-        inc     r1
-        inc     r1
-        to      r4
-        ldw     (r1)                            ; r4 = clip_bottom
-        moves   r4, r4
+        inc     ptr
+        inc     ptr
+        to      val_c
+        ldw     (ptr)                           ; u_step (temp)
+        inc     ptr
+        inc     ptr
+        to      mul_b
+        ldw     (ptr)                           ; v_step
+        sms     (CB_SPR_ZP_VSTEP), mul_b
+        inc     ptr
+        inc     ptr
+        to      val_a
+        ldw     (ptr)                           ; flags
+        sms     (CB_SPR_ZP_FLAGS), val_a
+        inc     ptr
+        inc     ptr
+        to      mul_lo
+        ldw     (ptr)                           ; clip_bottom
+        moves   mul_lo, mul_lo
         bne     @have_clip_bot
         nop
-        iwt     r4, #CB_SCREEN_H
+        iwt     mul_lo, #CB_SCREEN_H
         bra     @clip_bot_clamped
         nop
 
@@ -925,81 +941,81 @@ function cb_sprite_blit_cmd
         nop
 
 @have_clip_bot:
-        iwt     r1, #CB_SCREEN_H
-        from    r4
-        cmp     r1
+        iwt     ptr, #CB_SCREEN_H
+        from    mul_lo
+        cmp     ptr
         blt     @clip_bot_clamped
         nop
-        move    r4, r1
+        move    mul_lo, ptr
 @clip_bot_clamped:
 
         ; 3. Optional hill-crest clip_y[176] ($70:1C00)
-        from    r2
+        from    val_a
         and     #CB_SPR_FLAG_CLIP_HILL
         beq     @no_hill_clip
         nop
 
-        from    r7
-        to      r1
+        from    u_fp_start
+        to      ptr
         sub     #1
-        moves   r1, r1
+        moves   ptr, ptr
         bpl     @foot_nonneg
         nop
-        ibt     r1, #0
+        ibt     ptr, #0
 @foot_nonneg:
-        iwt     r2, #(CB_SCREEN_H - 1)
-        from    r1
-        cmp     r2
+        iwt     val_a, #(CB_SCREEN_H - 1)
+        from    ptr
+        cmp     val_a
         blt     @foot_clamped
         nop
-        move    r1, r2
+        move    ptr, val_a
 @foot_clamped:
-        iwt     r2, #CB_SRAM_CLIP_Y_OFF
-        with    r1
-        add     r2
-        to      r2
-        ldb     (r1)
-        from    r2
-        cmp     r4
+        iwt     val_a, #CB_SRAM_CLIP_Y_OFF
+        with    ptr
+        add     val_a
+        to      val_a
+        ldb     (ptr)
+        from    val_a
+        cmp     mul_lo
         bge     @no_hill_clip
         nop
-        move    r4, r2
+        move    mul_lo, val_a
 @no_hill_clip:
 
-        ; y0 = max(24, screen_y) -> r2; y1 = min(y_bot_excl, clip_bottom) -> r7
-        move    r2, r3
-        ibt     r1, #CB_SPR_TOP_CLIP_Y
-        from    r2
-        cmp     r1
+        ; y0 = max(24, screen_y) -> val_a; y1 = min(y_bot_excl, clip_bottom) -> u_fp_start
+        move    val_a, val_b
+        ibt     ptr, #CB_SPR_TOP_CLIP_Y
+        from    val_a
+        cmp     ptr
         bge     @y0_ok
         nop
-        move    r2, r1
+        move    val_a, ptr
 @y0_ok:
-        from    r4
-        cmp     r7
+        from    mul_lo
+        cmp     u_fp_start
         bge     @y1_ok
         nop
-        move    r7, r4
+        move    u_fp_start, mul_lo
 @y1_ok:
-        from    r2
-        cmp     r7
+        from    val_a
+        cmp     u_fp_start
         bge     @early_exit_tramp
         nop
-        sms     (CB_SPR_ZP_Y0), r2
-        sms     (CB_SPR_ZP_Y1), r7
+        sms     (CB_SPR_ZP_Y0), val_a
+        sms     (CB_SPR_ZP_Y1), u_fp_start
 
-        ; 4. Compute initial v_fp at y0: dy = y0 (r2) - screen_y (r3) (>= 0)
-        from    r2
-        sub     r3
+        ; 4. Compute initial v_fp at y0: dy = y0 (val_a) - screen_y (val_b) (>= 0)
+        from    val_a
+        sub     val_b
         beq     @vfp_zero
         nop
-        moves   r6, r6
+        moves   mul_b, mul_b
         bpl     @vfp_do_lmult
         nop
         sub     #1
         bne     @vfp_sat
         nop
-        move    r4, r6
+        move    mul_lo, mul_b
         bra     @vfp_done
         nop
 @vfp_do_lmult:
@@ -1011,36 +1027,36 @@ function cb_sprite_blit_cmd
         beq     @vfp_done
         nop
 @vfp_sat:
-        iwt     r4, #$FFFF
+        iwt     mul_lo, #$FFFF
         bra     @vfp_done
         nop
 @vfp_zero:
-        ibt     r4, #0
+        ibt     mul_lo, #0
 @vfp_done:
         ; Half-texel vertical center bias (v_fp += v_step >> 1) for crisp sign/font sampling
-        from    r6
+        from    mul_b
         lsr
-        add     r4
+        add     mul_lo
         bcc     @vfp_bias_ok
         nop
         iwt     r0, #$FFFF
 @vfp_bias_ok:
         sms     (CB_SPR_ZP_VFP), r0
 
-        ; 5. Compute dx_off = dx (ZP_TMP1) * u_step (r5) -> r4
-        move    r3, r5                          ; r3 = u_step
+        ; 5. Compute dx_off = dx (ZP_TMP1) * u_step (val_c) -> mul_lo
+        move    val_b, val_c                    ; u_step
         lms     r0, (CB_SPR_ZP_TMP1)            ; r0 = dx = lx0 - screen_x
         moves   r0, r0
         beq     @ufp_off_zero
         nop
-        move    r6, r3
-        moves   r6, r6
+        move    mul_b, val_b
+        moves   mul_b, mul_b
         bpl     @ufp_do_lmult
         nop
         sub     #1
         bne     @ufp_sat
         nop
-        move    r4, r6
+        move    mul_lo, mul_b
         bra     @ufp_off_done
         nop
 @ufp_do_lmult:
@@ -1052,43 +1068,43 @@ function cb_sprite_blit_cmd
         beq     @ufp_off_done
         nop
 @ufp_sat:
-        iwt     r4, #$FFFF
+        iwt     mul_lo, #$FFFF
         bra     @ufp_off_done
         nop
 @ufp_off_zero:
-        ibt     r4, #0
+        ibt     mul_lo, #0
 @ufp_off_done:
 
-        ; Configure u_fp_start (r7) and u_step_eff (CB_SPR_ZP_USTEP)
+        ; Configure u_fp_start and u_step_eff (CB_SPR_ZP_USTEP)
         lms     r0, (CB_SPR_ZP_FLAGS)
         and     #CB_SPR_FLAG_HFLIP
         bne     @blit_cfg_hflip
         nop
 
-        sms     (CB_SPR_ZP_USTEP), r3
+        sms     (CB_SPR_ZP_USTEP), val_b
         ; Half-texel horizontal center bias (u_fp += u_step >> 1)
-        from    r3
+        from    val_b
         lsr
-        to      r7
-        add     r4
+        to      u_fp_start
+        add     mul_lo
         bra     @blit_mark_dirty
         nop
 
 @blit_cfg_hflip:
         ibt     r0, #0
-        sub     r3
+        sub     val_b
         sms     (CB_SPR_ZP_USTEP), r0
 
         lms     r0, (CB_SPR_ZP_SRC_W)
         lob
         swap
         sub     #1
-        sub     r4
+        sub     mul_lo
         bcs     @hflip_ufp_ok
         nop
         ibt     r0, #0
 @hflip_ufp_ok:
-        move    r7, r0
+        move    u_fp_start, r0
 
 @blit_mark_dirty:
         ; 6. Increment ZP blit counter & mark dirty columns [lx0>>2 .. (lx1-1)>>2]
@@ -1096,22 +1112,22 @@ function cb_sprite_blit_cmd
         inc     r0
         sms     (CB_SPR_ZP_BLIT_CNT), r0
 
-        lms     r1, (CB_SPR_ZP_LX0)
-        move    r8, r1
-        with    r8
-        add     r8                              ; r8 = gx_start = 2 * lx0
-        with    r1
+        lms     ptr, (CB_SPR_ZP_LX0)
+        move    gx_start, ptr
+        with    gx_start
+        add     gx_start                        ; gx_start = 2 * lx0
+        with    ptr
         lsr
-        with    r1
-        lsr                                     ; r1 = lx0 >> 2
-        lms     r2, (CB_SPR_ZP_TMP0)            ; r2 = lx1
-        sms     (CB_SPR_ZP_LX1), r2
-        dec     r2
-        with    r2
+        with    ptr
+        lsr                                     ; cx0 = lx0 >> 2
+        lms     val_a, (CB_SPR_ZP_TMP0)         ; lx1
+        sms     (CB_SPR_ZP_LX1), val_a
+        dec     val_a
+        with    val_a
         lsr
-        with    r2
-        lsr                                     ; r2 = (lx1 - 1) >> 2
-        call    _cb_mark_dirty_cached
+        with    val_a
+        lsr                                     ; cx1 = (lx1 - 1) >> 2
+        call    _cb_mark_dirty_cached ptr, val_a
 
         ; 7. Dispatch into cached blitter kernel (CMODE already normal!)
         lms     r0, (CB_SPR_ZP_FLAGS)
@@ -1119,26 +1135,26 @@ function cb_sprite_blit_cmd
         bne     @do_shadow_blit
         nop
         ibt     r0, #6
-        from    r9
+        from    vis_w
         cmp     r0
         blt     @gen_direct_hot
         nop
         lms     r0, (CB_SPR_ZP_SRC_W)
-        iwt     r1, #160
-        cmp     r1
+        iwt     ptr, #160
+        cmp     ptr
         bge     @gen_direct_hot
         nop
-        call    _cb_blit_dispatch_normal
+        call    _cb_blit_dispatch_normal u_fp_start, gx_start, vis_w
         bra     blit_done
         nop
 @gen_direct_hot:
         iwt     r0, #$7FFF
         sms     (CB_SPR_ZP_SPLIT_V), r0
-        call    _cb_blit_hot_kernel
+        call    _cb_blit_hot_kernel u_fp_start, gx_start, vis_w
         bra     blit_done
         nop
 @do_shadow_blit:
-        call    _cb_blit_shadow_kernel
+        call    _cb_blit_shadow_kernel u_fp_start, gx_start, vis_w
 
 blit_done:
         return
@@ -1147,31 +1163,33 @@ endfunction
 ; ------------------------------------------------------------------------------
 ; _cb_blit_dispatch_normal (resides OUTSIDE 512B cache — runs ONCE per sprite!)
 ; Reads the 4-byte [split_v, min_x, max_x, 0] footer at src_addr + src_w * src_h
-; when src_bank >= $48 && vis_w >= 8:
-;   - split_v == 0: sets SPLIT_V = $FFFF (full-width)
-;   - split_v == 1: trims r7/r8/r9 immediately for the entire sprite (e.g. Crowds)
-;   - split_v >= 2: precomputes TRUNK_UFP/GX/W and sets SPLIT_V = split_v (e.g. Palms)
+; when src_bank >= $48 && vis_w >= 6:
+;   - split_v == 0: sets SPLIT_V = $7FFF (full-width)
+;   - split_v == 1: trims u_fp_start/gx_start/vis_w immediately (e.g. Crowds)
+;   - split_v >= 2: precomputes TRUNK_UFP/GX/W and sets SPLIT_V = split_v (Palms)
 ; Then calls 100%-512B-cached _cb_blit_hot_kernel (with cached Step A/C/D!).
-; In:       CB_SPR_ZP_* populated, romb = src_bank, r7 = u_fp_start,
-;           r8 = gx_start, r9 = vis_w (>= 1)
+; In:       CB_SPR_ZP_* populated, romb = src_bank, u_fp_start, gx_start, vis_w
 ; ------------------------------------------------------------------------------
-function _cb_blit_dispatch_normal
+function _cb_blit_dispatch_normal u_fp_start, gx_start, vis_w
+        register mul_lo = r4, mul_b = r6
+        register tmp, val_a, split_v, min_x, max_x, t_ufp
+
         iwt     r0, #$7FFF
         sms     (CB_SPR_ZP_SPLIT_V), r0
 
         ibt     r0, #6
-        from    r9
+        from    vis_w
         cmp     r0
         blt     @dn_go_tramp
         nop
         lms     r0, (CB_SPR_ZP_SRC_BANK)
-        iwt     r1, #CB_ROM_BANK_SPR_A_START
-        cmp     r1
+        iwt     tmp, #CB_ROM_BANK_SPR_A_START
+        cmp     tmp
         blt     @dn_go_tramp
         nop
-        lms     r6, (CB_SPR_ZP_SRC_W)
+        lms     mul_b, (CB_SPR_ZP_SRC_W)
         iwt     r0, #256
-        from    r6
+        from    mul_b
         cmp     r0
         bge     @dn_go_tramp
         nop
@@ -1179,13 +1197,13 @@ function _cb_blit_dispatch_normal
         ; Read 3-byte footer [split_v, min_x, max_x] at src_addr + src_w * src_h
         lms     r0, (CB_SPR_ZP_SRC_H_M1)
         inc     r0
-        lmult                                   ; r4 = src_w * src_h
+        lmult                                   ; mul_lo = src_w * src_h
         lms     r0, (CB_SPR_ZP_SRC_ADDR)
         to      r14
-        add     r4
-        to      r3
-        getb                                    ; r3 = split_v (0=off, 1=full-trim, 2..254=trunk)
-        moves   r3, r3
+        add     mul_lo
+        to      split_v
+        getb                                    ; split_v (0=off, 1=full-trim, 2..254=trunk)
+        moves   split_v, split_v
         bne     @dn_have_span
         nop
 @dn_go_tramp:
@@ -1193,187 +1211,187 @@ function _cb_blit_dispatch_normal
         nop
 @dn_have_span:
         inc     r14
-        to      r11
-        getb                                    ; r11 = min_x
+        to      min_x
+        getb
         inc     r14
-        to      r12
-        getb                                    ; r12 = max_x
+        to      max_x
+        getb
 
         ; HFLIP mirror [min_x, max_x] around (src_w - 1)
         lms     r0, (CB_SPR_ZP_FLAGS)
         and     #CB_SPR_FLAG_HFLIP
         beq     @dn_no_hf
         nop
-        from    r6
-        to      r1
-        sub     #1                              ; r1 = src_w - 1
-        from    r1
-        to      r5
-        sub     r12
-        from    r1
-        to      r12
-        sub     r11
-        move    r11, r5
+        from    mul_b
+        to      tmp
+        sub     #1                              ; src_w - 1
+        from    tmp
+        to      t_ufp
+        sub     max_x
+        from    tmp
+        to      max_x
+        sub     min_x
+        move    min_x, t_ufp
 @dn_no_hf:
-        ; Compute k_scale = (dst_w * reciprocal_table[src_w]) >> 8 -> r6
+        ; Compute k_scale = (dst_w * reciprocal_table[src_w]) >> 8 -> mul_b
         ibt     r0, #CB_GSU_PBR
         romb
-        from    r6
-        add     r6
-        iwt     r2, #.loword(reciprocal_table)
+        from    mul_b
+        add     mul_b
+        iwt     val_a, #.loword(reciprocal_table)
         to      r14
-        add     r2
-        to      r6
+        add     val_a
+        to      mul_b
         getb
         inc     r14
-        with    r6
+        with    mul_b
         getbh
-        lms     r2, (CB_SPR_ZP_DST_W)
-        cb_lmult r2, r6                         ; r6 = k_scale (Q8.8)
+        lms     val_a, (CB_SPR_ZP_DST_W)
+        cb_lmult val_a, mul_b                   ; mul_b = k_scale (Q8.8)
 
         ; Restore ROMBR = src_bank right away
         lms     r0, (CB_SPR_ZP_SRC_BANK)
         romb
 
-        ; Map [min_x, max_x] -> [trunk_lx0 (r11), trunk_lx1 (r12))
-        lms     r5, (CB_SPR_ZP_SCREEN_X)
-        from    r11
-        lmult                                   ; r4 = min_x * k_scale
-        from    r4
+        ; Map [min_x, max_x] -> [trunk_lx0 (min_x), trunk_lx1 (max_x))
+        lms     t_ufp, (CB_SPR_ZP_SCREEN_X)
+        from    min_x
+        lmult                                   ; mul_lo = min_x * k_scale
+        from    mul_lo
         hib
         dec     r0
-        to      r11
-        add     r5                              ; r11 = screen_x + dx_l
-        lms     r1, (CB_SPR_ZP_LX0)
-        from    r11
-        cmp     r1
+        to      min_x
+        add     t_ufp                           ; screen_x + dx_l
+        lms     tmp, (CB_SPR_ZP_LX0)
+        from    min_x
+        cmp     tmp
         bge     @dn_l_ok
         nop
-        move    r11, r1                         ; r11 = trunk_lx0
+        move    min_x, tmp                      ; trunk_lx0
 @dn_l_ok:
-        from    r12
-        lmult                                   ; r4 = max_x * k_scale
-        from    r4
+        from    max_x
+        lmult                                   ; mul_lo = max_x * k_scale
+        from    mul_lo
         hib
         add     #2
-        to      r12
-        add     r5                              ; r12 = screen_x + dx_r
+        to      max_x
+        add     t_ufp                           ; screen_x + dx_r
         lms     r0, (CB_SPR_ZP_LX1)
-        from    r12
+        from    max_x
         cmp     r0
         blt     @dn_r_ok
         nop
-        move    r12, r0                         ; r12 = trunk_lx1
+        move    max_x, r0                       ; trunk_lx1
 @dn_r_ok:
-        from    r12
-        to      r12
-        sub     r11                             ; r12 = trunk_w
-        moves   r12, r12
+        with    max_x
+        sub     min_x                           ; trunk_w
+        moves   max_x, max_x
         bpl     @dn_tw_ok
         nop
-        ibt     r12, #0
+        ibt     max_x, #0
 @dn_tw_ok:
-        ; Compute trunk_ufp (r5) & trunk_gx (r2) from skip_px = trunk_lx0 (r11) - lx0 (r1)
-        from    r11
-        to      r11
-        sub     r1                              ; r11 = skip_px (>= 0)
+        ; Compute trunk_ufp (t_ufp) & trunk_gx (val_a) from skip_px = trunk_lx0 - lx0
+        with    min_x
+        sub     tmp                             ; skip_px (>= 0)
         beq     @dn_noskip
         nop
-        lms     r6, (CB_SPR_ZP_USTEP)
-        from    r11
-        lmult                                   ; r4 = skip_px * u_step_eff
-        from    r7
-        to      r5
-        add     r4                              ; r5 = trunk_ufp
-        from    r11
-        add     r11
-        to      r2
-        add     r8                              ; r2 = trunk_gx
+        lms     mul_b, (CB_SPR_ZP_USTEP)
+        from    min_x
+        lmult                                   ; mul_lo = skip_px * u_step_eff
+        from    u_fp_start
+        to      t_ufp
+        add     mul_lo                          ; trunk_ufp
+        from    min_x
+        add     min_x
+        to      val_a
+        add     gx_start                        ; trunk_gx
         bra     @dn_apply
         nop
 @dn_noskip:
-        move    r5, r7
-        move    r2, r8
+        move    t_ufp, u_fp_start
+        move    val_a, gx_start
 
 @dn_apply:
         ; If split_v == 1 (full-height trim) OR starting v_fp >> 8 >= split_v, trim immediately!
         ibt     r0, #1
-        from    r3
+        from    split_v
         cmp     r0
         beq     @dn_trim_now
         nop
         lms     r0, (CB_SPR_ZP_VFP)
         hib
-        cmp     r3
+        cmp     split_v
         blt     @dn_defer_trunk
         nop
 @dn_trim_now:
-        moves   r12, r12
+        moves   max_x, max_x
         bne     @dn_trim_set
         nop
         return                                  ; 100% horizontally clipped!
 @dn_trim_set:
-        move    r7, r5
-        move    r8, r2
-        move    r9, r12
+        move    u_fp_start, t_ufp
+        move    gx_start, val_a
+        move    vis_w, max_x
         bra     @dn_go
         nop
 
 @dn_defer_trunk:
-        sms     (CB_SPR_ZP_TRUNK_UFP), r5
-        sms     (CB_SPR_ZP_TRUNK_GX), r2
-        sms     (CB_SPR_ZP_TRUNK_W), r12
-        sms     (CB_SPR_ZP_SPLIT_V), r3
+        sms     (CB_SPR_ZP_TRUNK_UFP), t_ufp
+        sms     (CB_SPR_ZP_TRUNK_GX), val_a
+        sms     (CB_SPR_ZP_TRUNK_W), max_x
+        sms     (CB_SPR_ZP_SPLIT_V), split_v
 
 @dn_go:
-        call    _cb_blit_hot_kernel
+        call    _cb_blit_hot_kernel u_fp_start, gx_start, vis_w
         return
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; cb_sprite_walk_ot_range
-; Primes the 512B blitter cache ONCE, then walks Z-radix OT buckets from r1
-; (start_bucket, farthest) down to r2 (end_bucket, nearest) inclusive,
-; dispatching CbSpriteCmd ($A200..$B1FF) to cb_sprite_blit_cmd and Pass 1
-; conditional OBJ vehicle punch proxies ($B240..$B27F) to cb_punch_obj_vehicle.
-; In:       r1 = start_bucket (0..255), r2 = end_bucket (0..256)
-; Out:      All commands in [end_bucket .. start_bucket] rendered far-to-near
-; Clobbers: r0..r9, r11..r14, flags
+; Primes the 512B blitter cache ONCE, then walks Z-radix OT buckets from
+; start_bkt (farthest) down to end_bkt (nearest) inclusive, dispatching
+; CbSpriteCmd ($A200..$B1FF) to cb_sprite_blit_cmd and Pass 1 conditional OBJ
+; vehicle punch proxies ($B240..$B27F) to _cb_maybe_punch_obj.
+; In:       start_bkt (0..255), end_bkt (0..256)
+; Out:      All commands in [end_bkt .. start_bkt] rendered far-to-near
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_sprite_walk_ot_range
-        ; Tighten [r2 .. r1] against actual [CB_SPR_OT_MIN_BKT .. CB_SPR_OT_MAX_BKT]
-        lm      r3, (CB_SPR_OT_MAX_BKT)
-        from    r3
-        cmp     r1
+function cb_sprite_walk_ot_range start_bkt, end_bkt
+        register tmp, bkt_ptr, bkt_rem, node_ptr
+
+        ; Tighten [end_bkt .. start_bkt] against actual [CB_SPR_OT_MIN_BKT .. CB_SPR_OT_MAX_BKT]
+        lm      tmp, (CB_SPR_OT_MAX_BKT)
+        from    tmp
+        cmp     start_bkt
         bge     @w_hi_ok
         nop
-        move    r1, r3
+        move    start_bkt, tmp
 @w_hi_ok:
-        lm      r3, (CB_SPR_OT_MIN_BKT)
-        from    r2
-        cmp     r3
+        lm      tmp, (CB_SPR_OT_MIN_BKT)
+        from    end_bkt
+        cmp     tmp
         bge     @w_lo_ok
         nop
-        move    r2, r3
+        move    end_bkt, tmp
 @w_lo_ok:
-        from    r1
-        cmp     r2
+        from    start_bkt
+        cmp     end_bkt
         bge     @walk_has_range
         nop
         return
 @walk_has_range:
 
-        ; Compute starting &ot_head[r1] -> CB_SPR_OT_BUCKET_CUR and count (r1-r2+1) -> CB_SPR_OT_BUCKET_END
-        from    r1
-        sub     r2
+        ; Compute starting &ot_head[start_bkt] -> CB_SPR_OT_BUCKET_CUR and count -> CB_SPR_OT_BUCKET_END
+        from    start_bkt
+        sub     end_bkt
         add     #1
         sm      (CB_SPR_OT_BUCKET_END), r0      ; remaining bucket count (>= 1)
 
-        from    r1
-        add     r1
-        iwt     r3, #CB_SRAM_OT_HEAD_OFF
-        add     r3
-        sm      (CB_SPR_OT_BUCKET_CUR), r0      ; &ot_head[r1]
+        from    start_bkt
+        add     start_bkt
+        iwt     tmp, #CB_SRAM_OT_HEAD_OFF
+        add     tmp
+        sm      (CB_SPR_OT_BUCKET_CUR), r0      ; &ot_head[start_bkt]
 
         ; Mirror CUR_DIRTY_LO/HI & BLIT_COUNT into ZP for cached _cb_mark_dirty_cached
         lm      r0, (CB_SPR_CUR_DIRTY_LO)
@@ -1387,38 +1405,40 @@ function cb_sprite_walk_ot_range
         call    cb_blit_prime_cache
 
 @bucket_loop:
-        lm      r12, (CB_SPR_OT_BUCKET_END)
-        moves   r12, r12
+        lm      bkt_rem, (CB_SPR_OT_BUCKET_END)
+        moves   bkt_rem, bkt_rem
         beq     @walk_flush_ret
         nop
         bmi     @walk_flush_ret
         nop
-        lm      r3, (CB_SPR_OT_BUCKET_CUR)
-        call    _cb_ot_find_nonempty
-        sm      (CB_SPR_OT_BUCKET_CUR), r3
-        sm      (CB_SPR_OT_BUCKET_END), r12
+        lm      bkt_ptr, (CB_SPR_OT_BUCKET_CUR)
+        call    _cb_ot_find_nonempty bkt_ptr, bkt_rem : node_ptr
+        lms     r0, (CB_SPR_ZP_TMP0)
+        sm      (CB_SPR_OT_BUCKET_CUR), r0
+        lms     r0, (CB_SPR_ZP_TMP1)
+        sm      (CB_SPR_OT_BUCKET_END), r0
 
 @node_loop:
-        moves   r1, r1
+        moves   node_ptr, node_ptr
         beq     @bucket_loop
         nop
 
-        ldw     (r1)
+        ldw     (node_ptr)
         sm      (CB_SPR_OT_NODE_NEXT), r0
 
         ; Dispatch: $A200..$B1FF -> CbSpriteCmd, >= $B240 -> CB_OBJ_PUNCH_NODES proxy
-        iwt     r2, #CB_OBJ_PUNCH_NODES
-        from    r1
-        cmp     r2
+        iwt     tmp, #CB_OBJ_PUNCH_NODES
+        from    node_ptr
+        cmp     tmp
         bge     @do_obj_punch
         nop
-        call    cb_sprite_blit_cmd
+        call    cb_sprite_blit_cmd node_ptr
         bra     @after_node
         nop
 @do_obj_punch:
-        call    _cb_maybe_punch_obj
+        call    _cb_maybe_punch_obj node_ptr
 @after_node:
-        lm      r1, (CB_SPR_OT_NODE_NEXT)
+        lm      node_ptr, (CB_SPR_OT_NODE_NEXT)
         bra     @node_loop
         nop
 
@@ -1438,85 +1458,90 @@ endfunction
 ; Exact 1-scanline per-column 2D overlap check (CB_SPR_COL_MAX_Y[cx0..cx1] > veh_y0)
 ; before invoking cb_punch_obj_vehicle. Skips punching empty BG1 zeros and avoids
 ; thrashing the 512B blitter cache; re-primes cb_blit_prime_cache when hit!
-; In:       r1 = proxy node ptr in CB_OBJ_PUNCH_NODES
-; Clobbers: r0..r9, r11..r14, flags
+; In:       proxy_node = proxy node ptr in CB_OBJ_PUNCH_NODES
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function _cb_maybe_punch_obj
-        from    r1
-        to      r2
-        add     #2
-        to      r6
-        ldw     (r2)                            ; r6 = veh_cmd_ptr
+function _cb_maybe_punch_obj proxy_node
+        register ptr, veh_cmd, veh_y0, lx0, lx1, col_cnt
 
-        ; r4 = max(24, veh.screen_y)
+        from    proxy_node
+        to      ptr
+        add     #2
+        to      veh_cmd
+        ldw     (ptr)                           ; veh_cmd_ptr
+
+        ; veh_y0 = max(24, veh.screen_y)
         ibt     r0, #CbObjVehicleCmd::screen_y
-        add     r6
-        to      r4
-        ldw     (r0)
-        ibt     r2, #CB_SPR_TOP_CLIP_Y
-        from    r4
-        cmp     r2
+        to      ptr
+        add     veh_cmd
+        to      veh_y0
+        ldw     (ptr)
+        ibt     ptr, #CB_SPR_TOP_CLIP_Y
+        from    veh_y0
+        cmp     ptr
         bge     @op_y_ok
         nop
-        move    r4, r2
+        move    veh_y0, ptr
 @op_y_ok:
         ; Compute vehicle column span [cx0 .. cx1] from screen_lx & punch_lw
         ibt     r0, #CbObjVehicleCmd::screen_lx
-        add     r6
-        to      r3
-        ldw     (r0)                            ; r3 = screen_lx
+        to      ptr
+        add     veh_cmd
+        to      lx0
+        ldw     (ptr)                           ; screen_lx
         ibt     r0, #CbObjVehicleCmd::punch_lw
-        add     r6
-        to      r5
-        ldw     (r0)                            ; r5 = punch_lw
-        moves   r5, r5
+        to      ptr
+        add     veh_cmd
+        to      lx1
+        ldw     (ptr)                           ; punch_lw
+        moves   lx1, lx1
         bmi     @op_skip_ret
         nop
         beq     @op_skip_ret
         nop
-        with    r5
-        add     r3
-        dec     r5                              ; r5 = lx1_incl
+        with    lx1
+        add     lx0
+        dec     lx1                             ; lx1_incl
 
-        moves   r3, r3
+        moves   lx0, lx0
         bpl     @op_lx0_ok
         nop
-        ibt     r3, #0
+        ibt     lx0, #0
 @op_lx0_ok:
-        iwt     r2, #(CB_LOGICAL_W - 1)
-        from    r5
-        cmp     r2
+        iwt     ptr, #(CB_LOGICAL_W - 1)
+        from    lx1
+        cmp     ptr
         blt     @op_lx1_ok
         nop
-        move    r5, r2
+        move    lx1, ptr
 @op_lx1_ok:
-        from    r5
-        cmp     r3
+        from    lx1
+        cmp     lx0
         blt     @op_skip_ret
         nop
-        with    r3
+        with    lx0
         lsr
-        with    r3
-        lsr                                     ; r3 = cx0 (0..31)
-        with    r5
+        with    lx0
+        lsr                                     ; cx0 (0..31)
+        with    lx1
         lsr
-        with    r5
-        lsr                                     ; r5 = cx1 (0..31)
-        from    r5
-        sub     r3
-        add     #1
-        move    r12, r0                         ; r12 = col count (1..32)
-        inc     r4                              ; r4 = veh_y0 + 1 (test MAX_Y >= veh_y0 + 1)
-        iwt     r2, #CB_SPR_COL_MAX_Y
-        with    r2
-        add     r3
+        with    lx1
+        lsr                                     ; cx1 (0..31)
+        from    lx1
+        sub     lx0
+        to      col_cnt
+        add     #1                              ; col count (1..32)
+        inc     veh_y0                          ; veh_y0 + 1 (test MAX_Y >= veh_y0 + 1)
+        iwt     ptr, #CB_SPR_COL_MAX_Y
+        with    ptr
+        add     lx0
 @op_col_chk:
-        ldb     (r2)
-        cmp     r4
+        ldb     (ptr)
+        cmp     veh_y0
         bge     @op_do_punch                    ; BG1 sprite reached strictly below veh top Y!
         nop
-        inc     r2
-        dec     r12
+        inc     ptr
+        dec     col_cnt
         bne     @op_col_chk
         nop
         bra     @op_skip_ret
@@ -1527,7 +1552,7 @@ function _cb_maybe_punch_obj
         sm      (CB_SPR_CUR_DIRTY_LO), r0
         lms     r0, (CB_SPR_ZP_DIRTY_HI)
         sm      (CB_SPR_CUR_DIRTY_HI), r0
-        call    cb_punch_obj_vehicle
+        call    cb_punch_obj_vehicle proxy_node
         ibt     r0, #CB_CMODE_NORMAL
         cmode
         call    cb_blit_prime_cache
@@ -1542,6 +1567,8 @@ endfunction
 ; AND ~8 dirty BG1 columns from VBlank DMA!).
 ; ------------------------------------------------------------------------------
 function _cb_maybe_punch_ferrari
+        register fer_y, lx0, lx1, ptr, col_cnt
+
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
         and     #CB_FLAG_CLEAR_FB
         bne     @fm_do_check
@@ -1549,53 +1576,53 @@ function _cb_maybe_punch_ferrari
         call    cb_punch_ferrari_mask
         return
 @fm_do_check:
-        lm      r4, (CB_SRAM_DESC_OFF + CannonballSceneDesc::ferrari_mask_y)
-        ibt     r2, #CB_SPR_TOP_CLIP_Y
-        from    r4
-        cmp     r2
+        lm      fer_y, (CB_SRAM_DESC_OFF + CannonballSceneDesc::ferrari_mask_y)
+        ibt     ptr, #CB_SPR_TOP_CLIP_Y
+        from    fer_y
+        cmp     ptr
         bge     @fm_y_ok
         nop
-        move    r4, r2
+        move    fer_y, ptr
 @fm_y_ok:
-        lm      r3, (CB_SRAM_DESC_OFF + CannonballSceneDesc::ferrari_mask_x)
-        moves   r3, r3
+        lm      lx0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::ferrari_mask_x)
+        moves   lx0, lx0
         bpl     @fm_x0_ok
         nop
-        ibt     r3, #0
+        ibt     lx0, #0
 @fm_x0_ok:
-        iwt     r2, #44
-        from    r3
-        add     r2
-        iwt     r5, #(CB_LOGICAL_W - 1)
-        cmp     r5
+        iwt     ptr, #44
+        from    lx0
+        add     ptr
+        iwt     lx1, #(CB_LOGICAL_W - 1)
+        cmp     lx1
         blt     @fm_x1_ok
         nop
-        move    r0, r5
+        move    r0, lx1
 @fm_x1_ok:
-        move    r5, r0
-        with    r3
+        move    lx1, r0
+        with    lx0
         lsr
-        with    r3
-        lsr                                     ; r3 = cx0 (0..31)
-        with    r5
+        with    lx0
+        lsr                                     ; cx0 (0..31)
+        with    lx1
         lsr
-        with    r5
-        lsr                                     ; r5 = cx1 (0..31)
-        from    r5
-        sub     r3
+        with    lx1
+        lsr                                     ; cx1 (0..31)
+        from    lx1
+        sub     lx0
+        to      col_cnt
         add     #1
-        move    r12, r0
-        inc     r4                              ; r4 = ferrari_y + 1
-        iwt     r2, #CB_SPR_COL_MAX_Y
-        with    r2
-        add     r3
+        inc     fer_y                           ; ferrari_y + 1
+        iwt     ptr, #CB_SPR_COL_MAX_Y
+        with    ptr
+        add     lx0
 @fm_col_chk:
-        ldb     (r2)
-        cmp     r4
+        ldb     (ptr)
+        cmp     fer_y
         bge     @fm_do_punch
         nop
-        inc     r2
-        dec     r12
+        inc     ptr
+        dec     col_cnt
         bne     @fm_col_chk
         nop
         return
@@ -1608,24 +1635,24 @@ endfunction
 ; cb_sprite_clamp_z_player
 ; Loads CannonballSceneDesc::z_player and clamps signed value to [0 .. 255].
 ; In:       CannonballSceneDesc::z_player at $70:020E
-; Out:      r3 = clamped z_player (0..255)
-; Clobbers: r0, r3, flags
+; Out:      z_clamped = clamped z_player (0..255)
+; Clobbers: r0, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_sprite_clamp_z_player
-        lm      r3, (CB_SRAM_DESC_OFF + CannonballSceneDesc::z_player)
-        moves   r3, r3
+function cb_sprite_clamp_z_player : z_clamped
+        lm      z_clamped, (CB_SRAM_DESC_OFF + CannonballSceneDesc::z_player)
+        moves   z_clamped, z_clamped
         bpl     @zp_nonneg
         nop
-        ibt     r3, #0
-        return
+        ibt     z_clamped, #0
+        return  z_clamped
 @zp_nonneg:
-        from    r3
+        from    z_clamped
         hib
         beq     @zp_ok
         nop
-        iwt     r3, #255
+        iwt     z_clamped, #255
 @zp_ok:
-        return
+        return  z_clamped
 endfunction
 
 ; ------------------------------------------------------------------------------
@@ -1636,16 +1663,19 @@ endfunction
 ;   3. If CB_FLAG_DRAW_SPRITES: builds 256-bucket Z-radix OT (including active
 ;      CbObjVehicleCmd conditional punch proxies) and runs Far pass (255..z_player+1).
 ;   4. If (desc.flags & CB_FLAG_PUNCH_MASK) and (desc.ferrari_mask_fl & 2):
-;      runs single-pass cb_punch_ferrari_mask (restores CMODE = $00).
+;      runs single-pass _cb_maybe_punch_ferrari (restores CMODE = $00).
 ;   5. If CB_FLAG_DRAW_SPRITES: runs Near pass (z_player..0).
 ;   6. Computes differential dirty union final_dirty = prev_dirty[back_buf] | cur_dirty,
 ;      updates prev_dirty[back_buf], and writes dirty_lo, dirty_hi, dirty_cnt,
 ;      spr_cnt, and frame_id to CB_OUT[back_buf].
 ; In:       CannonballSceneDesc at $70:0200, cb_render_queue at $70:A200
 ; Out:      Active FB rendered, CB_OUT[back_buf] populated
-; Clobbers: r0..r9, r11..r14, flags
+; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function cb_sprite_render_frame
+        register ptr, z_pl, start_bkt, end_bkt
+        register cur_lo, cur_hi, fin_lo, fin_hi, src_p, dst_p, out_base, dirty_cnt
+
         call    cb_sprite_init_dirty_if_needed
 
         ibt     r0, #CB_CMODE_NORMAL
@@ -1655,13 +1685,13 @@ function cb_sprite_render_frame
         sm      (CB_SPR_CUR_DIRTY_LO), r0
         sm      (CB_SPR_CUR_DIRTY_HI), r0
         sm      (CB_SPR_BLIT_COUNT), r0
-        iwt     r1, #CB_SPR_COL_MAX_Y
+        iwt     ptr, #CB_SPR_COL_MAX_Y
         ibt     r12, #16
         move    r13, r15
-        stw     (r1)
-        inc     r1
+        stw     (ptr)
+        inc     ptr
         loop
-        inc     r1
+        inc     ptr
 
         ; 1. Optional differential dirty-column FB clear
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
@@ -1678,12 +1708,12 @@ function cb_sprite_render_frame
         nop
 
         call    cb_sprite_ot_build
-        call    cb_sprite_clamp_z_player
-        iwt     r1, #(CB_OT_BUCKETS - 1)
-        from    r3
-        to      r2
+        call    cb_sprite_clamp_z_player : z_pl
+        iwt     start_bkt, #(CB_OT_BUCKETS - 1)
+        from    z_pl
+        to      end_bkt
         add     #1
-        call    cb_sprite_walk_ot_range
+        call    cb_sprite_walk_ot_range start_bkt, end_bkt
 
 @check_ferrari_mask:
         ; 3. Optional single-pass Ferrari 1-bit cutout mask punch (2D band+col guarded)
@@ -1704,10 +1734,9 @@ function cb_sprite_render_frame
         beq     @finalize_frame
         nop
 
-        call    cb_sprite_clamp_z_player
-        move    r1, r3
-        ibt     r2, #0
-        call    cb_sprite_walk_ot_range
+        call    cb_sprite_clamp_z_player : start_bkt
+        ibt     end_bkt, #0
+        call    cb_sprite_walk_ot_range start_bkt, end_bkt
 
 @finalize_frame:
         ; 5. Restore CMODE = normal (dual rpix flush runs at top-level GSU stop)
@@ -1716,116 +1745,116 @@ function cb_sprite_render_frame
 
         ; 6. Compute final_dirty = prev_dirty[back_buf] | cur_dirty,
         ;    update prev_dirty[back_buf], and populate CB_OUT[back_buf]
-        lm      r4, (CB_SPR_CUR_DIRTY_LO)
-        lm      r5, (CB_SPR_CUR_DIRTY_HI)
+        lm      cur_lo, (CB_SPR_CUR_DIRTY_LO)
+        lm      cur_hi, (CB_SPR_CUR_DIRTY_HI)
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::back_buf)
         and     #1
         bne     @fin_buf1
         nop
 
-        lm      r1, (CB_SPR_PREV_DIRTY_LO0)
-        lm      r2, (CB_SPR_PREV_DIRTY_HI0)
-        with    r1
-        or      r4
-        with    r2
-        or      r5
+        lm      fin_lo, (CB_SPR_PREV_DIRTY_LO0)
+        lm      fin_hi, (CB_SPR_PREV_DIRTY_HI0)
+        with    fin_lo
+        or      cur_lo
+        with    fin_hi
+        or      cur_hi
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
         and     #CB_FLAG_CLEAR_FB
         beq     @no_clr_upd0
         nop
-        sm      (CB_SPR_PREV_DIRTY_LO0), r4
-        sm      (CB_SPR_PREV_DIRTY_HI0), r5
+        sm      (CB_SPR_PREV_DIRTY_LO0), cur_lo
+        sm      (CB_SPR_PREV_DIRTY_HI0), cur_hi
         ; Save per-column max bottom Y for FB0 next-frame adaptive clear (16 words = 32 B)
-        iwt     r6, #CB_SPR_COL_MAX_Y
-        iwt     r7, #CB_SPR_PREV_MAXY0
+        iwt     src_p, #CB_SPR_COL_MAX_Y
+        iwt     dst_p, #CB_SPR_PREV_MAXY0
         ibt     r12, #16
         move    r13, r15
-        ldw     (r6)
-        stw     (r7)
-        inc     r6
-        inc     r6
-        inc     r7
+        ldw     (src_p)
+        stw     (dst_p)
+        inc     src_p
+        inc     src_p
+        inc     dst_p
         loop
-        inc     r7
+        inc     dst_p
         bra     @write_out0
         nop
 @no_clr_upd0:
-        sm      (CB_SPR_PREV_DIRTY_LO0), r1
-        sm      (CB_SPR_PREV_DIRTY_HI0), r2
+        sm      (CB_SPR_PREV_DIRTY_LO0), fin_lo
+        sm      (CB_SPR_PREV_DIRTY_HI0), fin_hi
 @write_out0:
-        iwt     r9, #CB_SRAM_OUT0_OFF
+        iwt     out_base, #CB_SRAM_OUT0_OFF
         bra     @emit_out_fields
         nop
 
 @fin_buf1:
-        lm      r1, (CB_SPR_PREV_DIRTY_LO1)
-        lm      r2, (CB_SPR_PREV_DIRTY_HI1)
-        with    r1
-        or      r4
-        with    r2
-        or      r5
+        lm      fin_lo, (CB_SPR_PREV_DIRTY_LO1)
+        lm      fin_hi, (CB_SPR_PREV_DIRTY_HI1)
+        with    fin_lo
+        or      cur_lo
+        with    fin_hi
+        or      cur_hi
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
         and     #CB_FLAG_CLEAR_FB
         beq     @no_clr_upd1
         nop
-        sm      (CB_SPR_PREV_DIRTY_LO1), r4
-        sm      (CB_SPR_PREV_DIRTY_HI1), r5
+        sm      (CB_SPR_PREV_DIRTY_LO1), cur_lo
+        sm      (CB_SPR_PREV_DIRTY_HI1), cur_hi
         ; Save per-column max bottom Y for FB1 next-frame adaptive clear (16 words = 32 B)
-        iwt     r6, #CB_SPR_COL_MAX_Y
-        iwt     r7, #CB_SPR_PREV_MAXY1
+        iwt     src_p, #CB_SPR_COL_MAX_Y
+        iwt     dst_p, #CB_SPR_PREV_MAXY1
         ibt     r12, #16
         move    r13, r15
-        ldw     (r6)
-        stw     (r7)
-        inc     r6
-        inc     r6
-        inc     r7
+        ldw     (src_p)
+        stw     (dst_p)
+        inc     src_p
+        inc     src_p
+        inc     dst_p
         loop
-        inc     r7
+        inc     dst_p
         bra     @write_out1
         nop
 @no_clr_upd1:
-        sm      (CB_SPR_PREV_DIRTY_LO1), r1
-        sm      (CB_SPR_PREV_DIRTY_HI1), r2
+        sm      (CB_SPR_PREV_DIRTY_LO1), fin_lo
+        sm      (CB_SPR_PREV_DIRTY_HI1), fin_hi
 @write_out1:
-        iwt     r9, #CB_SRAM_OUT1_OFF
+        iwt     out_base, #CB_SRAM_OUT1_OFF
 
 @emit_out_fields:
-        ; Write final_dirty (r1 = lo, r2 = hi) to CB_OUT[back_buf]
-        iwt     r6, #CB_OUT_DIRTY_LO_OFF
-        with    r6
-        add     r9
-        from    r1
-        stw     (r6)
-        inc     r6
-        inc     r6
-        from    r2
-        stw     (r6)
+        ; Write final_dirty (fin_lo, fin_hi) to CB_OUT[back_buf]
+        iwt     ptr, #CB_OUT_DIRTY_LO_OFF
+        with    ptr
+        add     out_base
+        from    fin_lo
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        from    fin_hi
+        stw     (ptr)
 
-        ; Compute popcount32(final_lo, final_hi) -> r3
-        call    cb_sprite_popcount32
-        iwt     r6, #CB_OUT_DIRTY_CNT_OFF
-        with    r6
-        add     r9
-        from    r3
-        stw     (r6)
+        ; Compute popcount32(fin_lo, fin_hi) -> dirty_cnt
+        call    cb_sprite_popcount32 fin_lo, fin_hi : dirty_cnt
+        iwt     ptr, #CB_OUT_DIRTY_CNT_OFF
+        with    ptr
+        add     out_base
+        from    dirty_cnt
+        stw     (ptr)
 
         ; Write blitted sprite count -> CB_OUT_SPR_CNT_OFF
         lm      r0, (CB_SPR_BLIT_COUNT)
-        iwt     r6, #CB_OUT_SPR_CNT_OFF
-        with    r6
-        add     r9
-        stw     (r6)
+        iwt     ptr, #CB_OUT_SPR_CNT_OFF
+        with    ptr
+        add     out_base
+        stw     (ptr)
 
         ; Echo frame_id -> CB_OUT_FRAME_ID_OFF
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::frame_id)
-        iwt     r6, #CB_OUT_FRAME_ID_OFF
-        with    r6
-        add     r9
-        stw     (r6)
+        iwt     ptr, #CB_OUT_FRAME_ID_OFF
+        with    ptr
+        add     out_base
+        stw     (ptr)
 
         return
 endfunction

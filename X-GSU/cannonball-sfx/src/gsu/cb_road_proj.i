@@ -146,52 +146,55 @@ CB_ZP_ROAD_TOP                  = $005E ; min(horizon_snes, crest_y) sky/road HD
 ; Clobbers: r0..r9, r12, r13, r14, flags
 ; ------------------------------------------------------------------------------
 function cb_road_render_frame
+        register tmp, sp_len, rd_off, magic, prev_val
+        register r_ctrl, r1_inv, car_x, r_width, co0, co1
+
         ; Ensure RAMBR = Bank $70 ($00)
         ibt     r0, #$00
         ramb
 
         ; Latch & mask spline_bank (& $7F so $85..$8F -> $05..$0F and $48..$6F stay linear)
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::spline_bank)
-        iwt     r1, #$007F
-        and     r1
+        iwt     tmp, #$007F
+        and     tmp
         sms     (CB_ZP_SPLINE_BANK), r0
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::spline_addr)
         sms     (CB_ZP_SPLINE_ADDR), r0
 
-        lm      r1, (CB_SRAM_DESC_OFF + CB_DESC_SPLINE_LEN_OFF)
-        moves   r0, r1
+        lm      sp_len, (CB_SRAM_DESC_OFF + CB_DESC_SPLINE_LEN_OFF)
+        moves   r0, sp_len
         bne     @splen_ok
         nop
-        iwt     r1, #400
+        iwt     sp_len, #400
 @splen_ok:
-        sms     (CB_ZP_SPLINE_LEN), r1
+        sms     (CB_ZP_SPLINE_LEN), sp_len
 
         ; 1. Project 512-entry horizontal curve road_x (skip if spline & road_data_off unchanged!)
-        lm      r2, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_data_off)
+        lm      rd_off, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_data_off)
         lm      r0, (CB_SCR_X_CACHE_MAGIC)
-        iwt     r3, #CB_SCR_CACHE_MAGIC_VAL
-        cmp     r3
+        iwt     magic, #CB_SCR_CACHE_MAGIC_VAL
+        cmp     magic
         bne     @x_cache_miss
         nop
         lms     r0, (CB_ZP_SPLINE_BANK)
-        lm      r4, (CB_SCR_PREV_SP_BANK)
-        cmp     r4
+        lm      prev_val, (CB_SCR_PREV_SP_BANK)
+        cmp     prev_val
         bne     @x_cache_miss
         nop
         lms     r0, (CB_ZP_SPLINE_ADDR)
-        lm      r4, (CB_SCR_PREV_SP_ADDR)
-        cmp     r4
+        lm      prev_val, (CB_SCR_PREV_SP_ADDR)
+        cmp     prev_val
         bne     @x_cache_miss
         nop
         lms     r0, (CB_ZP_SPLINE_LEN)
-        lm      r4, (CB_SCR_PREV_SP_LEN)
-        cmp     r4
+        lm      prev_val, (CB_SCR_PREV_SP_LEN)
+        cmp     prev_val
         bne     @x_cache_miss
         nop
-        lm      r4, (CB_SCR_PREV_RDOFF)
-        from    r2
-        cmp     r4
+        lm      prev_val, (CB_SCR_PREV_RDOFF)
+        from    rd_off
+        cmp     prev_val
         beq     @x_cache_hit
         nop
 
@@ -202,7 +205,7 @@ function cb_road_render_frame
         sm      (CB_SCR_PREV_SP_ADDR), r0
         lms     r0, (CB_ZP_SPLINE_LEN)
         sm      (CB_SCR_PREV_SP_LEN), r0
-        sm      (CB_SCR_PREV_RDOFF), r2
+        sm      (CB_SCR_PREV_RDOFF), rd_off
         ibt     r0, #0
         sm      (CB_SCR_OFF_CACHE_MAGIC), r0    ; Invalidate ROAD0_H / ROAD1_H cache!
         call    cb_road_setup_x_data
@@ -214,69 +217,69 @@ function cb_road_render_frame
         ;    (Skip if ROAD_X was a cache HIT and (co0, co1, r1_inv) are unchanged!)
         ;    Road 0 (BG2) is LEFT (car_x + road_width), Road 1 (BG3) is RIGHT (car_x - road_width)
         ;    r1_inv = 1 for CB_ROAD_BOTH_P0_INV (5), CB_ROAD_BOTH_P1_INV (6), CB_ROAD_R1_SPLIT (8)
-        lm      r5, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_ctrl)
-        sms     (CB_ZP_ROAD_CTRL), r5
-        ibt     r3, #0
-        ibt     r4, #CB_ROAD_BOTH_P0_INV
-        from    r5
-        cmp     r4
+        lm      r_ctrl, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_ctrl)
+        sms     (CB_ZP_ROAD_CTRL), r_ctrl
+        ibt     r1_inv, #0
+        ibt     tmp, #CB_ROAD_BOTH_P0_INV
+        from    r_ctrl
+        cmp     tmp
         beq     @r1_is_inv
         nop
-        ibt     r4, #CB_ROAD_BOTH_P1_INV
-        from    r5
-        cmp     r4
+        ibt     tmp, #CB_ROAD_BOTH_P1_INV
+        from    r_ctrl
+        cmp     tmp
         beq     @r1_is_inv
         nop
-        ibt     r4, #CB_ROAD_R1_SPLIT
-        from    r5
-        cmp     r4
+        ibt     tmp, #CB_ROAD_R1_SPLIT
+        from    r_ctrl
+        cmp     tmp
         bne     @r1_inv_ready
         nop
 @r1_is_inv:
-        ibt     r3, #1
+        ibt     r1_inv, #1
 @r1_inv_ready:
-        lm      r6, (CB_SRAM_DESC_OFF + CannonballSceneDesc::car_x)
-        lm      r4, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_width)
-        from    r6
-        to      r1
-        add     r4                              ; r1 = car_x + road_width (Road 0 BG2 LEFT)
-        from    r6
-        to      r2
-        sub     r4                              ; r2 = car_x - road_width (Road 1 BG3 RIGHT)
+        lm      car_x, (CB_SRAM_DESC_OFF + CannonballSceneDesc::car_x)
+        lm      r_width, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_width)
+        from    car_x
+        to      co0
+        add     r_width                         ; co0 = car_x + road_width (Road 0 BG2 LEFT)
+        from    car_x
+        to      co1
+        sub     r_width                         ; co1 = car_x - road_width (Road 1 BG3 RIGHT)
 
         lm      r0, (CB_SCR_OFF_CACHE_MAGIC)
-        iwt     r5, #CB_SCR_CACHE_MAGIC_VAL
-        cmp     r5
+        iwt     prev_val, #CB_SCR_CACHE_MAGIC_VAL
+        cmp     prev_val
         bne     @off_cache_miss
         nop
-        lm      r5, (CB_SCR_PREV_CO0)
-        from    r1
-        cmp     r5
+        lm      prev_val, (CB_SCR_PREV_CO0)
+        from    co0
+        cmp     prev_val
         bne     @off_cache_miss
         nop
-        lm      r5, (CB_SCR_PREV_CO1)
-        from    r2
-        cmp     r5
+        lm      prev_val, (CB_SCR_PREV_CO1)
+        from    co1
+        cmp     prev_val
         bne     @off_cache_miss
         nop
-        lm      r5, (CB_SCR_PREV_R1INV)
-        from    r3
-        cmp     r5
+        lm      prev_val, (CB_SCR_PREV_R1INV)
+        from    r1_inv
+        cmp     prev_val
         bne     @off_cache_miss
         nop
         lms     r0, (CB_ZP_ROAD_CTRL)
-        lm      r5, (CB_SCR_PREV_RCTRL)
-        cmp     r5
+        lm      prev_val, (CB_SCR_PREV_RCTRL)
+        cmp     prev_val
         beq     @off_cache_hit
         nop
 
 @off_cache_miss:
-        sm      (CB_SCR_PREV_CO0), r1
-        sm      (CB_SCR_PREV_CO1), r2
-        sm      (CB_SCR_PREV_R1INV), r3
+        sm      (CB_SCR_PREV_CO0), co0
+        sm      (CB_SCR_PREV_CO1), co1
+        sm      (CB_SCR_PREV_R1INV), r1_inv
         lms     r0, (CB_ZP_ROAD_CTRL)
         sm      (CB_SCR_PREV_RCTRL), r0
-        call    cb_road_do_dual_offset
+        call    cb_road_do_dual_offset co0, co1, r1_inv
         iwt     r0, #CB_SCR_CACHE_MAGIC_VAL
         sm      (CB_SCR_OFF_CACHE_MAGIC), r0
 @off_cache_hit:

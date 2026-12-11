@@ -19,209 +19,215 @@
 ; cb_road_isqrt32
 ; Exact 16-iteration restoring binary integer square root matching math.isqrt().
 ; Called ONCE per road_x miss (before spline walk cache warm).
-; In:       r1 = n_hi, r2 = n_lo
-; Out:      r3 = floor(sqrt(N))
-; Clobbers: r0..r7, r12, r13, flags
+; In:       n_hi, n_lo = unsigned 32-bit radicand
+; Out:      root = floor(sqrt(N))
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_road_isqrt32
-        ibt     r3, #0
-        ibt     r4, #0
-        ibt     r5, #0
+function cb_road_isqrt32 n_hi, n_lo : root
+        register rem_hi, rem_lo, trial_hi, trial_lo
+
+        ibt     root, #0
+        ibt     rem_hi, #0
+        ibt     rem_lo, #0
 
         iwt     r12, #16
         move    r13, r15
-        with    r2
-        add     r2
-        with    r1
-        adc     r1
-        with    r5
-        adc     r5
-        with    r4
-        adc     r4
+        with    n_lo
+        add     n_lo
+        with    n_hi
+        adc     n_hi
+        with    rem_lo
+        adc     rem_lo
+        with    rem_hi
+        adc     rem_hi
 
-        with    r2
-        add     r2
-        with    r1
-        adc     r1
-        with    r5
-        adc     r5
-        with    r4
-        adc     r4
+        with    n_lo
+        add     n_lo
+        with    n_hi
+        adc     n_hi
+        with    rem_lo
+        adc     rem_lo
+        with    rem_hi
+        adc     rem_hi
 
-        with    r3
-        add     r3
+        with    root
+        add     root
 
-        ibt     r6, #0
-        from    r3
-        to      r7
-        add     r3
-        with    r6
+        ibt     trial_hi, #0
+        from    root
+        to      trial_lo
+        add     root
+        with    trial_hi
         adc     #0
-        with    r7
+        with    trial_lo
         or      #1
 
-        from    r5
-        sub     r7
-        move    r7, r0
-        from    r4
-        sbc     r6
+        from    rem_lo
+        sub     trial_lo
+        move    trial_lo, r0
+        from    rem_hi
+        sbc     trial_hi
         bcc     @isqrt_skip
         nop
-        move    r4, r0
-        move    r5, r7
-        inc     r3
+        move    rem_hi, r0
+        move    rem_lo, trial_lo
+        inc     root
 @isqrt_skip:
         loop
         nop
 
-        return
+        return  root
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; cb_road_div_recip8
 ; Fast exact signed 16-by-8 truncating division cdiv(num16, steps8) for steps8
 ; in 1..255 using gsu_recip.i::reciprocal_lookup_rom + 1-step remainder check.
-; In:       r1 = signed 16-bit dividend, r2 = unsigned 8-bit divisor (1..255)
-; Out:      r3 = signed 16-bit quotient cdiv(r1, r2)
-; Clobbers: r0..r8, r14, flags (sets ROMBR = $03)
+; In:       num = signed 16-bit dividend, den = unsigned 8-bit divisor (1..255)
+; Out:      quot = signed 16-bit quotient cdiv(num, den)
+; Clobbers: r0, r4, r6, r14, allocated registers, flags (sets ROMBR = $03)
 ; ------------------------------------------------------------------------------
-function cb_road_div_recip8
-        moves   r0, r1
+function cb_road_div_recip8 num, den : quot
+        register mul_b = r6, mul_lo = r4
+        register orig_num, abs_q, cmp_tmp
+
+        moves   r0, num
         beq     @dr8_zero
         nop
-        moves   r0, r2
+        moves   r0, den
         bne     @dr8_nz
         nop
 @dr8_zero:
-        ibt     r3, #0
-        return
+        ibt     quot, #0
+        return  quot
 
 @dr8_nz:
-        move    r8, r1
-        moves   r0, r1
+        move    orig_num, num
+        moves   r0, num
         bpl     @dr8_abs_ok
         nop
-        with    r1
+        with    num
         not
-        inc     r1
+        inc     num
 @dr8_abs_ok:
 
-        ibt     r3, #1
-        from    r2
-        cmp     r3
+        ibt     cmp_tmp, #1
+        from    den
+        cmp     cmp_tmp
         bne     @dr8_chk2
         nop
-        move    r5, r1
+        move    abs_q, num
         bra     @dr8_apply_sign
         nop
 
 @dr8_chk2:
-        ibt     r3, #2
-        from    r2
-        cmp     r3
+        ibt     cmp_tmp, #2
+        from    den
+        cmp     cmp_tmp
         bne     @dr8_lut
         nop
-        from    r1
-        to      r5
+        from    num
+        to      abs_q
         lsr
         bra     @dr8_apply_sign
         nop
 
 @dr8_lut:
-        reciprocal_lookup_rom r2, r6
-        from    r1
-        to      r5
+        reciprocal_lookup_rom den, mul_b
+        from    num
+        to      abs_q
         lmult
 
-        move    r6, r2
-        from    r5
+        move    mul_b, den
+        from    abs_q
         lmult
 
-        from    r1
-        cmp     r4
+        from    num
+        cmp     mul_lo
         bcs     @dr8_chk_inc
         nop
-        dec     r5
+        dec     abs_q
         bra     @dr8_apply_sign
         nop
 
 @dr8_chk_inc:
-        from    r1
-        sub     r4
-        cmp     r2
+        from    num
+        sub     mul_lo
+        cmp     den
         bcc     @dr8_apply_sign
         nop
-        inc     r5
+        inc     abs_q
 
 @dr8_apply_sign:
-        moves   r0, r8
+        moves   r0, orig_num
         bpl     @dr8_pos
         nop
-        from    r5
+        from    abs_q
         not
         add     #1
-        move    r3, r0
-        return
+        move    quot, r0
+        return  quot
 
 @dr8_pos:
-        move    r3, r5
-        return
+        move    quot, abs_q
+        return  quot
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; cb_road_interp_seg (inlined by sfx-optimizer inside _cb_road_spline_walk_cached)
 ; Cached inner scanline curve segment stepper (up to 133 steps per segment).
-; In:       r3 = xinc, r9 = curve_steps
-; Out:      r3 = 0 (continue outer walk) or 1 (done/terminated)
-; Clobbers: r0..r9, r12, r13, flags
+; In:       xinc = fixed step per scanline, steps = curve_steps
+; Out:      term = 0 (continue outer walk) or 1 (done/terminated)
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_road_interp_seg
-        move    r12, r9
+inline function cb_road_interp_seg xinc, steps : term
+        register cur_x, scanline, ptr, min_x, max_x
+
+        move    r12, steps
         inc     r12                             ; r12 = curve_steps + 1
-        lms     r5, (CB_ZP_CURVE_INC_OLD)       ; r5 = cur_x
-        lms     r7, (CB_ZP_SCANLINE)            ; r7 = scanline (447..0)
+        lms     cur_x, (CB_ZP_CURVE_INC_OLD)    ; cur_x
+        lms     scanline, (CB_ZP_SCANLINE)      ; scanline (447..0)
 
-        from    r7
-        add     r7
-        iwt     r4, #CB_SCR_ROAD_X
-        to      r1
-        add     r4
+        from    scanline
+        add     scanline
+        iwt     ptr, #CB_SCR_ROAD_X
+        with    ptr
+        add     r0
 
-        iwt     r6, #$CE00                      ; -$3200
-        iwt     r8, #$3200                      ; +$3200
+        iwt     min_x, #$CE00                   ; -$3200
+        iwt     max_x, #$3200                   ; +$3200
 
         move    r13, r15
-        from    r5
-        to      r5
-        add     r3
+        with    cur_x
+        add     xinc
 
-        from    r5
-        cmp     r6
+        from    cur_x
+        cmp     min_x
         blt     @seg_term
         nop
-        from    r8
-        cmp     r5
+        from    max_x
+        cmp     cur_x
         blt     @seg_term
         nop
 
-        from    r5
-        stw     (r1)
-        dec     r1
-        dec     r1
-        dec     r7
+        from    cur_x
+        stw     (ptr)
+        dec     ptr
+        dec     ptr
+        dec     scanline
         bmi     @seg_term
         nop
 
         loop
         nop
 
-        sms     (CB_ZP_SCANLINE), r7
-        ibt     r3, #0
-        return
+        sms     (CB_ZP_SCANLINE), scanline
+        ibt     term, #0
+        return  term
 
 @seg_term:
-        ibt     r3, #1
-        return
+        ibt     term, #1
+        return  term
 endfunction
 
 ; ==============================================================================
@@ -241,111 +247,110 @@ cb_road_spline_cache_prime:
 ; cb_road_sdiv32_16
 ; Exact C++/68000 truncating signed 32-by-16 integer division: s16(cdiv(num, den)).
 ; Fast-paths num == 0 in 5 cycles (eliminates 33 divisions on straightaways!).
-; In:       r1 = num_hi, r2 = num_lo, r3 = den
-; Out:      r3 = signed 16-bit quotient s16(cdiv(num, den)) (0 if den == 0)
-; Clobbers: r0..r8, r12, r13, flags
+; In:       num_hi, num_lo = signed 32-bit numerator, den = signed 16-bit divisor
+; Out:      quot = signed 16-bit quotient s16(cdiv(num, den)) (0 if den == 0)
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_road_sdiv32_16
-        from    r1
-        or      r2
+function cb_road_sdiv32_16 num_hi, num_lo, den : quot
+        register sign_flag, rem
+
+        from    num_hi
+        or      num_lo
         beq     @sdiv_ret0
         nop
-        moves   r0, r3
+        moves   r0, den
         bne     @sdiv_nz
         nop
 @sdiv_ret0:
-        ibt     r3, #0
-        return
+        ibt     quot, #0
+        return  quot
 
 @sdiv_nz:
-        from    r1
-        to      r8
-        xor     r3
+        from    num_hi
+        to      sign_flag
+        xor     den
 
-        moves   r0, r1
+        moves   r0, num_hi
         bpl     @num_pos
         nop
-        with    r2
+        with    num_lo
         not
-        with    r1
+        with    num_hi
         not
-        with    r2
+        with    num_lo
         add     #1
-        with    r1
+        with    num_hi
         adc     #0
 @num_pos:
 
-        moves   r0, r3
+        moves   r0, den
         bpl     @den_pos
         nop
-        with    r3
+        with    den
         not
-        inc     r3
+        inc     den
 @den_pos:
 
-        from    r1
-        cmp     r3
+        from    num_hi
+        cmp     den
         bcc     @rem_ready
         nop
 
-        ibt     r4, #0
+        ibt     rem, #0
         ibt     r12, #16
         move    r13, r15
-        with    r1
-        add     r1
-        with    r4
-        adc     r4
+        with    num_hi
+        add     num_hi
+        with    rem
+        adc     rem
         bcs     @hi_sub
         nop
-        from    r4
-        cmp     r3
+        from    rem
+        cmp     den
         bcc     @hi_next
         nop
 @hi_sub:
-        with    r4
-        sub     r3
+        with    rem
+        sub     den
 @hi_next:
         loop
         nop
-        move    r1, r4
+        move    num_hi, rem
 
 @rem_ready:
-        move    r4, r1
-        ibt     r5, #0
+        move    rem, num_hi
+        ibt     quot, #0
         ibt     r12, #16
         move    r13, r15
-        with    r5
-        add     r5
-        with    r2
-        add     r2
-        with    r4
-        adc     r4
+        with    quot
+        add     quot
+        with    num_lo
+        add     num_lo
+        with    rem
+        adc     rem
         bcs     @lo_sub
         nop
-        from    r4
-        cmp     r3
+        from    rem
+        cmp     den
         bcc     @lo_next
         nop
 @lo_sub:
-        with    r4
-        sub     r3
-        inc     r5
+        with    rem
+        sub     den
+        inc     quot
 @lo_next:
         loop
         nop
 
-        moves   r0, r8
+        moves   r0, sign_flag
         bpl     @quo_pos
         nop
-        from    r5
+        from    quot
         not
+        to      quot
         add     #1
-        move    r3, r0
-        return
-
 @quo_pos:
-        move    r3, r5
-        return
+        return  quot
 endfunction
 
 .endif ; __CB_ROAD_MATH_DEFINED__

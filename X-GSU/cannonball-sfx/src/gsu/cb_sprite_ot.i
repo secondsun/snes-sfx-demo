@@ -7,10 +7,9 @@
 ; Responsibilities:
 ;   1. Per-buffer previous dirty-column state at $70:B200..$70:B209 (sentinel
 ;      $CB52 at $70:B208 initializes both buffers to $FFFFFFFF on first render).
-;   2. cb_sprite_clear_fb: 512B-cached leaf loop clearing ONLY the 384 visible
-;      bytes (12 tiles = 192 words) of columns marked in prev_dirty[back_buf],
-;      preserving prev_dirty[back_buf] to OR with cur_dirty for zero-ghosting
-;      differential VBlank DMA.
+;   2. cb_sprite_clear_fb: 512B-cached leaf loop clearing ONLY the visible
+;      bytes of columns marked in prev_dirty[back_buf], preserving
+;      prev_dirty[back_buf] to OR with cur_dirty for zero-ghosting VBlank DMA.
 ;   3. cb_sprite_ot_build: O(N) 256-bucket Z-radix Ordering Table insertion into
 ;      CB_SRAM_OT_HEAD_OFF ($70:A000..$70:A1FF) from cb_render_queue ($70:A200).
 ; ==============================================================================
@@ -71,7 +70,7 @@ CB_SPR_SCR_MASK_STEPX   = $B234         ; Ferrari mask logical-pair X step (+2/-
 CB_OBJ_PUNCH_NODES      = $B240
 CB_OBJ_PUNCH_STRIDE     = 8
 
-; Fast Bank $70 ZP scratch ($70:0000..$70:001E, ephemeral after cb_road_render_frame)
+; Fast Bank $70 ZP scratch ($70:0000..$70:0034, ephemeral after cb_road_render_frame)
 CB_SPR_ZP_VFP           = $0000
 CB_SPR_ZP_VSTEP         = $0002
 CB_SPR_ZP_USTEP         = $0004
@@ -117,15 +116,17 @@ CB_SPR_TOP_CLIP_GY      = 12
 ; clears all 32 visible columns cleanly.
 ; In:       None (sets RAMBR = $00)
 ; Out:      $70:B200..$70:B209 initialized if needed
-; Clobbers: r0, r1, flags
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function cb_sprite_init_dirty_if_needed
+        register ptr
+
         ibt     r0, #$00
         ramb
 
         lm      r0, (CB_SPR_PREV_SENTINEL)
-        iwt     r1, #CB_SPR_SENTINEL_MAGIC
-        cmp     r1
+        iwt     ptr, #CB_SPR_SENTINEL_MAGIC
+        cmp     ptr
         beq     @sentinel_ok
         nop
 
@@ -134,17 +135,17 @@ function cb_sprite_init_dirty_if_needed
         sm      (CB_SPR_PREV_DIRTY_LO1), r0
         sm      (CB_SPR_PREV_DIRTY_HI0), r0
         sm      (CB_SPR_PREV_DIRTY_HI1), r0
-        sm      (CB_SPR_PREV_SENTINEL), r1
+        sm      (CB_SPR_PREV_SENTINEL), ptr
 
         ; Cold-init per-column prev_max_y[0..1][0..31] = 176 ($B0) so first clear zeroes all 8 tiles
         iwt     r0, #$B0B0
-        iwt     r1, #CB_SPR_PREV_MAXY0
+        iwt     ptr, #CB_SPR_PREV_MAXY0
         ibt     r12, #32                        ; 32 words = 64 bytes (FB0 + FB1)
         move    r13, r15
-        stw     (r1)
-        inc     r1
+        stw     (ptr)
+        inc     ptr
         loop
-        inc     r1
+        inc     ptr
 
 @sentinel_ok:
         return
@@ -162,125 +163,128 @@ _cb_col_mask_le:
 ; cb_sprite_mark_dirty_cols
 ; O(1) bitmask union marking columns [cx_first .. cx_last] (0..31) in
 ; CB_SPR_CUR_DIRTY_LO (cols 0..15) and CB_SPR_CUR_DIRTY_HI (cols 16..31).
-; In:       r1 = cx_first (0..31), r2 = cx_last (0..31)
+; In:       cx_first (0..31), cx_last (0..31)
 ; Out:      CB_SPR_CUR_DIRTY_LO / CB_SPR_CUR_DIRTY_HI updated
-; Clobbers: r0..r6, r14, flags (sets ROMBR = CB_GSU_PBR)
+; Clobbers: r0, r14, allocated registers, flags (sets ROMBR = CB_GSU_PBR)
 ; ------------------------------------------------------------------------------
-function cb_sprite_mark_dirty_cols
+function cb_sprite_mark_dirty_cols cx_first, cx_last
+        register m_ge, m_le, cur, tmp
+
         ibt     r0, #CB_GSU_PBR
         romb
 
-        ; Load _cb_col_mask_ge[cx_first & 15] -> r3
-        from    r1
+        ; Load _cb_col_mask_ge[cx_first & 15] -> m_ge
+        from    cx_first
         and     #15
         add     r0
-        iwt     r6, #.loword(_cb_col_mask_ge)
+        iwt     tmp, #.loword(_cb_col_mask_ge)
         to      r14
-        add     r6
-        to      r3
+        add     tmp
+        to      m_ge
         getb
         inc     r14
-        with    r3
+        with    m_ge
         getbh
 
-        ; Load _cb_col_mask_le[cx_last & 15] -> r4
-        from    r2
+        ; Load _cb_col_mask_le[cx_last & 15] -> m_le
+        from    cx_last
         and     #15
         add     r0
-        iwt     r6, #.loword(_cb_col_mask_le)
+        iwt     tmp, #.loword(_cb_col_mask_le)
         to      r14
-        add     r6
-        to      r4
+        add     tmp
+        to      m_le
         getb
         inc     r14
-        with    r4
+        with    m_le
         getbh
 
-        ibt     r6, #16
-        from    r2
-        cmp     r6
+        ibt     tmp, #16
+        from    cx_last
+        cmp     tmp
         bge     @mark_has_hi
         nop
 
         ; Case 1: both cx_first, cx_last in 0..15 (lo word only)
-        from    r3
-        and     r4
-        lm      r5, (CB_SPR_CUR_DIRTY_LO)
-        or      r5
+        from    m_ge
+        and     m_le
+        lm      cur, (CB_SPR_CUR_DIRTY_LO)
+        or      cur
         sm      (CB_SPR_CUR_DIRTY_LO), r0
         return
 
 @mark_has_hi:
-        from    r1
-        cmp     r6
+        from    cx_first
+        cmp     tmp
         bge     @mark_hi_only
         nop
 
         ; Case 3: spans lo (cx_first..15) and hi (16..cx_last)
-        lm      r5, (CB_SPR_CUR_DIRTY_LO)
-        from    r5
-        or      r3
+        lm      cur, (CB_SPR_CUR_DIRTY_LO)
+        from    cur
+        or      m_ge
         sm      (CB_SPR_CUR_DIRTY_LO), r0
-        lm      r5, (CB_SPR_CUR_DIRTY_HI)
-        from    r5
-        or      r4
+        lm      cur, (CB_SPR_CUR_DIRTY_HI)
+        from    cur
+        or      m_le
         sm      (CB_SPR_CUR_DIRTY_HI), r0
         return
 
 @mark_hi_only:
         ; Case 2: both cx_first, cx_last in 16..31 (hi word only)
-        from    r3
-        and     r4
-        lm      r5, (CB_SPR_CUR_DIRTY_HI)
-        or      r5
+        from    m_ge
+        and     m_le
+        lm      cur, (CB_SPR_CUR_DIRTY_HI)
+        or      cur
         sm      (CB_SPR_CUR_DIRTY_HI), r0
         return
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; cb_sprite_popcount32
-; Counts set bits across a 32-bit column mask (r1 = lo16, r2 = hi16).
-; In:       r1 = mask_lo, r2 = mask_hi
-; Out:      r3 = total set bits (0..32)
-; Clobbers: r0..r3, r12, r13, flags
+; Counts set bits across a 32-bit column mask (mask_lo, mask_hi).
+; In:       mask_lo, mask_hi = 32-bit column mask
+; Out:      bit_cnt = total set bits (0..32)
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
-function cb_sprite_popcount32
-        ibt     r3, #0
+function cb_sprite_popcount32 mask_lo, mask_hi : bit_cnt
+        ibt     bit_cnt, #0
 
         ibt     r12, #16
         move    r13, r15
-        with    r1
+        with    mask_lo
         lsr
-        with    r3
+        with    bit_cnt
         adc     #0
         loop
         nop
 
         ibt     r12, #16
         move    r13, r15
-        with    r2
+        with    mask_hi
         lsr
-        with    r3
+        with    bit_cnt
         adc     #0
         loop
         nop
 
-        return
+        return  bit_cnt
 endfunction
 
 ; ------------------------------------------------------------------------------
 ; cb_sprite_clear_fb
-; Clears ONLY the visible 384 bytes (12 tiles = 192 words) of columns marked in
-; prev_dirty[back_buf] inside the active back-buffer (0 -> $70:2000, 1 -> $70:6000)
-; using a single 512B-cached leaf loop. Preserves prev_dirty[back_buf] so
-; cb_sprite_render_frame can OR prev_dirty[back_buf] | cur_dirty into CB_OUT.
-; Also mirrors prev_dirty[back_buf] into CB_OUT[back_buf] for standalone
-; CB_CMD_CLEAR_FB invocations.
+; Clears ONLY the visible bytes of columns marked in prev_dirty[back_buf] inside
+; the active back-buffer (0 -> $70:2000, 1 -> $70:6000) using a single 512B-cached
+; leaf loop. Preserves prev_dirty[back_buf] so cb_sprite_render_frame can OR
+; prev_dirty[back_buf] | cur_dirty into CB_OUT.
 ; In:       CannonballSceneDesc::back_buf at $70:0206
 ; Out:      Dirty columns in active FB zeroed; prev_dirty[back_buf] preserved
-; Clobbers: r0..r9, r12, r13, flags
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function cb_sprite_clear_fb
+        register fb_base, out_base, mask_lo, mask_hi, dirty_cnt, ptr
+        register maxy_ptr, col_ptr, stride, half_cnt, col_cnt, cap_t, wr_ptr
+
         call    cb_sprite_init_dirty_if_needed
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::back_buf)
@@ -288,87 +292,87 @@ function cb_sprite_clear_fb
         bne     @use_fb1
         nop
 
-        iwt     r8, #CB_SRAM_FB0_OFF
-        lm      r1, (CB_SPR_PREV_DIRTY_LO0)
-        lm      r2, (CB_SPR_PREV_DIRTY_HI0)
-        iwt     r9, #CB_SRAM_OUT0_OFF
+        iwt     fb_base, #CB_SRAM_FB0_OFF
+        lm      mask_lo, (CB_SPR_PREV_DIRTY_LO0)
+        lm      mask_hi, (CB_SPR_PREV_DIRTY_HI0)
+        iwt     out_base, #CB_SRAM_OUT0_OFF
         bra     @have_buf
         nop
 
 @use_fb1:
-        iwt     r8, #CB_SRAM_FB1_OFF
-        lm      r1, (CB_SPR_PREV_DIRTY_LO1)
-        lm      r2, (CB_SPR_PREV_DIRTY_HI1)
-        iwt     r9, #CB_SRAM_OUT1_OFF
+        iwt     fb_base, #CB_SRAM_FB1_OFF
+        lm      mask_lo, (CB_SPR_PREV_DIRTY_LO1)
+        lm      mask_hi, (CB_SPR_PREV_DIRTY_HI1)
+        iwt     out_base, #CB_SRAM_OUT1_OFF
 
 @have_buf:
         ; Write prev_lo / prev_hi, popcount, and frame_id to CB_OUT[back_buf]
         ; BEFORE entering the 512B-cached leaf loop
-        iwt     r4, #CB_OUT_DIRTY_LO_OFF
-        with    r4
-        add     r9
-        from    r1
-        stw     (r4)
-        inc     r4
-        inc     r4
-        from    r2
-        stw     (r4)
+        iwt     ptr, #CB_OUT_DIRTY_LO_OFF
+        with    ptr
+        add     out_base
+        from    mask_lo
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        from    mask_hi
+        stw     (ptr)
 
-        call    cb_sprite_popcount32
+        call    cb_sprite_popcount32 mask_lo, mask_hi : dirty_cnt
 
-        iwt     r4, #CB_OUT_DIRTY_CNT_OFF
-        with    r4
-        add     r9
-        from    r3
-        stw     (r4)
+        iwt     ptr, #CB_OUT_DIRTY_CNT_OFF
+        with    ptr
+        add     out_base
+        from    dirty_cnt
+        stw     (ptr)
 
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::frame_id)
-        iwt     r4, #CB_OUT_FRAME_ID_OFF
-        with    r4
-        add     r9
-        stw     (r4)
+        iwt     ptr, #CB_OUT_FRAME_ID_OFF
+        with    ptr
+        add     out_base
+        stw     (ptr)
 
-        ; Reload masks (r2 = prev_lo, r3 = prev_hi), fb_base + $0020 (r1), and &prev_max_y[back_buf][0] (r11)
+        ; Reload masks, fb_base + $0020, and &prev_max_y[back_buf][0]
         ; In 2x1 HDMA Mosaic mode each 8x8 tile covers 16 screen scanlines (8 GSU rows):
         ;   - Tile 0 ($0000..$001F): Y = 0..15  (permanently under BG3 HUD -> always 0)
         ;   - Tiles 1..10 ($0020..$015F): Y = 16..175 (covers ALL visible Y = 24..175!)
-        iwt     r11, #CB_SPR_PREV_MAXY0
+        iwt     maxy_ptr, #CB_SPR_PREV_MAXY0
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::back_buf)
         and     #1
         beq     @clr_my0
         nop
-        iwt     r11, #CB_SPR_PREV_MAXY1
+        iwt     maxy_ptr, #CB_SPR_PREV_MAXY1
 @clr_my0:
-        iwt     r4, #CB_OUT_DIRTY_LO_OFF
-        with    r4
-        add     r9
-        to      r2
-        ldw     (r4)
-        inc     r4
-        inc     r4
-        to      r3
-        ldw     (r4)
+        iwt     ptr, #CB_OUT_DIRTY_LO_OFF
+        with    ptr
+        add     out_base
+        to      mask_lo
+        ldw     (ptr)
+        inc     ptr
+        inc     ptr
+        to      mask_hi
+        ldw     (ptr)
         iwt     r0, #$0020
-        from    r8
-        to      r1
+        from    fb_base
+        to      col_ptr
         add     r0
 
         ; Single 512B-cached adaptive differential column clear leaf loop (4x unrolled!)
         ; Clears Tiles 1 .. ((prev_max_y[col]-1) >> 4) (0..10 tiles = 0..320 B) per dirty column!
-        iwt     r4, #CB_COL_GSU_STRIDE
-        ibt     r7, #2
+        iwt     stride, #CB_COL_GSU_STRIDE
+        ibt     half_cnt, #2
 
         cache
 @clr_half_loop:
-        ibt     r5, #16
+        ibt     col_cnt, #16
 @clr_col_loop:
-        with    r2
+        with    mask_lo
         lsr
         bcc     @clr_skip_col
         nop
 
         ; Adaptive tile count = clamp((prev_max_y[col] - 1) >> 4, 0, 10)
-        ldb     (r11)
+        ldb     (maxy_ptr)
         moves   r0, r0
         beq     @clr_skip_col
         nop
@@ -379,43 +383,42 @@ function cb_sprite_clear_fb
         lsr
         beq     @clr_skip_col
         nop
-        ibt     r6, #10
-        cmp     r6
+        ibt     cap_t, #10
+        cmp     cap_t
         blt     @clr_t_ok
         nop
-        move    r0, r6
+        move    r0, cap_t
 @clr_t_ok:
         add     r0
         add     r0                              ; r0 = tiles * 4 (4..40 iters x 4 words = 16..160 words)
         move    r12, r0
-        move    r8, r1
+        move    wr_ptr, col_ptr
         ibt     r0, #0
         move    r13, r15
-        stw     (r8)
-        inc     r8
-        inc     r8
-        stw     (r8)
-        inc     r8
-        inc     r8
-        stw     (r8)
-        inc     r8
-        inc     r8
-        stw     (r8)
-        inc     r8
+        stw     (wr_ptr)
+        inc     wr_ptr
+        inc     wr_ptr
+        stw     (wr_ptr)
+        inc     wr_ptr
+        inc     wr_ptr
+        stw     (wr_ptr)
+        inc     wr_ptr
+        inc     wr_ptr
+        stw     (wr_ptr)
+        inc     wr_ptr
         loop
-        inc     r8
+        inc     wr_ptr
 
 @clr_skip_col:
-        inc     r11
-        from    r1
-        to      r1
-        add     r4
-        dec     r5
+        inc     maxy_ptr
+        with    col_ptr
+        add     stride
+        dec     col_cnt
         bne     @clr_col_loop
         nop
 
-        move    r2, r3
-        dec     r7
+        move    mask_lo, mask_hi
+        dec     half_cnt
         bne     @clr_half_loop
         nop
 
@@ -430,9 +433,12 @@ endfunction
 ; via O(1) head prepend (CbSpriteCmd::next_ptr).
 ; In:       CannonballSceneDesc::sprite_count at $70:020C, queue at $70:A200
 ; Out:      256 Z-bucket head pointers populated at $70:A000..$70:A1FF
-; Clobbers: r0..r9, r12, r13, flags
+; Clobbers: r0, r12, r13, allocated registers, flags
 ; ------------------------------------------------------------------------------
 function cb_sprite_ot_build
+        register ptr, rem_cnt, cmd_ptr, aux_ptr, ot_base, stride, val_a, val_b
+        register mask_lo, mask_hi
+
         ibt     r0, #$00
         ramb
 
@@ -442,18 +448,18 @@ function cb_sprite_ot_build
         ibt     r0, #<(-1)
         sm      (CB_SPR_OT_MAX_BKT), r0
 
-        iwt     r1, #CB_SRAM_OT_HEAD_OFF
+        iwt     ptr, #CB_SRAM_OT_HEAD_OFF
         iwt     r12, #CB_OT_BUCKETS
         ibt     r0, #0
         move    r13, r15
-        stw     (r1)
-        inc     r1
+        stw     (ptr)
+        inc     ptr
         loop
-        inc     r1
+        inc     ptr
 
         ; 2. Load and clamp sprite_count to [0 .. CB_MAX_SPRITES (128)]
-        lm      r7, (CB_SRAM_DESC_OFF + CannonballSceneDesc::sprite_count)
-        moves   r7, r7
+        lm      rem_cnt, (CB_SRAM_DESC_OFF + CannonballSceneDesc::sprite_count)
+        moves   rem_cnt, rem_cnt
         bmi     @ot_skip_spr_tramp
         nop
         bne     @ot_has_spr
@@ -463,36 +469,35 @@ function cb_sprite_ot_build
         nop
 @ot_has_spr:
 
-        iwt     r1, #CB_MAX_SPRITES
-        from    r7
-        cmp     r1
+        iwt     ptr, #CB_MAX_SPRITES
+        from    rem_cnt
+        cmp     ptr
         blt     @cnt_clamped
         nop
-        move    r7, r1
+        move    rem_cnt, ptr
 @cnt_clamped:
 
         ; 3. Walk cb_render_queue ($70:A200, stride 32 B) and prepend active nodes
-        iwt     r8, #CB_SRAM_QUEUE_OFF
-        iwt     r9, #CB_SPR_FLAG_ENABLED
-        iwt     r6, #CB_SRAM_OT_HEAD_OFF
-        ibt     r5, #.sizeof(CbSpriteCmd)
+        iwt     cmd_ptr, #CB_SRAM_QUEUE_OFF
+        iwt     aux_ptr, #CB_SPR_FLAG_ENABLED
+        iwt     ot_base, #CB_SRAM_OT_HEAD_OFF
+        ibt     stride, #.sizeof(CbSpriteCmd)
 
 @ot_ins_loop:
         ; Check flags (+24) & CB_SPR_FLAG_ENABLED ($0080)
-        ibt     r1, #CbSpriteCmd::flags
-        from    r1
-        to      r1
-        add     r8
-        ldw     (r1)
-        and     r9
+        ibt     ptr, #CbSpriteCmd::flags
+        with    ptr
+        add     cmd_ptr
+        ldw     (ptr)
+        and     aux_ptr
         beq     @ot_skip_cmd
         nop
 
         ; Check dst_w (+8) > 0
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbSpriteCmd::dst_w
-        ldw     (r1)
+        ldw     (ptr)
         moves   r0, r0
         bmi     @ot_skip_cmd
         nop
@@ -500,10 +505,10 @@ function cb_sprite_ot_build
         nop
 
         ; Check dst_h (+10) > 0
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbSpriteCmd::dst_h
-        ldw     (r1)
+        ldw     (ptr)
         moves   r0, r0
         bmi     @ot_skip_cmd
         nop
@@ -511,80 +516,79 @@ function cb_sprite_ot_build
         nop
 
         ; Load and clamp z_bucket (+2) to [0 .. 255]
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbSpriteCmd::z_bucket
-        to      r2
-        ldw     (r1)
-        moves   r2, r2
+        to      val_a
+        ldw     (ptr)
+        moves   val_a, val_a
         bpl     @zb_nonneg
         nop
-        ibt     r2, #0
+        ibt     val_a, #0
         bra     @zb_clamped
         nop
 @zb_nonneg:
-        from    r2
+        from    val_a
         hib
         beq     @zb_clamped
         nop
-        iwt     r2, #255
+        iwt     val_a, #255
 @zb_clamped:
         ; Update OT min/max active bucket bounds for O(1) empty-pass skipping!
         lm      r0, (CB_SPR_OT_MIN_BKT)
-        from    r2
+        from    val_a
         cmp     r0
         bge     @zb_chk_max
         nop
-        sm      (CB_SPR_OT_MIN_BKT), r2
+        sm      (CB_SPR_OT_MIN_BKT), val_a
 @zb_chk_max:
         lm      r0, (CB_SPR_OT_MAX_BKT)
         from    r0
-        cmp     r2
+        cmp     val_a
         bge     @zb_bounds_ok
         nop
-        sm      (CB_SPR_OT_MAX_BKT), r2
+        sm      (CB_SPR_OT_MAX_BKT), val_a
 @zb_bounds_ok:
 
-        ; Compute ot_slot = CB_SRAM_OT_HEAD_OFF + (z_bucket << 1) in r3
-        from    r2
-        add     r2
-        to      r3
-        add     r6
+        ; Compute ot_slot = CB_SRAM_OT_HEAD_OFF + (z_bucket << 1) in val_b
+        from    val_a
+        add     val_a
+        to      val_b
+        add     ot_base
 
-        ; Prepend r8 into ot_head[z_bucket]:
+        ; Prepend cmd_ptr into ot_head[z_bucket]:
         ;   cmd->next_ptr (+0) = ot_head[z_bucket]
         ;   ot_head[z_bucket]  = cmd
-        ldw     (r3)
-        stw     (r8)
-        from    r8
-        stw     (r3)
+        ldw     (val_b)
+        stw     (cmd_ptr)
+        from    cmd_ptr
+        stw     (val_b)
 
 @ot_skip_cmd:
-        from    r8
-        to      r8
-        add     r5
-        dec     r7
+        with    cmd_ptr
+        add     stride
+        dec     rem_cnt
         bne     @ot_ins_loop
         nop
 
 @ot_insert_obj_veh:
         ; 4. Insert Pass 1 conditional BG1 silhouette punch proxy nodes for active
         ;    CbObjVehicleCmd entries ($70:F000, up to CB_MAX_OBJ_VEHICLES = 8)
-        lm      r7, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_veh_count)
-        moves   r7, r7
+        lm      rem_cnt, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_veh_count)
+        moves   rem_cnt, rem_cnt
         bmi     @obj_done_tramp
         nop
         beq     @obj_done_tramp
         nop
-        ibt     r1, #CB_MAX_OBJ_VEHICLES
-        from    r7
-        cmp     r1
+        ibt     ptr, #CB_MAX_OBJ_VEHICLES
+        from    rem_cnt
+        cmp     ptr
         blt     @obj_cnt_ok
         nop
-        move    r7, r1
+        move    rem_cnt, ptr
 @obj_cnt_ok:
-        iwt     r8, #CB_SRAM_OBJ_QUEUE_OFF      ; r8 = CbObjVehicleCmd ptr ($F000)
-        iwt     r9, #CB_OBJ_PUNCH_NODES         ; r9 = proxy node ptr ($B240)
+        iwt     cmd_ptr, #CB_SRAM_OBJ_QUEUE_OFF ; CbObjVehicleCmd ptr ($F000)
+        iwt     aux_ptr, #CB_OBJ_PUNCH_NODES    ; proxy node ptr ($B240)
         bra     @obj_ins_loop
         nop
 
@@ -597,31 +601,31 @@ function cb_sprite_ot_build
 
 @obj_ins_loop:
         ; Check flags (+20) & CB_SPR_FLAG_ENABLED ($0080)
-        ibt     r1, #CbObjVehicleCmd::flags
-        with    r1
-        add     r8
-        ldw     (r1)
-        iwt     r2, #CB_SPR_FLAG_ENABLED
-        and     r2
+        ibt     ptr, #CbObjVehicleCmd::flags
+        with    ptr
+        add     cmd_ptr
+        ldw     (ptr)
+        iwt     val_a, #CB_SPR_FLAG_ENABLED
+        and     val_a
         beq     @obj_skip_tramp
         nop
 
         ; Validate punch_lw (+28) > 0 and dst_h (+6) > 0
-        ibt     r1, #CbObjVehicleCmd::punch_lw
-        with    r1
-        add     r8
-        to      r3
-        ldw     (r1)                            ; r3 = punch_lw
-        moves   r3, r3
+        ibt     ptr, #CbObjVehicleCmd::punch_lw
+        with    ptr
+        add     cmd_ptr
+        to      val_b
+        ldw     (ptr)                           ; val_b = punch_lw
+        moves   val_b, val_b
         bmi     @obj_skip_tramp
         nop
         beq     @obj_skip_tramp
         nop
 
-        from    r8
-        to      r1
+        from    cmd_ptr
+        to      ptr
         add     #CbObjVehicleCmd::dst_h
-        ldw     (r1)
+        ldw     (ptr)
         moves   r0, r0
         bmi     @obj_skip_tramp
         nop
@@ -629,152 +633,151 @@ function cb_sprite_ot_build
         nop
 
         ; Clip horizontal logical span [screen_lx .. screen_lx + punch_lw) to [0..128)
-        ibt     r1, #CbObjVehicleCmd::screen_lx
-        with    r1
-        add     r8
-        to      r2
-        ldw     (r1)                            ; r2 = screen_lx
-        from    r2
-        to      r3
-        add     r3                              ; r3 = lx1_excl = screen_lx + punch_lw
-        moves   r2, r2
+        ibt     ptr, #CbObjVehicleCmd::screen_lx
+        with    ptr
+        add     cmd_ptr
+        to      val_a
+        ldw     (ptr)                           ; val_a = screen_lx
+        with    val_b
+        add     val_a                           ; val_b = lx1_excl = screen_lx + punch_lw
+        moves   val_a, val_a
         bpl     @obj_lx0_ok
         nop
-        ibt     r2, #0
+        ibt     val_a, #0
 @obj_lx0_ok:
-        iwt     r1, #CB_LOGICAL_W
-        from    r3
-        cmp     r1
+        iwt     ptr, #CB_LOGICAL_W
+        from    val_b
+        cmp     ptr
         blt     @obj_lx1_ok
         nop
-        move    r3, r1
+        move    val_b, ptr
 @obj_lx1_ok:
-        from    r2
-        cmp     r3
+        from    val_a
+        cmp     val_b
         bge     @obj_skip_tramp
         nop
 
-        ; Compute 32-bit column overlap bitmask for [lx0>>2 .. (lx1-1)>>2] -> (r4=lo, r5=hi)
-        move    r1, r2
-        with    r1
+        ; Compute 32-bit column overlap bitmask for [lx0>>2 .. (lx1-1)>>2] -> (mask_lo, mask_hi)
+        move    ptr, val_a
+        with    ptr
         lsr
-        with    r1
-        lsr                                     ; r1 = cx_first (0..31)
-        from    r3
-        to      r2
+        with    ptr
+        lsr                                     ; ptr = cx_first (0..31)
+        from    val_b
+        to      val_a
         sub     #1
-        with    r2
+        with    val_a
         lsr
-        with    r2
-        lsr                                     ; r2 = cx_last (0..31)
+        with    val_a
+        lsr                                     ; val_a = cx_last (0..31)
 
-        ibt     r3, #1
-        from    r1
+        ibt     val_b, #1
+        from    ptr
         and     #15
         beq     @obj_bit_ok
         nop
         move    r12, r0
         move    r13, r15
-        with    r3
-        add     r3
+        with    val_b
+        add     val_b
         loop
         nop
 @obj_bit_ok:
-        ibt     r4, #0
-        ibt     r5, #0
-        ibt     r6, #16
+        ibt     mask_lo, #0
+        ibt     mask_hi, #0
+        ibt     ot_base, #16
 @obj_mask_loop:
-        from    r1
-        cmp     r6
+        from    ptr
+        cmp     ot_base
         bge     @obj_m_hi
         nop
-        with    r4
-        or      r3
+        with    mask_lo
+        or      val_b
         bra     @obj_m_next
         nop
 @obj_m_hi:
-        with    r5
-        or      r3
+        with    mask_hi
+        or      val_b
 @obj_m_next:
-        from    r1
-        cmp     r2
+        from    ptr
+        cmp     val_a
         bge     @obj_mask_done
         nop
-        inc     r1
-        with    r3
-        add     r3
+        inc     ptr
+        with    val_b
+        add     val_b
         bne     @obj_mask_loop
         nop
-        ibt     r3, #1
+        ibt     val_b, #1
         bra     @obj_mask_loop
         nop
 @obj_mask_done:
 
-        ; Populate proxy node at r9: +2=veh_cmd_ptr, +4=col_mask_lo, +6=col_mask_hi
-        from    r9
-        to      r1
+        ; Populate proxy node at aux_ptr: +2=veh_cmd_ptr, +4=col_mask_lo, +6=col_mask_hi
+        from    aux_ptr
+        to      ptr
         add     #2
-        from    r8
-        stw     (r1)
-        inc     r1
-        inc     r1
-        from    r4
-        stw     (r1)
-        inc     r1
-        inc     r1
-        from    r5
-        stw     (r1)
+        from    cmd_ptr
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        from    mask_lo
+        stw     (ptr)
+        inc     ptr
+        inc     ptr
+        from    mask_hi
+        stw     (ptr)
 
-        ; Load & clamp z_bucket (+22) to [0..255] and prepend proxy node r9 into ot_head
-        ibt     r1, #CbObjVehicleCmd::z_bucket
-        with    r1
-        add     r8
-        to      r2
-        ldw     (r1)
-        moves   r2, r2
+        ; Load & clamp z_bucket (+22) to [0..255] and prepend proxy node aux_ptr into ot_head
+        ibt     ptr, #CbObjVehicleCmd::z_bucket
+        with    ptr
+        add     cmd_ptr
+        to      val_a
+        ldw     (ptr)
+        moves   val_a, val_a
         bpl     @obj_zb_pos
         nop
-        ibt     r2, #0
+        ibt     val_a, #0
         bra     @obj_zb_ok
         nop
 @obj_zb_pos:
-        from    r2
+        from    val_a
         hib
         beq     @obj_zb_ok
         nop
-        iwt     r2, #255
+        iwt     val_a, #255
 @obj_zb_ok:
         lm      r0, (CB_SPR_OT_MIN_BKT)
-        from    r2
+        from    val_a
         cmp     r0
         bge     @ozb_chk_max
         nop
-        sm      (CB_SPR_OT_MIN_BKT), r2
+        sm      (CB_SPR_OT_MIN_BKT), val_a
 @ozb_chk_max:
         lm      r0, (CB_SPR_OT_MAX_BKT)
         from    r0
-        cmp     r2
+        cmp     val_a
         bge     @ozb_bounds_ok
         nop
-        sm      (CB_SPR_OT_MAX_BKT), r2
+        sm      (CB_SPR_OT_MAX_BKT), val_a
 @ozb_bounds_ok:
-        iwt     r6, #CB_SRAM_OT_HEAD_OFF
-        from    r2
-        add     r2
-        to      r3
-        add     r6
-        ldw     (r3)
-        stw     (r9)                            ; proxy->next_ptr = ot_head[z_bucket]
-        from    r9
-        stw     (r3)                            ; ot_head[z_bucket] = proxy
+        iwt     ot_base, #CB_SRAM_OT_HEAD_OFF
+        from    val_a
+        add     val_a
+        to      val_b
+        add     ot_base
+        ldw     (val_b)
+        stw     (aux_ptr)                       ; proxy->next_ptr = ot_head[z_bucket]
+        from    aux_ptr
+        stw     (val_b)                         ; ot_head[z_bucket] = proxy
 
 @obj_skip_cmd:
         ibt     r0, #.sizeof(CbObjVehicleCmd)
-        with    r8
+        with    cmd_ptr
         add     r0
-        with    r9
+        with    aux_ptr
         add     #CB_OBJ_PUNCH_STRIDE
-        dec     r7
+        dec     rem_cnt
         beq     @ot_done
         nop
         iwt     r15, #@obj_ins_loop

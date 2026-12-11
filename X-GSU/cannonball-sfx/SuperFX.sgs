@@ -154,29 +154,32 @@ cb_gsu_entry:
 ; Clobbers: r0..r9, r12, r13, flags
 ; ------------------------------------------------------------------------------
 function cb_render_test_grid
-        ; Exercise standalone FX3 MERGE-free cb_lmult: 3.0 ($0300) * 2.5 ($0280) = 7.5 ($0780)
-        iwt     r6, #$0280
-        iwt     r5, #$0300
-        cb_lmult r5, r3
-        sm      (CB_SRAM_OUT0_OFF + CB_OUT_HORIZON_Y_OFF), r3
+        register plot_x = r1, plot_y = r2, mul_b = r6
+        register mul_a, mul_out, row_max, lx, even_col, odd_col, tmp
 
-        ; Plot rows N = 0..95 (r2 = N, r1 = 0..255 auto-incremented by plot)
+        ; Exercise standalone FX3 MERGE-free cb_lmult: 3.0 ($0300) * 2.5 ($0280) = 7.5 ($0780)
+        iwt     mul_b, #$0280
+        iwt     mul_a, #$0300
+        cb_lmult mul_a, mul_out
+        sm      (CB_SRAM_OUT0_OFF + CB_OUT_HORIZON_Y_OFF), mul_out
+
+        ; Plot rows N = 0..87 (plot_y = N, plot_x = 0..255 auto-incremented by plot)
         ; Enable opaque color 0 so transparent HUD band (N = 0..11) clears cleanly
         ibt     r0, #CB_CMODE_PLOT0
         cmode
 
-        ibt     r2, #0                  ; N = 0
-        iwt     r9, #CB_GSU_SURFACE_H   ; 96 rows
+        ibt     plot_y, #0              ; N = 0
+        iwt     row_max, #CB_GSU_SURFACE_H
 
         cache
 @row_loop:
         ; Reset plot X = 0 for this row
-        ibt     r1, #0
+        ibt     plot_x, #0
 
         ; Check if in top HUD band (N < 12)
-        ibt     r3, #12
-        from    r2
-        cmp     r3
+        ibt     tmp, #12
+        from    plot_y
+        cmp     tmp
         bge     @active_row
         nop
 
@@ -192,127 +195,127 @@ function cb_render_test_grid
         nop
 
 @active_row:
-        ; Loop lx = 0..127 (r7 = lx)
-        ibt     r7, #0
+        ; Loop lx = 0..127
+        ibt     lx, #0
         iwt     r12, #128
         move    r13, r15
 
-        ; --- Compute EVEN scanline (2N) color into r5 and ODD scanline (2N+1) color into r8 ---
+        ; --- Compute EVEN scanline (2N) color into even_col and ODD scanline (2N+1) color into odd_col ---
         ; Base checkerboard: ((lx >> 3) ^ (N >> 3)) & 1 -> #1 or #2
-        from    r7
+        from    lx
         lsr
         lsr
         lsr
-        move    r3, r0                  ; r3 = lx >> 3
-        from    r2
+        move    tmp, r0                 ; lx >> 3
+        from    plot_y
         lsr
         lsr
         lsr                             ; r0 = N >> 3
-        xor     r3                      ; r0 = (lx >> 3) ^ (N >> 3)
+        xor     tmp                     ; r0 = (lx >> 3) ^ (N >> 3)
         and     #1
         add     #1                      ; r0 = 1 or 2
-        move    r5, r0                  ; even color
-        move    r8, r0                  ; odd  color
+        move    even_col, r0            ; even color
+        move    odd_col, r0             ; odd  color
 
         ; Palette swatch band: N in [76..87], lx in [4..123] -> color = 1 + ((lx - 4) >> 3)
-        ibt     r3, #76
-        from    r2
-        cmp     r3
+        ibt     tmp, #76
+        from    plot_y
+        cmp     tmp
         blt     @skip_swatch
         nop
-        ibt     r3, #88
-        from    r2
-        cmp     r3
+        ibt     tmp, #88
+        from    plot_y
+        cmp     tmp
         bge     @skip_swatch
         nop
-        ibt     r3, #4
-        from    r7
-        cmp     r3
+        ibt     tmp, #4
+        from    lx
+        cmp     tmp
         blt     @skip_swatch
         nop
-        ibt     r3, #124
-        from    r7
-        cmp     r3
+        ibt     tmp, #124
+        from    lx
+        cmp     tmp
         bge     @skip_swatch
         nop
-        from    r7
+        from    lx
         sub     #4
         lsr
         lsr
         lsr
         add     #1                      ; 1..15
-        move    r5, r0
-        move    r8, r0
+        move    even_col, r0
+        move    odd_col, r0
         bra     @check_margin
         nop
 
 @skip_swatch:
         ; Horizontal gridline pair every 16 screen scanlines (N & 7 == 0):
         ; EVEN scanline (2N) = yellow (#14), ODD scanline (2N+1) = magenta (#13)
-        from    r2
+        from    plot_y
         and     #7
         bne     @check_vgrid
         nop
-        ibt     r5, #14                 ; Yellow on EVEN scanline
-        ibt     r8, #13                 ; Magenta on ODD scanline
+        ibt     even_col, #14           ; Yellow on EVEN scanline
+        ibt     odd_col, #13            ; Magenta on ODD scanline
 
 @check_vgrid:
         ; Vertical gridline every 8 logical pixels (lx & 7 == 0): white (#15)
-        from    r7
+        from    lx
         and     #7
         bne     @check_diag
         nop
-        ibt     r5, #15
-        ibt     r8, #15
+        ibt     even_col, #15
+        ibt     odd_col, #15
 
 @check_diag:
         ; Diagonal line (lx == N): cyan (#11) on even row, light blue (#12) on odd row
-        from    r7
-        cmp     r2
+        from    lx
+        cmp     plot_y
         bne     @check_bottom
         nop
-        ibt     r5, #11
-        ibt     r8, #12
+        ibt     even_col, #11
+        ibt     odd_col, #12
 
 @check_bottom:
         ; Bottom-most active row (N == 87): white (#15) on even (174), green (#10) on odd (175)
-        ibt     r3, #(CB_GSU_SURFACE_H - 1)
-        from    r2
-        cmp     r3
+        ibt     tmp, #(CB_GSU_SURFACE_H - 1)
+        from    plot_y
+        cmp     tmp
         bne     @check_margin
         nop
-        ibt     r5, #15
-        ibt     r8, #10
+        ibt     even_col, #15
+        ibt     odd_col, #10
 
 @check_margin:
         ; Rightmost 2-px safety margin (lx == 127 -> screen X = 254..255): bright red (#4)
         ; Static Window 2 (WH2=0, WH3=253 inverted on BG1) must clip this red strip completely
-        ibt     r3, #127
-        from    r7
-        cmp     r3
+        ibt     tmp, #127
+        from    lx
+        cmp     tmp
         bne     @emit_pair
         nop
-        ibt     r5, #4
-        ibt     r8, #4
+        ibt     even_col, #4
+        ibt     odd_col, #4
 
 @emit_pair:
-        ; Plot even pixel (x = 2*lx, y = N), auto-advancing r1 to 2*lx + 1
-        from    r5
+        ; Plot even pixel (x = 2*lx, y = N), auto-advancing plot_x to 2*lx + 1
+        from    even_col
         color
         plot
-        ; Plot odd pixel (x = 2*lx + 1, y = N), auto-advancing r1 to 2*lx + 2
-        from    r8
+        ; Plot odd pixel (x = 2*lx + 1, y = N), auto-advancing plot_x to 2*lx + 2
+        from    odd_col
         color
         plot
 
-        inc     r7
+        inc     lx
         loop
         nop
 
 @next_row:
-        inc     r2
-        from    r2
-        cmp     r9
+        inc     plot_y
+        from    plot_y
+        cmp     row_max
         bge     @rows_done
         nop
         iwt     r15, #@row_loop
