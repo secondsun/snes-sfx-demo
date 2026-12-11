@@ -48,6 +48,27 @@ CB_ROAD_SCAN_ROWS_OFF           = $C180 ; $70:C180..$70:C23F (192 bytes: 0..255 
 CB_SCR_SCAN_ROWS_W              = $C240 ; $70:C240..$70:C3BF (192 signed words: -1 or 0..255)
 CB_SCR_CLIP_Y_W                 = $C3C0 ; $70:C3C0..$70:C53F (192 signed words: 0..192)
 CB_SCR_SEC_LEN                  = $C540 ; $70:C540..$70:C54F (7 words: sec[0..6])
+; Persistent road curve & elevation cache ($70:C550..$70:C56F, invalidated at boot)
+CB_SCR_X_CACHE_MAGIC            = $C550 ; $CB77 when CB_SCR_ROAD_X is valid
+CB_SCR_Y_CACHE_MAGIC            = $C552 ; $CB77 when ROAD_Y/SCAN_ROWS_W/CLIP_Y_W valid
+CB_SCR_CACHE_MAGIC_VAL          = $CB77
+CB_SCR_PREV_SP_BANK             = $C554
+CB_SCR_PREV_SP_ADDR             = $C556
+CB_SCR_PREV_SP_LEN              = $C558
+CB_SCR_PREV_RDOFF               = $C55A
+CB_SCR_PREV_HSTART              = $C55C
+CB_SCR_PREV_HEND                = $C55E
+CB_SCR_PREV_HBASE               = $C560
+CB_SCR_PREV_HD0                 = $C562 ; $C562..$C56D (6 words: hill_deltas[0..5])
+CB_SCR_CACHED_HORZ              = $C56E ; Cached CB_ZP_HORIZON_SNES
+CB_SCR_OFF_CACHE_MAGIC          = $C570 ; $CB77 when ROAD0_H / ROAD1_H are valid
+CB_SCR_PREV_CO0                 = $C572 ; Cached (car_x + road_width)
+CB_SCR_PREV_CO1                 = $C574 ; Cached (car_x - road_width)
+CB_SCR_PREV_R1INV               = $C576 ; Cached r1_inv (0/1)
+CB_SCR_PREV_RCTRL               = $C578 ; Cached road_ctrl (0..8)
+CB_SCR_CACHED_RTOP              = $C57A ; Cached CB_ZP_ROAD_TOP (min(horizon_snes, crest_y))
+CB_SCR_Y_KNOTS                  = $C580 ; $C580..$C58F (8 words: B-spline junction scanlines, 0 term)
+CB_ROAD_Z_CLIP_Y                = $C600 ; $70:C600..$70:C6FF (256 bytes: per-z_half hill-crest clip ceiling)
 CB_SCR_ROAD_X                   = $C800 ; $70:C800..$70:CBFF (512 signed words: road_x)
 CB_SCR_ROAD0_H                  = $CC00 ; $70:CC00..$70:CFFF (512 signed words: road0_h)
 CB_SCR_ROAD1_H                  = $D000 ; $70:D000..$70:D3FF (512 signed words: road1_h)
@@ -94,10 +115,16 @@ CB_ZP_SKY_HOFS                  = $0044
 CB_ZP_SKY_VOFS                  = $0046
 CB_ZP_SKY_UPPER_MID             = $0048
 CB_ZP_SKY_LOWER_MID             = $004A
+CB_ZP_HFINAL_LO                 = $004C
+CB_ZP_HFINAL_HI                 = $004E
+CB_ZP_KNOT_PTR                  = $0050
+CB_ZP_R0_ON                     = $0052
 CB_ZP_ROW_IDX                   = $0056
 CB_ZP_STRIPE_DARK               = $0058
 CB_ZP_R1_ON                     = $005A
+CB_ZP_WIN1_MODE                 = $005C
 CB_ZP_WIN1_ON                   = $005C
+CB_ZP_ROAD_TOP                  = $005E ; min(horizon_snes, crest_y) sky/road HDMA split
 
 ; Sub-modules (reside in GSUCODE Bank $03)
 .include "cb_road_math.i"
@@ -140,10 +167,51 @@ function cb_road_render_frame
 @splen_ok:
         sms     (CB_ZP_SPLINE_LEN), r1
 
-        ; 1. Project 512-entry horizontal curve road_x
+        ; 1. Project 512-entry horizontal curve road_x (skip if spline & road_data_off unchanged!)
+        lm      r2, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_data_off)
+        lm      r0, (CB_SCR_X_CACHE_MAGIC)
+        iwt     r3, #CB_SCR_CACHE_MAGIC_VAL
+        cmp     r3
+        bne     @x_cache_miss
+        nop
+        lms     r0, (CB_ZP_SPLINE_BANK)
+        lm      r4, (CB_SCR_PREV_SP_BANK)
+        cmp     r4
+        bne     @x_cache_miss
+        nop
+        lms     r0, (CB_ZP_SPLINE_ADDR)
+        lm      r4, (CB_SCR_PREV_SP_ADDR)
+        cmp     r4
+        bne     @x_cache_miss
+        nop
+        lms     r0, (CB_ZP_SPLINE_LEN)
+        lm      r4, (CB_SCR_PREV_SP_LEN)
+        cmp     r4
+        bne     @x_cache_miss
+        nop
+        lm      r4, (CB_SCR_PREV_RDOFF)
+        from    r2
+        cmp     r4
+        beq     @x_cache_hit
+        nop
+
+@x_cache_miss:
+        lms     r0, (CB_ZP_SPLINE_BANK)
+        sm      (CB_SCR_PREV_SP_BANK), r0
+        lms     r0, (CB_ZP_SPLINE_ADDR)
+        sm      (CB_SCR_PREV_SP_ADDR), r0
+        lms     r0, (CB_ZP_SPLINE_LEN)
+        sm      (CB_SCR_PREV_SP_LEN), r0
+        sm      (CB_SCR_PREV_RDOFF), r2
+        ibt     r0, #0
+        sm      (CB_SCR_OFF_CACHE_MAGIC), r0    ; Invalidate ROAD0_H / ROAD1_H cache!
         call    cb_road_setup_x_data
+        iwt     r0, #CB_SCR_CACHE_MAGIC_VAL
+        sm      (CB_SCR_X_CACHE_MAGIC), r0
+@x_cache_hit:
 
         ; 2. Compute Road 0 & Road 1 horizontal offsets in one fused cached pass
+        ;    (Skip if ROAD_X was a cache HIT and (co0, co1, r1_inv) are unchanged!)
         ;    Road 0 (BG2) is LEFT (car_x + road_width), Road 1 (BG3) is RIGHT (car_x - road_width)
         ;    r1_inv = 1 for CB_ROAD_BOTH_P0_INV (5), CB_ROAD_BOTH_P1_INV (6), CB_ROAD_R1_SPLIT (8)
         lm      r5, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_ctrl)
@@ -175,7 +243,43 @@ function cb_road_render_frame
         from    r6
         to      r2
         sub     r4                              ; r2 = car_x - road_width (Road 1 BG3 RIGHT)
+
+        lm      r0, (CB_SCR_OFF_CACHE_MAGIC)
+        iwt     r5, #CB_SCR_CACHE_MAGIC_VAL
+        cmp     r5
+        bne     @off_cache_miss
+        nop
+        lm      r5, (CB_SCR_PREV_CO0)
+        from    r1
+        cmp     r5
+        bne     @off_cache_miss
+        nop
+        lm      r5, (CB_SCR_PREV_CO1)
+        from    r2
+        cmp     r5
+        bne     @off_cache_miss
+        nop
+        lm      r5, (CB_SCR_PREV_R1INV)
+        from    r3
+        cmp     r5
+        bne     @off_cache_miss
+        nop
+        lms     r0, (CB_ZP_ROAD_CTRL)
+        lm      r5, (CB_SCR_PREV_RCTRL)
+        cmp     r5
+        beq     @off_cache_hit
+        nop
+
+@off_cache_miss:
+        sm      (CB_SCR_PREV_CO0), r1
+        sm      (CB_SCR_PREV_CO1), r2
+        sm      (CB_SCR_PREV_R1INV), r3
+        lms     r0, (CB_ZP_ROAD_CTRL)
+        sm      (CB_SCR_PREV_RCTRL), r0
         call    cb_road_do_dual_offset
+        iwt     r0, #CB_SCR_CACHE_MAGIC_VAL
+        sm      (CB_SCR_OFF_CACHE_MAGIC), r0
+@off_cache_hit:
 
         ; 4. Project elevation road_y, horizon_snes_y, scan_rows[192], clip_y[192], screen_cx[192]
         call    cb_road_project_y_and_clip

@@ -1,0 +1,16 @@
+{
+  "name": "stage1_start",
+  "frames": 360,
+  "warp": {
+    "enabled": false,
+    "stage_id": 0,
+    "road_pos": 0,
+    "game_state": "GS_INGAME"
+  },
+  "inputs": [
+    {"start": 0, "end": 10, "buttons": ["COIN"]},
+    {"start": 15, "end": 25, "buttons": ["START"]},
+    {"start": 30, "end": 40, "buttons": ["START"]}
+  ],
+  "png_frames": [45, 180, 320, 359]
+}

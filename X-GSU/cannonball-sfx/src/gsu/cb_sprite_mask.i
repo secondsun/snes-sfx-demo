@@ -354,4 +354,331 @@ function cb_punch_ferrari_mask
         return
 endfunction
 
+; ------------------------------------------------------------------------------
+; cb_punch_obj_vehicle
+; Conditional Pass 1 BG1 color-0 silhouette punch (CMODE = $01) for a Pass 2
+; SuperFX OBJ traffic vehicle at its exact z_bucket.
+; Executes a fast column-overlap check against CB_SPR_CUR_DIRTY_LO/HI first:
+; when no Far BG1 scenery has touched the vehicle's columns, returns immediately
+; with zero ROM reads, zero CMODE toggles, and zero cache disturbance!
+; In:       r1 = proxy node ptr in CB_OBJ_PUNCH_NODES ($B240 + i*8)
+; Out:      Overlapping BG1 pixels under vehicle silhouette punched to color 0;
+;           CMODE restored to CB_CMODE_NORMAL ($00)
+; Clobbers: r0..r9, r11..r14, flags
+; ------------------------------------------------------------------------------
+function cb_punch_obj_vehicle
+        ; Fast 3-instruction overlap check: (node.lo & cur_lo) | (node.hi & cur_hi) == 0 -> skip!
+        from    r1
+        to      r2
+        add     #4
+        to      r3
+        ldw     (r2)                            ; r3 = node->col_mask_lo
+        lm      r0, (CB_SPR_CUR_DIRTY_LO)
+        to      r3
+        and     r3
+        inc     r2
+        inc     r2
+        to      r4
+        ldw     (r2)                            ; r4 = node->col_mask_hi
+        lm      r0, (CB_SPR_CUR_DIRTY_HI)
+        and     r4
+        or      r3
+        bne     @obj_punch_overlap
+        nop
+        return
+
+@obj_punch_overlap:
+
+        ; Overlap detected! Load veh_cmd_ptr (r8 = node->veh_cmd_ptr)
+        from    r1
+        to      r2
+        add     #2
+        to      r8
+        ldw     (r2)
+
+        ; Read src_w (+12), src_h (+14), screen_y (+26), dst_h (+6)
+        from    r8
+        to      r1
+        add     #CbObjVehicleCmd::src_w
+        to      r2
+        ldw     (r1)
+        moves   r2, r2
+        bmi     @obj_punch_skip
+        nop
+        beq     @obj_punch_skip
+        nop
+        sms     (CB_SPR_ZP_SRC_W), r2
+
+        inc     r1
+        inc     r1
+        to      r3
+        ldw     (r1)
+        moves   r3, r3
+        bmi     @obj_punch_skip
+        nop
+        beq     @obj_punch_skip
+        nop
+        from    r3
+        sub     #1
+        sms     (CB_SPR_ZP_SRC_H_M1), r0
+
+        ibt     r1, #CbObjVehicleCmd::screen_y
+        with    r1
+        add     r8
+        to      r5
+        ldw     (r1)                            ; r5 = screen_y
+        from    r8
+        to      r1
+        add     #CbObjVehicleCmd::dst_h
+        to      r7
+        ldw     (r1)                            ; r7 = dst_h
+        from    r7
+        to      r7
+        add     r5                              ; r7 = y_bot_excl
+
+        ; Clip Y to [CB_SPR_TOP_CLIP_Y (24) .. CB_SCREEN_H (176))
+        move    r2, r5
+        ibt     r1, #CB_SPR_TOP_CLIP_Y
+        from    r2
+        cmp     r1
+        bge     @op_y0_ok
+        nop
+        move    r2, r1
+@op_y0_ok:
+        iwt     r1, #CB_SCREEN_H
+        from    r7
+        cmp     r1
+        blt     @op_y1_ok
+        nop
+        move    r7, r1
+@op_y1_ok:
+        from    r2
+        cmp     r7
+        bge     @obj_punch_skip
+        nop
+        sms     (CB_SPR_ZP_Y0), r2
+        sms     (CB_SPR_ZP_Y1), r7
+
+        ; Clip logical X to [0 .. CB_LOGICAL_W (128))
+        ibt     r1, #CbObjVehicleCmd::screen_lx
+        with    r1
+        add     r8
+        to      r5
+        ldw     (r1)                            ; r5 = screen_lx
+        ibt     r1, #CbObjVehicleCmd::punch_lw
+        with    r1
+        add     r8
+        to      r7
+        ldw     (r1)                            ; r7 = punch_lw
+        from    r7
+        to      r7
+        add     r5                              ; r7 = lx1_excl
+
+        move    r2, r5
+        moves   r2, r2
+        bpl     @op_lx0_ok
+        nop
+        ibt     r2, #0
+@op_lx0_ok:
+        iwt     r1, #CB_LOGICAL_W
+        from    r7
+        cmp     r1
+        blt     @op_lx1_ok
+        nop
+        move    r7, r1
+@op_lx1_ok:
+        from    r2
+        cmp     r7
+        blt     @op_vis_ok
+        nop
+@obj_punch_skip:
+        return
+
+@op_vis_ok:
+        sms     (CB_SPR_ZP_LX0), r2
+        from    r7
+        to      r9
+        sub     r2                              ; r9 = vis_lw (>= 1)
+
+        ; Compute initial v_fp = (y0 - screen_y) * v_step
+        ibt     r1, #CbObjVehicleCmd::v_step
+        with    r1
+        add     r8
+        to      r6
+        ldw     (r1)
+        sms     (CB_SPR_ZP_VSTEP), r6
+        ibt     r1, #CbObjVehicleCmd::screen_y
+        with    r1
+        add     r8
+        to      r1
+        ldw     (r1)
+        lms     r0, (CB_SPR_ZP_Y0)
+        sub     r1
+        beq     @op_vfp0
+        nop
+        lmult
+        bra     @op_vfp_st
+        nop
+@op_vfp0:
+        ibt     r4, #0
+@op_vfp_st:
+        sms     (CB_SPR_ZP_VFP), r4
+
+        ; Logical BG1 u_step = native u_step << 1 (2x1 mosaic space)
+        ibt     r1, #CbObjVehicleCmd::u_step
+        with    r1
+        add     r8
+        to      r3
+        ldw     (r1)
+        with    r3
+        add     r3                              ; r3 = u_step_bg1
+
+        ; dx = lx0 - screen_lx -> dx * u_step_bg1 in r4
+        ibt     r1, #CbObjVehicleCmd::screen_lx
+        with    r1
+        add     r8
+        to      r1
+        ldw     (r1)
+        lms     r0, (CB_SPR_ZP_LX0)
+        sub     r1
+        beq     @op_ufp0
+        nop
+        move    r6, r3
+        lmult
+        bra     @op_ufp_st
+        nop
+@op_ufp0:
+        ibt     r4, #0
+@op_ufp_st:
+
+        ; Normal vs HFLIP (flags bit 0)
+        ibt     r1, #CbObjVehicleCmd::flags
+        with    r1
+        add     r8
+        ldw     (r1)
+        and     #CB_SPR_FLAG_HFLIP
+        bne     @op_hflip
+        nop
+        sms     (CB_SPR_ZP_USTEP), r3
+        move    r7, r4
+        bra     @op_rom_cfg
+        nop
+@op_hflip:
+        ibt     r0, #0
+        sub     r3
+        sms     (CB_SPR_ZP_USTEP), r0
+        lms     r0, (CB_SPR_ZP_SRC_W)
+        lob
+        swap
+        sub     #1
+        sub     r4
+        bcs     @op_hf_ok
+        nop
+        ibt     r0, #0
+@op_hf_ok:
+        move    r7, r0
+
+@op_rom_cfg:
+        from    r8
+        to      r1
+        add     #CbObjVehicleCmd::src_bank
+        ldw     (r1)
+        romb
+        from    r8
+        to      r1
+        add     #CbObjVehicleCmd::src_addr
+        ldw     (r1)
+        sms     (CB_SPR_ZP_SRC_ADDR), r0
+
+        ; Punch opaque color 0 (CMODE = $01) for every non-zero vehicle texel
+        ; (No `cache` here so we never disturb the main blitter's 512B cache!)
+        ibt     r0, #CB_CMODE_PLOT0
+        cmode
+        ibt     r0, #0
+        color
+
+        lms     r8, (CB_SPR_ZP_LX0)
+        with    r8
+        add     r8                              ; r8 = base even GSU X = 2 * lx0
+
+@op_row_loop:
+        lms     r2, (CB_SPR_ZP_Y0)
+        lms     r0, (CB_SPR_ZP_Y1)
+        from    r2
+        cmp     r0
+        bge     @op_done
+        nop
+
+        ; Compute row_ptr = src_addr + min(v_fp >> 8, src_h - 1) * src_w -> r3
+        lms     r0, (CB_SPR_ZP_VFP)
+        hib
+        lms     r11, (CB_SPR_ZP_SRC_H_M1)
+        cmp     r11
+        blt     @op_v_ok
+        nop
+        move    r0, r11
+@op_v_ok:
+        lms     r6, (CB_SPR_ZP_SRC_W)
+        lmult
+        lms     r0, (CB_SPR_ZP_SRC_ADDR)
+        to      r3
+        add     r4
+
+        ; Advance v_fp += v_step (saturate at $FFFF)
+        lms     r0, (CB_SPR_ZP_VFP)
+        lms     r11, (CB_SPR_ZP_VSTEP)
+        add     r11
+        bcc     @op_vfp_wr
+        nop
+        iwt     r0, #$FFFF
+@op_vfp_wr:
+        sms     (CB_SPR_ZP_VFP), r0
+
+        ; GSU X start = r8 + (sy & 1), GSU Y = sy >> 1
+        lms     r2, (CB_SPR_ZP_Y0)
+        from    r2
+        and     #1
+        to      r1
+        add     r8
+        with    r2
+        lsr
+
+        move    r5, r7
+        lms     r6, (CB_SPR_ZP_USTEP)
+        move    r12, r9
+        move    r13, r15
+@op_x_loop:
+        from    r5
+        hib
+        to      r14
+        add     r3
+        to      r11
+        getb
+        moves   r11, r11
+        beq     @op_x_skip
+        nop
+        plot
+        bra     @op_x_adv
+        nop
+@op_x_skip:
+        inc     r1
+@op_x_adv:
+        inc     r1
+        with    r5
+        add     r6
+        loop
+        nop
+
+        lms     r0, (CB_SPR_ZP_Y0)
+        inc     r0
+        sms     (CB_SPR_ZP_Y0), r0
+        bra     @op_row_loop
+        nop
+
+@op_done:
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+        return
+endfunction
+
 .endif ; __CB_SPRITE_MASK_I__

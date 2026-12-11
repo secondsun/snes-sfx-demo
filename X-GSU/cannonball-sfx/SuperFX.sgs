@@ -26,9 +26,12 @@ gsu_stack_ram:
 
 ; Swarm 2 Pure Renderer Kernels (Bank $03 GSUCODE + ROM3 recip LUT)
 .include "src/gsu/cb_road_proj.i"
+.include "src/gsu/cb_sprite_proj.i"
+.include "src/gsu/cb_obj_proj.i"
 .include "src/gsu/cb_sprite_ot.i"
 .include "src/gsu/cb_sprite_mask.i"
 .include "src/gsu/cb_sprite_blit.i"
+.include "src/gsu/cb_obj_blit.i"
 
 ; ==============================================================================
 ; GSUCODE (Bank $03): Entry Point & Command Dispatch
@@ -54,6 +57,11 @@ cb_gsu_entry:
         beq     @cmd_render_frame
         nop
 
+        ibt     r1, #CB_CMD_RENDER_OBJ
+        cmp     r1
+        beq     @cmd_render_obj
+        nop
+
         ibt     r1, #CB_CMD_TEST_GRID
         cmp     r1
         beq     @cmd_test_grid
@@ -67,6 +75,11 @@ cb_gsu_entry:
         bra     @gsu_halt
         nop
 
+@cmd_render_obj:
+        call    cb_obj_render_vehicles
+        bra     @gsu_halt
+        nop
+
 @cmd_render_frame:
         ; 1. ORoad scanline projector -> CH1..CH4 HDMA + clip_y[192] + road_screen_cx[192]
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
@@ -76,6 +89,18 @@ cb_gsu_entry:
         call    cb_road_render_frame
 
 @chk_sprite_pass:
+        ; 1b. FX3 world-space scenery projection ($70:B400 -> $70:A200 CbSpriteCmd)
+        ;     Runs immediately after cb_road_render_frame so road_screen_cx & clip_y
+        ;     are 100% same-frame fresh (zero 1-frame lag!), and always exports
+        ;     CB_SRAM_CREST_FB_OFF ($70:B290) for O(1) CPU traffic hill-crest reads.
+        lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
+        and     #CB_FLAG_DRAW_SPRITES
+        beq     @chk_sprite_render
+        nop
+        call    cb_sprite_project_world
+        call    cb_obj_project_traffic
+
+@chk_sprite_render:
         ; 2. Sprite frame pipeline (clear + Z-OT + Far + Ferrari mask + Near + dirty mask)
         lm      r0, (CB_SRAM_DESC_OFF + CannonballSceneDesc::flags)
         and     #(CB_FLAG_DRAW_SPRITES | CB_FLAG_PUNCH_MASK | CB_FLAG_CLEAR_FB)
@@ -250,8 +275,8 @@ function cb_render_test_grid
         ibt     r8, #12
 
 @check_bottom:
-        ; Bottom-most active row (N == 95): white (#15) on even (190), green (#10) on odd (191)
-        ibt     r3, #95
+        ; Bottom-most active row (N == 87): white (#15) on even (174), green (#10) on odd (175)
+        ibt     r3, #(CB_GSU_SURFACE_H - 1)
         from    r2
         cmp     r3
         bne     @check_margin

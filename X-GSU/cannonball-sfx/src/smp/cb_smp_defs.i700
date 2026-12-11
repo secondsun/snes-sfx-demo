@@ -45,6 +45,7 @@ CB_SPC_CMD_STOP_VOICE   = $08           ; p1 = voice bitmask ($01..$FF) -> KOF
 CB_SPC_CMD_STREAM_ADDR  = $09           ; p1 = addr_lo, p2 = addr_hi -> set smp_wr_ptr
 CB_SPC_CMD_STREAM_2B    = $0A           ; p1 = b0, p2 = b1 -> write 2 bytes & smp_wr_ptr += 2
 CB_SPC_CMD_STREAM_1B    = $0B           ; p1 = b0 -> write 1 byte & smp_wr_ptr += 1
+CB_SPC_CMD_BULK         = $0C           ; p1 = triplets (1..84 -> 3..252 B) -> 3B/handshake bulk RX
 
 ; ------------------------------------------------------------------------------
 ; 3. Voice Allocation & Sample Counts

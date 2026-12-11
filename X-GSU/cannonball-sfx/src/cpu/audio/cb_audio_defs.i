@@ -58,9 +58,10 @@ CB_MUSIC_LAST_WAVE      = 4             ; Track 4: Last Wave (High Score / Endin
 .global cb_audio_set_master_vol
 .global cb_audio_play_music
 
-; Diagnostic / status symbols in LORAM
+; Diagnostic / status symbols & authentic pitch LUT
 .global cb_audio_ready
 .global cb_audio_cur_music
 .global cb_audio_samples_loaded
+.global cb_sfx_pitch_table
 
 .endif ; __CB_AUDIO_DEFS_DEFINED__

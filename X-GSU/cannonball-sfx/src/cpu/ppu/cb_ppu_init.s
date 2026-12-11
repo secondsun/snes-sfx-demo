@@ -97,7 +97,7 @@ cb_ppu_upload_bg1_static_map:
         bra     @row_loop
 
 @pad_rows:
-        ldx     #(20 * 32)
+        ldx     #((32 - CB_TILES_PER_COL) * 32)
         lda     #$2000
 @pad_loop:
         sta     VMDATAL
@@ -341,9 +341,10 @@ cb_ppu_init_all:
 
 ; ------------------------------------------------------------------------------
 ; cb_ppu_enable_display
-; Arms 5-channel HDMA (HDMAEN = $1F in NMI), registers VBlank NMI + V=16/V=209
-; V-IRQ cadence, keeps z:SFX_inidisp = $80 (forced blank during VBlank/V=1..15),
-; and sets z:cb_target_inidisp = $0F for scanline 17 display open.
+; Synchronizes cleanly to VBlank entry, arms 5-channel HDMA (HDMAEN = $1F),
+; registers VBlank NMI + V=24/V=200 V-IRQ cadence, keeps z:SFX_inidisp = $80
+; (forced blank during VBlank/V=1..24), and sets z:cb_target_inidisp = $0F for
+; scanline 25 display open (guaranteeing vb == vd == fc from frame 1!).
 ; Preconditions: cb_ppu_init_all completed, DB = $80.
 ; Clobbers: A, X
 ; ------------------------------------------------------------------------------
@@ -352,17 +353,28 @@ cb_ppu_enable_display:
         lda     #CB_HDMA_MASK_ALL               ; $1F: CH0..CH4
         sta     z:cb_hdma_active_mask
 
-        ; Keep z:SFX_inidisp = $80 so VBlankVector holds forced blank through V=1..15
+        ; Keep z:SFX_inidisp = $80 so VBlankVector holds forced blank through V=1..24
         lda     #inidisp(OFF, DISP_BRIGHTNESS_MIN)
         sta     z:SFX_inidisp
         lda     #inidisp(ON, DISP_BRIGHTNESS_MAX)
         sta     z:cb_target_inidisp
 
+        ; Synchronize to active display (V < 225) and arm NMI ONLY first!
+        ; First V=225 NMI increments fc=1, arms HDMA ($1F), and enables V=24/V=200 IRQs
+        ; so Frame 1 fires V=24 (vd=1) -> V=200 (vb=1) -> endFrame (fc=vb=vd=1)!
+@wait_not_vbl:
+        lda     HVBJOY
+        bmi     @wait_not_vbl
+
+        ; Clear any latched NMI/IRQ flags before enabling NMI
+        lda     RDNMI
+        lda     TIMEUP
+
         VBL_set cb_vblank_nmi
         IRQ_set CB_VIRQ_DISPLAY_V, cb_virq_display
-        ldx     #104                            ; Lands in V=16 HBlank before V=17 fetch
+        ldx     #104                            ; Lands in V=24 HBlank before V=25 fetch
         stx     HTIMEL
-        lda     #(NMI_NMI_ON | NMI_H_TIMER_ON | NMI_V_TIMER_ON | NMI_JOY_ON)
+        lda     #(NMI_NMI_ON | NMI_JOY_ON)      ; First NMI enables H/V-IRQ + HDMA!
         sta     z:SFX_nmitimen
         sta     NMITIMEN
         cli

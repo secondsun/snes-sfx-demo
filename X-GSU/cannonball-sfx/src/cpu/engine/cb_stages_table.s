@@ -15,35 +15,41 @@
 
 .include "cb_engine_defs.i"
 
-; Imports for Stages 1..14 splines/curves/hills in ROM6..ROM8
-.import cb_stg01_spline, cb_stg01_curve_rate, cb_stg01_hill_table
-.import cb_stg02_spline, cb_stg02_curve_rate, cb_stg02_hill_table
-.import cb_stg03_spline, cb_stg03_curve_rate, cb_stg03_hill_table
-.import cb_stg04_spline, cb_stg04_curve_rate, cb_stg04_hill_table
-.import cb_stg05_spline, cb_stg05_curve_rate, cb_stg05_hill_table
-.import cb_stg06_spline, cb_stg06_curve_rate, cb_stg06_hill_table
-.import cb_stg07_spline, cb_stg07_curve_rate, cb_stg07_hill_table
-.import cb_stg08_spline, cb_stg08_curve_rate, cb_stg08_hill_table
-.import cb_stg09_spline, cb_stg09_curve_rate, cb_stg09_hill_table
-.import cb_stg10_spline, cb_stg10_curve_rate, cb_stg10_hill_table
-.import cb_stg11_spline, cb_stg11_curve_rate, cb_stg11_hill_table
-.import cb_stg12_spline, cb_stg12_curve_rate, cb_stg12_hill_table
-.import cb_stg13_spline, cb_stg13_curve_rate, cb_stg13_hill_table
-.import cb_stg14_spline, cb_stg14_curve_rate, cb_stg14_hill_table
+; ------------------------------------------------------------------------------
+; cb_stage_desc_tbl: 15-Stage OutRun Rev B Pyramid Descriptor Table
+; Splines live in ROM5..ROM9 (gen/cb_assets_rom.s); curve & width/height tables
+; live in ROM10 ($8A). Goal IDs follow OutRun Rev B end_seq = 4 - (lookup & 7)
+; (0=Goal A [4 Left], 1=Goal B, 2=Goal C, 3=Goal D, 4=Goal E [4 Right]).
+; ------------------------------------------------------------------------------
+.import cb_track_spline_00, cb_track_curve_00, cb_track_wh_00
+.import cb_track_spline_01, cb_track_curve_01, cb_track_wh_01
+.import cb_track_spline_02, cb_track_curve_02, cb_track_wh_02
+.import cb_track_spline_03, cb_track_curve_03, cb_track_wh_03
+.import cb_track_spline_04, cb_track_curve_04, cb_track_wh_04
+.import cb_track_spline_05, cb_track_curve_05, cb_track_wh_05
+.import cb_track_spline_06, cb_track_curve_06, cb_track_wh_06
+.import cb_track_spline_07, cb_track_curve_07, cb_track_wh_07
+.import cb_track_spline_08, cb_track_curve_08, cb_track_wh_08
+.import cb_track_spline_09, cb_track_curve_09, cb_track_wh_09
+.import cb_track_spline_10, cb_track_curve_10, cb_track_wh_10
+.import cb_track_spline_11, cb_track_curve_11, cb_track_wh_11
+.import cb_track_spline_12, cb_track_curve_12, cb_track_wh_12
+.import cb_track_spline_13, cb_track_curve_13, cb_track_wh_13
+.import cb_track_spline_14, cb_track_curve_14, cb_track_wh_14
 
 ; Descriptor field offsets (16 bytes/stage in cb_stage_desc_tbl)
-CB_SD_SPLINE_ADDR       = 0             ; word: 16-bit offset of spline table
-CB_SD_SPLINE_BANK       = 2             ; byte: ROM bank ($85..$88)
+CB_SD_SPLINE_ADDR       = 0             ; word: 16-bit offset of authentic spline in ROM5..ROM9
+CB_SD_SPLINE_BANK       = 2             ; byte: ROM bank ($85..$89)
 CB_SD_LOOKUP            = 3             ; byte: OutRun stage_lookup_off ($00..$24)
-CB_SD_CURVE_ADDR        = 4             ; word: 16-bit offset of curve_rate[512]
-CB_SD_HILL_ADDR         = 6             ; word: 16-bit offset of hill_table[64*20]
+CB_SD_CURVE_ADDR        = 4             ; word: 16-bit offset of curve table in ROM10
+CB_SD_WH_ADDR           = 6             ; word: 16-bit offset of width/height table in ROM10
 CB_SD_LEVEL             = 8             ; byte: pyramid level (0..4)
 CB_SD_COL               = 9             ; byte: pyramid column (0..4)
 CB_SD_RIGHT_NEXT        = 10            ; byte: next stage_id on Right fork ($FF=goal)
 CB_SD_LEFT_NEXT         = 11            ; byte: next stage_id on Left fork ($FF=goal)
-CB_SD_GOAL_ID           = 12            ; byte: goal ending 0..4 (E..A) or $FF
+CB_SD_GOAL_ID           = 12            ; byte: goal ending 4..0 (E..A = 4 - (lookup & 7)) or $FF
 CB_SD_TIME_EXT          = 13            ; byte: checkpoint time extension (sec)
-CB_SD_START_WIDTH       = 14            ; word: initial road_width ($00D4)
+CB_SD_START_WIDTH       = 14            ; word: initial road_width ($01C2 Stage 0, $00D4 Stages 1..14)
 
 ; BG2 Skybox VRAM word targets (matches cb_ppu_init.s & include/cb_abi.i)
 CB_SKY_VRAM_TILES_W     = (CB_VRAM_BG2_TILES >> 1)              ; $4000
@@ -73,10 +79,12 @@ cb_eng_fork_choice:     .res 2          ; Last fork choice (0 = Right, 1 = Left)
 cb_stage_event:         .res 2          ; One-shot latched event (0/1/2)
 
 ; Active stage ROM pointers (updated by cb_stage_load)
-cb_eng_spline_addr:     .res 2          ; 16-bit offset of active stage spline
-cb_eng_spline_bank:     .res 2          ; Lo byte = ROM bank ($85..$88), hi = 0
-cb_eng_curve_addr:      .res 2          ; 16-bit offset of active curve_rate[512]
-cb_eng_hill_addr:       .res 2          ; 16-bit offset of active hill_table[64*20]
+cb_eng_spline_addr:     .res 2          ; 16-bit offset of active stage/split spline
+cb_eng_spline_bank:     .res 2          ; Lo byte = ROM bank ($85..$8A), hi = 0
+cb_eng_spline_len:      .res 2          ; Active spline entry count (2020 stage / 512 split)
+cb_eng_curve_addr:      .res 2          ; 16-bit offset of active curve table in ROM10
+cb_eng_wh_addr:         .res 2          ; 16-bit offset of active width/height table in ROM10
+cb_eng_track_meta_bank: .res 2          ; Lo byte = ROM10 bank (^cb_track_curve_00), hi = 0
 
 ; Dynamic BG2 skybox vertical-swap + chunked VBlank DMA state
 cb_sky_swap_state:      .res 2          ; 0=idle, 1=down, 2=dma, 3=up
@@ -105,25 +113,25 @@ cb_stage_tmp2:          .res 2
 
 cb_stage_desc_tbl:
         ; Level 0 (Stage 1 — Start)
-        cb_stage_desc cb_stage1_spline, cb_stage1_curve_rate, cb_stage1_hill_table, $00, 0, 0,  1,  2, $FF, 40, $00D4 ;  0: Coconut Beach
-        ; Level 1 (Stage 2)
-        cb_stage_desc cb_stg01_spline,  cb_stg01_curve_rate,  cb_stg01_hill_table,  $08, 1, 0,  3,  4, $FF, 40, $00D4 ;  1: Devil's Canyon
-        cb_stage_desc cb_stg02_spline,  cb_stg02_curve_rate,  cb_stg02_hill_table,  $09, 1, 1,  4,  5, $FF, 40, $00D4 ;  2: Gateway
+        cb_stage_desc cb_track_spline_00, cb_track_curve_00, cb_track_wh_00, $00, 0, 0,  1,  2, $FF, 40, $01C2 ;  0: Coconut Beach
+        ; Level 1 (Stage 2: $08=Right Gateway, $09=Left Devil's Canyon)
+        cb_stage_desc cb_track_spline_01, cb_track_curve_01, cb_track_wh_01, $08, 1, 0,  3,  4, $FF, 40, $00D4 ;  1: Gateway (Right)
+        cb_stage_desc cb_track_spline_02, cb_track_curve_02, cb_track_wh_02, $09, 1, 1,  4,  5, $FF, 40, $00D4 ;  2: Devil's Canyon (Left)
         ; Level 2 (Stage 3)
-        cb_stage_desc cb_stg03_spline,  cb_stg03_curve_rate,  cb_stg03_hill_table,  $10, 2, 0,  6,  7, $FF, 40, $00D4 ;  3: Desert
-        cb_stage_desc cb_stg04_spline,  cb_stg04_curve_rate,  cb_stg04_hill_table,  $11, 2, 1,  7,  8, $FF, 40, $00D4 ;  4: Alps
-        cb_stage_desc cb_stg05_spline,  cb_stg05_curve_rate,  cb_stg05_hill_table,  $12, 2, 2,  8,  9, $FF, 40, $00D4 ;  5: Cloudy Mountain
+        cb_stage_desc cb_track_spline_03, cb_track_curve_03, cb_track_wh_03, $10, 2, 0,  6,  7, $FF, 40, $00D4 ;  3: Desert
+        cb_stage_desc cb_track_spline_04, cb_track_curve_04, cb_track_wh_04, $11, 2, 1,  7,  8, $FF, 40, $00D4 ;  4: Alps
+        cb_stage_desc cb_track_spline_05, cb_track_curve_05, cb_track_wh_05, $12, 2, 2,  8,  9, $FF, 40, $00D4 ;  5: Cloudy Mountain
         ; Level 3 (Stage 4)
-        cb_stage_desc cb_stg06_spline,  cb_stg06_curve_rate,  cb_stg06_hill_table,  $18, 3, 0, 10, 11, $FF, 40, $00D4 ;  6: Wilderness
-        cb_stage_desc cb_stg07_spline,  cb_stg07_curve_rate,  cb_stg07_hill_table,  $19, 3, 1, 11, 12, $FF, 40, $00D4 ;  7: Old Capital
-        cb_stage_desc cb_stg08_spline,  cb_stg08_curve_rate,  cb_stg08_hill_table,  $1A, 3, 2, 12, 13, $FF, 40, $00D4 ;  8: Wheat Field
-        cb_stage_desc cb_stg09_spline,  cb_stg09_curve_rate,  cb_stg09_hill_table,  $1B, 3, 3, 13, 14, $FF, 40, $00D4 ;  9: Seaside Town
-        ; Level 4 (Stage 5 — 5 Goal Endings E..A)
-        cb_stage_desc cb_stg10_spline,  cb_stg10_curve_rate,  cb_stg10_hill_table,  $20, 4, 0, $FF, $FF, 0,  0, $00D4 ; 10: Vineyard (Goal E)
-        cb_stage_desc cb_stg11_spline,  cb_stg11_curve_rate,  cb_stg11_hill_table,  $21, 4, 1, $FF, $FF, 1,  0, $00D4 ; 11: Death Valley (Goal D)
-        cb_stage_desc cb_stg12_spline,  cb_stg12_curve_rate,  cb_stg12_hill_table,  $22, 4, 2, $FF, $FF, 2,  0, $00D4 ; 12: Desolation Hill (Goal C)
-        cb_stage_desc cb_stg13_spline,  cb_stg13_curve_rate,  cb_stg13_hill_table,  $23, 4, 3, $FF, $FF, 3,  0, $00D4 ; 13: Autobahn (Goal B)
-        cb_stage_desc cb_stg14_spline,  cb_stg14_curve_rate,  cb_stg14_hill_table,  $24, 4, 4, $FF, $FF, 4,  0, $00D4 ; 14: Lakeside (Goal A)
+        cb_stage_desc cb_track_spline_06, cb_track_curve_06, cb_track_wh_06, $18, 3, 0, 10, 11, $FF, 40, $00D4 ;  6: Wilderness
+        cb_stage_desc cb_track_spline_07, cb_track_curve_07, cb_track_wh_07, $19, 3, 1, 11, 12, $FF, 40, $00D4 ;  7: Old Capital
+        cb_stage_desc cb_track_spline_08, cb_track_curve_08, cb_track_wh_08, $1A, 3, 2, 12, 13, $FF, 40, $00D4 ;  8: Wheat Field
+        cb_stage_desc cb_track_spline_09, cb_track_curve_09, cb_track_wh_09, $1B, 3, 3, 13, 14, $FF, 40, $00D4 ;  9: Seaside Town
+        ; Level 4 (Stage 5 — 5 Goal Endings: end_seq = 4 - (lookup & 7): 4=E [4R] .. 0=A [4L])
+        cb_stage_desc cb_track_spline_10, cb_track_curve_10, cb_track_wh_10, $20, 4, 0, $FF, $FF, 4,  0, $00D4 ; 10: Vineyard (Goal E = 4)
+        cb_stage_desc cb_track_spline_11, cb_track_curve_11, cb_track_wh_11, $21, 4, 1, $FF, $FF, 3,  0, $00D4 ; 11: Death Valley (Goal D = 3)
+        cb_stage_desc cb_track_spline_12, cb_track_curve_12, cb_track_wh_12, $22, 4, 2, $FF, $FF, 2,  0, $00D4 ; 12: Desolation Hill (Goal C = 2)
+        cb_stage_desc cb_track_spline_13, cb_track_curve_13, cb_track_wh_13, $23, 4, 3, $FF, $FF, 1,  0, $00D4 ; 13: Autobahn (Goal B = 1)
+        cb_stage_desc cb_track_spline_14, cb_track_curve_14, cb_track_wh_14, $24, 4, 4, $FF, $FF, 0,  0, $00D4 ; 14: Lakeside (Goal A = 0)
 
 ; ==============================================================================
 ; ROM2 Segment (Bank $82 FastROM): Public Stage Controller & Skybox Streamer
@@ -152,13 +160,17 @@ _cb_apply_stage_desc:
         lda     f:cb_stage_desc_tbl + CB_SD_SPLINE_BANK,x
         and     #$00FF
         sta     a:cb_eng_spline_bank
+        lda     #CB_STAGE_SPLINE_LEN
+        sta     a:cb_eng_spline_len
         lda     f:cb_stage_desc_tbl + CB_SD_LOOKUP,x
         and     #$00FF
         sta     a:cb_eng_stage_lookup
         lda     f:cb_stage_desc_tbl + CB_SD_CURVE_ADDR,x
         sta     a:cb_eng_curve_addr
-        lda     f:cb_stage_desc_tbl + CB_SD_HILL_ADDR,x
-        sta     a:cb_eng_hill_addr
+        lda     f:cb_stage_desc_tbl + CB_SD_WH_ADDR,x
+        sta     a:cb_eng_wh_addr
+        lda     #(^cb_track_curve_00 & $00FF)
+        sta     a:cb_eng_track_meta_bank
 
         lda     f:cb_stage_desc_tbl + CB_SD_LEVEL,x
         and     #$00FF
@@ -231,13 +243,14 @@ cb_stage_load:
         pha                                     ; Save clamped stage_id
         jsr     _cb_apply_stage_desc
 
-        ; Reset course segment progress & goal_reached flag for fresh stage
+        ; Reset course segment progress, track table cursors & goal_reached flag for fresh stage
         RW a16
         stz     a:cb_eng_road_seg
         stz     a:cb_eng_seg_frac
         stz     a:cb_eng_seg_delta
         stz     a:cb_eng_goal_reached
         RW a8
+        jsl     cb_engine_on_stage_loaded
 
         ; Reset scenery streamer for the new stage
         jsl     cb_olevelobjs_reset_lap

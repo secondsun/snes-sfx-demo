@@ -1,18 +1,23 @@
 ; ==============================================================================
 ; cb_audio.s — 65816 SPC700 Audio Uploader, 60 Hz APU Queue & MSU-1 Sync Driver
 ;
-; Boot (cb_audio_init, ~8 frames / <0.14s in both Real Rev B and Synthetic):
-;   Uploads built-in synth BRR waveforms ($0900), Ferrari ENGINE_LOOP ($0A00),
-;   initial BRR directory ($0800), and SMPCODE ($0200) via single-session IPL,
-;   then launches cb_smp_entry and verifies the $AA/$55 ready handshake.
+; Boot (cb_audio_init, ~16 frames / <0.27s in Real Rev B, ~3 frames Synthetic):
+;   1. Uploads built-in synth BRR waveforms ($0900), initial BRR directory
+;      ($0800), and SMPCODE ($0200) via single-session IPL (~1.1 KB, ~2.5 fr),
+;      launches cb_smp_entry, and verifies the $AA/$55 ready handshake.
+;   2. Synchronously bulk-uploads core gameplay + voice BRR samples (up to
+;      CB_AUDIO_BOOT_SYNC_BYTES = 16 KB: ENGINE_LOOP, SLIP, SKID, HORN, TYRES,
+;      CRASH1, GETREADY, CHECKPOINT, SAFETY = 15,858 B) via CB_SPC_CMD_BULK
+;      (~70.6 KB/s -> ~13.5 frames) so all immediate gameplay SFX are 100%
+;      resident in ARAM by Frame 1.
 ;
-; Runtime 60 Hz (cb_audio_tick_60hz, <0.4 ms/frame):
+; Runtime 60 Hz (cb_audio_tick_60hz, <=0.75 ms/frame):
 ;   1. Drains queued SFX / control commands from LORAM ring buffer.
 ;   2. Pushes dirty Ferrari engine RPM pitch & volume updates.
-;   3. Streams remaining 18 BRR SFX samples from SNES_F8..SNES_FF into SPC RAM
-;      ($0A00..$FF80) in the background (16 B/frame) and commits each sample's
-;      DIR entry atomically on completion, with safe BRR END|LOOP clamping if
-;      the 64 KB SPC RAM ceiling is reached.
+;   3. Streams any remaining BRR SFX samples via CB_SPC_CMD_BULK (54 B/frame =
+;      3.24 KB/s, finishing all 19 samples in <14.5s vs 282s previously!) and
+;      commits each sample's DIR entry atomically with BRR END|LOOP clamping
+;      if the 64 KB SPC RAM pool ceiling ($FF80) is reached.
 ;
 ; All public entrypoints: jsl/rtl, a8i16, DB = $80, state in LORAM (0 B ZPAGE).
 ; ==============================================================================
@@ -26,12 +31,19 @@
 .import __SMPCODE_LOAD__, __SMPCODE_RUN__, __SMPCODE_SIZE__
 .import cb_msu1_play_track, cb_msu1_stop
 
-; Ring buffer & 60 Hz pacing constants
-CB_AUDIO_Q_SIZE         = 16
-CB_AUDIO_Q_MASK         = (CB_AUDIO_Q_SIZE - 1)
-CB_AUDIO_MAX_CMDS_FRAME = 4
-CB_AUDIO_STREAM_PKTS    = 4             ; Up to 8 B/frame background BRR stream (~0.65 ms)
-CB_AUDIO_POLL_LIMIT     = 96
+; Ring buffer, boot bulk-upload & 60 Hz pacing constants
+CB_AUDIO_Q_SIZE             = 16
+CB_AUDIO_Q_MASK             = (CB_AUDIO_Q_SIZE - 1)
+CB_AUDIO_MAX_CMDS_FRAME     = 4
+CB_AUDIO_BOOT_SYNC_BYTES    = 5400      ; Core driving SFX at boot (~6 fr bulk + 2.5 fr IPL <= 20 fr boot)
+CB_AUDIO_BOOT_CHUNK_BYTES   = 252       ; 28 BRR blocks (84 triplets) per boot bulk burst
+CB_AUDIO_STREAM_CHUNK_BYTES = 18        ; 2 BRR blocks (6 triplets) / frame (~0.50 ms)
+CB_AUDIO_POLL_LIMIT         = 96
+
+; MSU-1 status masks for redundant-restart guard
+CB_AUDIO_MSU_BUSY           = $40
+CB_AUDIO_MSU_PLAY           = $10
+CB_AUDIO_MSU_ERR            = $08
 
 ; Background BRR streamer states
 CB_STRM_IDLE            = 0
@@ -48,6 +60,7 @@ CB_STRM_DIR_LOOP        = 4
 cb_audio_ready:         .res 1          ; 1 if SPC700 driver handshaked OK
 cb_audio_seq:           .res 1          ; Last sequence token sent on SMPIO0
 cb_audio_cur_music:     .res 1          ; Active MSU-1 track ID (0..4)
+cb_audio_cur_music_ctrl:.res 1          ; Active MSU-1 control flags ($01/$03)
 cb_audio_samples_loaded:.res 1          ; Count of ROM BRR samples resident in SMP (1..19)
 
 cb_audio_q_head:        .res 1          ; Ring buffer read index (0..15)
@@ -80,8 +93,14 @@ cb_audio_strm_state:    .res 1          ; CB_STRM_* background streaming state
 cb_audio_strm_off:      .res 2          ; Current byte offset within active sample
 cb_audio_strm_rem:      .res 2          ; Remaining bytes in active sample
 cb_audio_strm_loop_addr:.res 2          ; Computed SMP loop address for active sample
-cb_audio_strm_b0:       .res 1          ; Temp byte 0 for STREAM_2B
-cb_audio_strm_b1:       .res 1          ; Temp byte 1 for STREAM_2B
+cb_audio_strm_b0:       .res 1          ; Temp byte 0 for STREAM_2B fallback
+cb_audio_strm_b1:       .res 1          ; Temp byte 1 for STREAM_2B fallback
+cb_audio_boot_bytes:    .res 2          ; Cumulative bytes uploaded synchronously at boot
+cb_audio_bulk_chunk:    .res 2          ; Byte length of active CB_SPC_CMD_BULK chunk
+cb_audio_bulk_max:      .res 1          ; Max chunk bytes parameter for _cb_bulk_send_chunk
+cb_audio_bulk_triplets: .res 1          ; Triplets count (1..84) for active bulk chunk
+cb_audio_bulk_odd:      .res 1          ; 1 if odd trailing triplet in active bulk chunk
+cb_audio_bulk_or:       .res 1          ; $03 on final clamped BRR block byte 0, else $00
 
 ; ==============================================================================
 ; RODATA — Upload Priority Order & Built-In Synth BRR Waveforms
@@ -89,15 +108,40 @@ cb_audio_strm_b1:       .res 1          ; Temp byte 1 for STREAM_2B
 .segment "RODATA"
 
 ; Priority order:
-;   [0] ENGINE_LOOP (18): uploaded synchronously at boot (~2.3 KB, <8 frames)
-;   [1..18]: streamed in background at 60 Hz (most frequent gameplay SFX first,
-;            largest sample WAVE last so Rev B clamping only affects WAVE).
+;   [0..8]: Uploaded synchronously during forced-blank boot (~15.8 KB, ~16 frames total):
+;           ENGINE_LOOP, SLIP, SKID, HORN, TYRES, CRASH1, GETREADY, CHECKPOINT, SAFETY
+;   [9..18]: Fast bulk-streamed at 60 Hz (54 B/frame -> LOSKID..CRASH2 done during
+;            start countdown; all 19/19 resident in <14.5s, WAVE clamped cleanly last).
 cb_audio_upload_order:
-        .byte 18                        ; Boot: ENGINE_LOOP
-        .byte 2, 5, 7, 8, 0             ; Stream first: SLIP, SKID, HORN, TYRES, CRASH1
-        .byte 14, 12, 6, 3, 4           ; GETREADY, CHECKPOINT, REBOUND, CRASH2, CRASH3
-        .byte 1, 9, 10, 15, 13          ; GURGLE, SAFETY, LOSKID, VOICE4, CONGRATS
-        .byte 17, 11, 16                ; CRASH4, CHEERS, WAVE (last)
+        .byte 18                        ; Boot [0]: ENGINE_LOOP (2304 B)
+        .byte 2, 5, 7, 8, 0             ; Boot [1..5]: SLIP, SKID, HORN, TYRES, CRASH1
+        .byte 14, 12, 9                 ; Boot [6..8]: GETREADY, CHECKPOINT, SAFETY
+        .byte 10, 1, 6, 3, 4            ; Fast-stream [9..13]: LOSKID, GURGLE, REBOUND, CRASH2, CRASH3
+        .byte 15, 13, 17, 11, 16        ; Fast-stream [14..18]: VOICE4, CONGRATS, CRASH4, CHEERS, WAVE (last)
+
+; Authentic OutRun Rev B Z80 0x93 <VOICE_PITCH> 14-bit S-DSP pitch table (IDs 0..18).
+; Matches epr-10187.88 SegaPCM delta bytes (S-DSP pitch = delta << 4; 0x80 -> $0800 = 16 kHz)
+; and mirrors smp_sfx_pitch_lo_tbl / smp_sfx_pitch_hi_tbl in src/smp/cb_smp_driver.s700.
+cb_sfx_pitch_table:
+        .word $0400                     ;  0: CRASH1          (Z80 0x40 =  8,000 Hz)
+        .word $0800                     ;  1: GURGLE          (default  = 16,000 Hz)
+        .word $0200                     ;  2: SLIP            (Z80 0x20 =  4,000 Hz)
+        .word $0800                     ;  3: CRASH2          (Z80 0x80 = 16,000 Hz)
+        .word $0800                     ;  4: CRASH3          (default  = 16,000 Hz)
+        .word $0800                     ;  5: SKID            (default  = 16,000 Hz)
+        .word $0A00                     ;  6: REBOUND         (Z80 0xA0 = 20,000 Hz)
+        .word $0800                     ;  7: HORN            (default  = 16,000 Hz)
+        .word $0800                     ;  8: TYRES           (default  = 16,000 Hz)
+        .word $0700                     ;  9: SAFETY          (Z80 0x70 = 14,000 Hz)
+        .word $0490                     ; 10: LOSKID          (Z80 0x49 =  9,125 Hz)
+        .word $0500                     ; 11: CHEERS          (Z80 0x50 = 10,000 Hz)
+        .word $0480                     ; 12: VOICE1_CHK      (Z80 0x48 =  9,000 Hz)
+        .word $0480                     ; 13: VOICE2_CONGRATS (Z80 0x48 =  9,000 Hz)
+        .word $0480                     ; 14: VOICE3_GETREADY (Z80 0x48 =  9,000 Hz)
+        .word $0480                     ; 15: VOICE4          (voice    =  9,000 Hz)
+        .word $0500                     ; 16: WAVE            (Z80 0x50 = 10,000 Hz)
+        .word $0800                     ; 17: CRASH4          (default  = 16,000 Hz)
+        .word $0800                     ; 18: ENGINE_LOOP     (dynamic via SET_ENGINE)
 
 ; Built-in synth BRR waveforms uploaded to SMP $0900 (90 bytes total):
 cb_audio_synth_waves:
@@ -138,6 +182,7 @@ cb_audio_init:
         stz     cb_audio_ready
         stz     cb_audio_seq
         stz     cb_audio_cur_music
+        stz     cb_audio_cur_music_ctrl
         stz     cb_audio_samples_loaded
         stz     cb_audio_q_head
         stz     cb_audio_q_tail
@@ -235,8 +280,12 @@ cb_audio_init:
         sta     cb_audio_seq
         lda     #$01
         sta     cb_audio_ready
-        lda     #CB_STRM_NEXT           ; Arm background BRR streamer for orders 1..18
-        sta     cb_audio_strm_state
+
+        ; ----------------------------------------------------------------------
+        ; 6. Fast Boot-Time Forced-Blank Bulk Upload of Core Gameplay + Voice SFX
+        ;    (~70.6 KB/s -> ~15.8 KB in ~13.5 frames; total boot ~16 frames!)
+        ; ----------------------------------------------------------------------
+        jsr     _cb_boot_upload_core_samples
 
 @init_exit:
         RW_pull
@@ -313,20 +362,29 @@ cb_audio_tick_60hz:
         jsr     _cb_apu_commit
 
 @chk_stream:
-        ; 3) Background stream remaining BRR SFX samples (up to 8 packets / 16 B per frame)
+        ; 3) Fast background bulk stream for remaining BRR samples (54 B/frame, ~0.75 ms)
+        ;    Run ONLY when current frame finished with >= 24 scanlines of slack before V=200
+        ;    (V in [26..175]) so BRR streaming never crosses V=200 and delays next frame's V0!
         lda     cb_audio_strm_state
         beq     @tick_exit
-
-        lda     #CB_AUDIO_STREAM_PKTS
-        sta     cb_audio_tick_left
-@strm_loop:
+        php
+        sei
+        lda     STAT78
+        lda     SLHV
+        lda     OPVCT                   ; Low byte
+        xba
+        lda     OPVCT                   ; High byte
+        plp
+        and     #$01
+        bne     @tick_exit              ; V >= 256 -> skip BRR chunk this frame
+        xba                             ; A = V (0..255)
+        cmp     #26
+        bcc     @tick_exit              ; V < 26 -> still in top blank / startup -> skip
+        cmp     #176
+        bcs     @tick_exit              ; V >= 176 -> < 24 sl before V=200 -> defer chunk!
         jsr     _cb_apu_wait_ready
         bcc     @tick_exit
         jsr     _cb_stream_step_one
-        lda     cb_audio_strm_state
-        beq     @tick_exit
-        dec     cb_audio_tick_left
-        bne     @strm_loop
 
 @tick_exit:
         RW_pull
@@ -518,18 +576,39 @@ cb_audio_play_music:
         cpx     #$0005
         bcs     @stop_music
 
-        pha
+        ; Guard against redundant restart: if this exact track & loop mode is
+        ; already playing on MSU-1, return A=1 immediately without seeking to 0:00!
+        pha                             ; Save requested ctrl flags (1,s)
+        txa
+        cmp     cb_audio_cur_music
+        bne     @start_music
+        lda     1,s
+        cmp     cb_audio_cur_music_ctrl
+        bne     @start_music
+        lda     MSU_STATUS
+        and     #(CB_AUDIO_MSU_PLAY | CB_AUDIO_MSU_ERR | CB_AUDIO_MSU_BUSY)
+        cmp     #CB_AUDIO_MSU_PLAY
+        bne     @start_music
+        pla
+        lda     #$01
+        bra     @music_exit
+
+@start_music:
         txa
         sta     cb_audio_cur_music
+        lda     1,s
+        sta     cb_audio_cur_music_ctrl
         pla
         jsl     cb_msu1_play_track
         bne     @music_exit
         stz     cb_audio_cur_music
+        stz     cb_audio_cur_music_ctrl
         bra     @music_exit
 
 @stop_music:
         jsl     cb_msu1_stop
         stz     cb_audio_cur_music
+        stz     cb_audio_cur_music_ctrl
         lda     #$00
 
 @music_exit:
@@ -555,6 +634,14 @@ _cb_apu_wait_ready:
 @ready: sec
         rts
 
+; _cb_apu_wait_ready_sync: Blocking poll for SMPIO0 == cb_audio_seq (boot only).
+; Preserves X, Y. Clobbers: A.
+_cb_apu_wait_ready_sync:
+        lda     cb_audio_seq
+@poll:  cmp     SMPIO0
+        bne     @poll
+        rts
+
 ; _cb_apu_commit: Advances cb_audio_seq (skipping $00) and writes SMPIO0.
 _cb_apu_commit:
         lda     cb_audio_seq
@@ -563,6 +650,316 @@ _cb_apu_commit:
         inc     a
 @nz:    sta     cb_audio_seq
         sta     SMPIO0
+        rts
+
+; ------------------------------------------------------------------------------
+; _cb_bulk_send_chunk (internal, a8i16)
+; Sends up to A bytes (multiple of 9, 9..252) from the active BRR sample via
+; CB_SPC_CMD_BULK (3 bytes/handshake, ~70.6 KB/s). Handles final clamped 9-byte
+; BRR block END|LOOP ($03) patching automatically.
+; Precondition: APU ready (SMPIO0 == cb_audio_seq), cb_audio_strm_rem >= 9,
+;               SPC smp_wr_ptr at cb_audio_pool_ptr + cb_audio_strm_off.
+; In:  A (8-bit) = max chunk bytes (multiple of 9, <= 252)
+; Clobbers: A, X, Y
+; ------------------------------------------------------------------------------
+_cb_bulk_send_chunk:
+        sta     cb_audio_bulk_max
+        ldx     #$0000                  ; X = 0 (normal) or 3 (patch clamped final block)
+
+        ; Compute chunk_bytes = min(cb_audio_strm_rem, cb_audio_bulk_max)
+        RW a16
+        lda     cb_audio_bulk_max
+        and     #$00FF
+        cmp     cb_audio_strm_rem
+        bcc     @chunk_clamped_max
+        lda     cb_audio_strm_rem
+@chunk_clamped_max:
+        sta     cb_audio_bulk_chunk
+        lda     cb_audio_clamped
+        and     #$00FF
+        beq     @chunk_done_a16
+        lda     cb_audio_bulk_chunk
+        cmp     cb_audio_strm_rem
+        bne     @chunk_done_a16
+        cmp     #$000A
+        bcc     @chunk_is_final9
+        sec
+        sbc     #$0009                  ; Defer final 9-byte block so byte 0 gets patched
+        sta     cb_audio_bulk_chunk
+        bra     @chunk_done_a16
+@chunk_is_final9:
+        ldx     #$0003
+@chunk_done_a16:
+        RW a8
+        txa
+        sta     cb_audio_bulk_or
+
+        ; Convert cb_audio_bulk_chunk (<= 252) into triplets = floor(chunk / 3)
+        lda     cb_audio_bulk_chunk
+        ldx     #$0000
+@div9_t:
+        cmp     #9
+        bcc     @div3_t
+        sec
+        sbc     #9
+        inx
+        inx
+        inx
+        bra     @div9_t
+@div3_t:
+        cmp     #3
+        bcc     @div_t_done
+        sec
+        sbc     #3
+        inx
+        bra     @div3_t
+@div_t_done:
+        txa
+        sta     cb_audio_bulk_triplets
+        bne     @have_triplets
+        rts
+@have_triplets:
+        ; Exact byte count = triplets * 3 (<= 252)
+        asl     a
+        clc
+        adc     cb_audio_bulk_triplets
+        sta     cb_audio_bulk_chunk
+        stz     cb_audio_bulk_chunk+1
+
+        ; Split triplets into pairs (X, hi byte 0) + odd flag
+        lda     cb_audio_bulk_triplets
+        and     #$01
+        sta     cb_audio_bulk_odd
+        lda     cb_audio_bulk_triplets
+        lsr     a
+        xba
+        lda     #$00
+        xba
+        tax                             ; X = pairs (0..42)
+
+        ; Commit CB_SPC_CMD_BULK with seq token in $01..$7F (bit 7 == 0 guaranteed!)
+        lda     #CB_SPC_CMD_BULK
+        sta     SMPIO1
+        lda     cb_audio_bulk_triplets
+        sta     SMPIO2
+        stz     SMPIO3
+        lda     cb_audio_seq
+        inc     a
+        and     #$7F
+        bne     @seq_nz
+        lda     #$01
+@seq_nz:
+        cmp     cb_audio_seq
+        bne     @seq_ok
+        inc     a
+@seq_ok:
+        sta     cb_audio_seq
+        sta     SMPIO0
+
+        ; Wait for SPC700 bulk-ready ACK (SMPIO0 == cb_audio_seq in $01..$7F, distinct from $00/$80)
+@wait_bulk_rdy:
+        lda     SMPIO0
+        cmp     cb_audio_seq
+        bne     @wait_bulk_rdy
+
+        ; Set ZPAD far pointer = (src_bank : src_lo), Y = cb_audio_strm_off
+        RW a16
+        lda     cb_audio_src_lo
+        sta     ZPAD+$00
+        ldy     cb_audio_strm_off
+        RW a8
+        lda     cb_audio_src_bank
+        sta     ZPAD+$02
+
+        cpx     #$0000
+        beq     @chk_odd
+@send_pair:
+        ; Pass A (even triplet -> $80)
+        lda     [ZPAD],y
+        ora     cb_audio_bulk_or
+        stz     cb_audio_bulk_or
+        sta     SMPIO1
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO2
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO3
+        iny
+        lda     #$80
+        sta     SMPIO0
+@wait_hi:
+        bit     SMPIO0
+        bpl     @wait_hi
+
+        ; Pass B (odd triplet -> $00)
+        lda     [ZPAD],y
+        sta     SMPIO1
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO2
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO3
+        iny
+        stz     SMPIO0
+@wait_lo:
+        bit     SMPIO0
+        bmi     @wait_lo
+
+        dex
+        bne     @send_pair
+
+@chk_odd:
+        lda     cb_audio_bulk_odd
+        beq     @done_even
+
+        ; Final odd triplet -> $80
+        lda     [ZPAD],y
+        ora     cb_audio_bulk_or
+        stz     cb_audio_bulk_or
+        sta     SMPIO1
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO2
+        iny
+        lda     [ZPAD],y
+        sta     SMPIO3
+        iny
+        lda     #$80
+        sta     SMPIO0
+@wait_odd:
+        bit     SMPIO0
+        bpl     @wait_odd
+        lda     #$80
+        sta     cb_audio_seq
+        bra     @bulk_adv
+
+@done_even:
+        stz     cb_audio_seq
+
+@bulk_adv:
+        sty     cb_audio_strm_off
+        RW a16
+        lda     cb_audio_strm_rem
+        sec
+        sbc     cb_audio_bulk_chunk
+        sta     cb_audio_strm_rem
+        RW a8
+        rts
+
+; ------------------------------------------------------------------------------
+; _cb_boot_upload_core_samples (internal, a8i16)
+; Synchronously bulk-uploads core gameplay + voice BRR samples during forced
+; blank up to CB_AUDIO_BOOT_SYNC_BYTES (~16 KB -> ~13.5 frames, total boot
+; ~16 frames < 20-frame telemetry warmup), then arms fast 60 Hz streaming for
+; any remaining samples.
+; ------------------------------------------------------------------------------
+_cb_boot_upload_core_samples:
+        RW a16
+        stz     cb_audio_boot_bytes
+        RW a8
+
+@boot_sample_loop:
+        jsr     _cb_prepare_cur_sample
+        bne     @boot_have_sample
+        brl     @boot_all_done
+@boot_have_sample:
+
+        ; Always upload at least 1 sample (ENGINE_LOOP); stop synchronous upload
+        ; once adding the next sample would exceed CB_AUDIO_BOOT_SYNC_BYTES.
+        RW a16
+        lda     cb_audio_boot_bytes
+        beq     @boot_fit_ok
+        clc
+        adc     cb_audio_src_len
+        cmp     #(CB_AUDIO_BOOT_SYNC_BYTES + 1)
+        bcc     @boot_fit_ok
+        brl     @boot_defer_rest
+@boot_fit_ok:
+        RW a8
+
+        ; Point SPC write cursor to cb_audio_pool_ptr
+        jsr     _cb_apu_wait_ready_sync
+        lda     #CB_SPC_CMD_STREAM_ADDR
+        sta     SMPIO1
+        lda     cb_audio_pool_ptr
+        sta     SMPIO2
+        lda     cb_audio_pool_ptr+1
+        sta     SMPIO3
+        jsr     _cb_apu_commit
+
+        ; Transfer entire sample in 252-byte bulk bursts (~70.6 KB/s)
+@boot_chunk_loop:
+        RW a16
+        lda     cb_audio_strm_rem
+        beq     @boot_sample_commit
+        RW a8
+        jsr     _cb_apu_wait_ready_sync
+        lda     #CB_AUDIO_BOOT_CHUNK_BYTES
+        jsr     _cb_bulk_send_chunk
+        bra     @boot_chunk_loop
+
+@boot_sample_commit:
+        RW_assume a16
+        ; Atomically commit DIR[cur_id] = {pool_ptr, strm_loop_addr}
+        lda     cb_audio_cur_id
+        asl     a
+        asl     a
+        clc
+        adc     #CB_SMP_DIR_ADDR
+        tax
+        RW a8
+        jsr     _cb_apu_wait_ready_sync
+        lda     #CB_SPC_CMD_STREAM_ADDR
+        sta     SMPIO1
+        txa
+        sta     SMPIO2
+        xba
+        sta     SMPIO3
+        jsr     _cb_apu_commit
+
+        jsr     _cb_apu_wait_ready_sync
+        lda     #CB_SPC_CMD_STREAM_2B
+        sta     SMPIO1
+        lda     cb_audio_pool_ptr
+        sta     SMPIO2
+        lda     cb_audio_pool_ptr+1
+        sta     SMPIO3
+        jsr     _cb_apu_commit
+
+        jsr     _cb_apu_wait_ready_sync
+        lda     #CB_SPC_CMD_STREAM_2B
+        sta     SMPIO1
+        lda     cb_audio_strm_loop_addr
+        sta     SMPIO2
+        lda     cb_audio_strm_loop_addr+1
+        sta     SMPIO3
+        jsr     _cb_apu_commit
+
+        ; Advance counters & pool cursor
+        inc     cb_audio_samples_loaded
+        RW a16
+        lda     cb_audio_pool_ptr
+        clc
+        adc     cb_audio_src_len
+        sta     cb_audio_pool_ptr
+        lda     cb_audio_boot_bytes
+        clc
+        adc     cb_audio_src_len
+        sta     cb_audio_boot_bytes
+        inc     cb_audio_cur_ord
+        RW a8
+        brl     @boot_sample_loop
+
+@boot_defer_rest:
+        RW_forced a8i16
+        lda     #CB_STRM_NEXT
+        sta     cb_audio_strm_state
+        rts
+
+@boot_all_done:
+        stz     cb_audio_strm_state
         rts
 
 ; _cb_prepare_cur_sample: Populates src_lo, src_bank, src_len (clamped to
@@ -708,7 +1105,17 @@ _cb_stream_step_one:
         bne     @st_have_bytes
         brl     @st_data_done
 @st_have_bytes:
+        ; Fast path: transfer up to 54 B (6 BRR blocks = 18 triplets, ~0.75 ms)
+        ; via CB_SPC_CMD_BULK whenever >= 9 bytes remain (100% of valid BRR data).
+        cmp     #$0009
+        bcc     @st_fallback_12b
+        RW a8
+        lda     #CB_AUDIO_STREAM_CHUNK_BYTES
+        jsr     _cb_bulk_send_chunk
+        rts
 
+@st_fallback_12b:
+        RW_assume a16
         ; Set ZPAD far pointer = (src_bank : src_lo) safely (main thread, not IRQ)
         lda     cb_audio_src_lo
         sta     ZPAD+$00

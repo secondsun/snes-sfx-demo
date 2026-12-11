@@ -1,0 +1,107 @@
+; ==============================================================================
+; cb_obj_mode/Test.sgs — SuperFX 3 Unit Test for SCMR = $3D (HT=11 OBJ 4bpp)
+;
+; Plots 6 distinct 4-bit colors across 4 tiles of the 16x16 OAM tile quad:
+;   (0, 0) = $5, (7, 0) = $A, (0, 7) = $3  -> Tile $00 at $70:D800
+;   (8, 0) = $9                            -> Tile $01 at $70:D820
+;   (0, 8) = $C                            -> Tile $10 at $70:DA00 (16-tile / 512 B stride)
+;   (8, 8) = $6                            -> Tile $11 at $70:DA20 (16x16 OAM quad layout)
+;
+; Flushes plot buffer with rpix; rpix + 8 settling NOPs before stop.
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+TEST_CASE_IDX:
+.export TEST_CASE_IDX
+        .res 2                          ; $70:0000
+TEST_RESULT:
+.export TEST_RESULT
+        .res 124                        ; $70:0002..$70:007D
+_test_zp_pad:
+        .res 2                          ; $70:007E..$70:007F
+gsu_stack_ram:
+.export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/control.i"
+.include "../../common/util.i"
+
+.segment "GSUCODE"
+
+test_setup:
+.export test_setup
+        nop
+        nop
+
+test_start:
+.export test_start
+        init_stack
+
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        ; Tile $00 ($70:D800): (0,0)=$5, (7,0)=$A, (0,7)=$3
+        ibt     r0, #$05
+        color
+        ibt     r1, #0
+        ibt     r2, #0
+        plot
+
+        ibt     r0, #$0A
+        color
+        ibt     r1, #7
+        ibt     r2, #0
+        plot
+
+        ibt     r0, #$03
+        color
+        ibt     r1, #0
+        ibt     r2, #7
+        plot
+
+        ; Tile $01 ($70:D820): (8,0)=$9
+        ibt     r0, #$09
+        color
+        ibt     r1, #8
+        ibt     r2, #0
+        plot
+
+        ; Tile $10 ($70:DA00): (0,8)=$C  (verifies 16-tile / 512 B row-major OBJ stride)
+        ibt     r0, #$0C
+        color
+        ibt     r1, #0
+        ibt     r2, #8
+        plot
+
+        ; Tile $11 ($70:DA20): (8,8)=$6  (verifies 16x16 OAM quad tile layout)
+        ibt     r0, #$06
+        color
+        ibt     r1, #8
+        ibt     r2, #8
+        plot
+
+        ; Flush plot cache & allow pipelined SRAM writes to settle
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+
+test_stop:
+.export test_stop
+        stop
+        nop

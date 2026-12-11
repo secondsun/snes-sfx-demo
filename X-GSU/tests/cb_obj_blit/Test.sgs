@@ -1,0 +1,40 @@
+; ==============================================================================
+; Test.sgs — Standalone X-GSU Unit Test for cb_obj_render_vehicles (SCMR = $3D)
+; ==============================================================================
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/structs.i"
+.include "../../common/util.i"
+.include "libSFX.i"
+.include "../../cannonball-sfx/include/cb_abi.i"
+
+.segment "GSUCODE"
+GSU_Code:
+        init_stack
+
+test_setup:
+        nop
+        nop
+
+test_start:
+        call    cb_obj_render_vehicles
+
+        ; Flush SuperFX 8-pixel plot cache & settle SRAM write pipeline
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+
+test_stop:
+        nop
+        bra     test_setup
+        nop
+
+.include "../../cannonball-sfx/src/gsu/cb_obj_blit.i"

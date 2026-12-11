@@ -178,7 +178,7 @@ static bool load_audio_roms(const fs::path& rom_dir) {
 }
 
 // -----------------------------------------------------------------------------
-// Exact Z80 MML Channel-0 Timing Tracer (computes intro & loop ticks at 125 Hz)
+// Exact All-Channel Z80 MML Timing Tracer (computes intro & loop ticks at 125 Hz)
 // -----------------------------------------------------------------------------
 struct TrackTiming {
     bool loops;
@@ -186,18 +186,43 @@ struct TrackTiming {
     uint32_t end_ticks;
 };
 
-static TrackTiming trace_mml_track(uint16_t ptr_adr) {
-    const uint8_t* z80 = roms.z80.rom;
+enum class ChannelStatus {
+    Disabled,
+    Loop,
+    End,
+};
+
+struct ChannelTiming {
+    ChannelStatus status;
+    uint32_t loop_start_ticks;
+    uint32_t end_ticks;
+};
+
+static uint64_t gcd_u64(uint64_t a, uint64_t b) {
+    while (b != 0) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
+static uint64_t lcm_u64(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    return (a / gcd_u64(a, b)) * b;
+}
+
+static ChannelTiming trace_mml_channel(const uint8_t* z80, uint16_t ch_adr) {
     auto r16 = [&](uint16_t a) -> uint16_t {
         return static_cast<uint16_t>(z80[a] | (z80[a + 1] << 8));
     };
 
-    uint16_t hdr = r16(ptr_adr);
-    uint8_t nch = z80[hdr];
-    if (nch == 0) return {false, 0, 125 * 60};
-
-    uint16_t ch_adr = r16(static_cast<uint16_t>(hdr + 1)); // Lead YM1 channel
+    uint8_t flags = z80[ch_adr];
     uint8_t fm_flags = z80[ch_adr + 1];
+    if ((flags & 0x80u) == 0) {
+        return {ChannelStatus::Disabled, 0, 0};
+    }
+
     uint8_t tempo = z80[ch_adr + 2];
     uint16_t pos = r16(static_cast<uint16_t>(ch_adr + 7));
     uint8_t mem_off = z80[ch_adr + 0x0A];
@@ -210,7 +235,9 @@ static TrackTiming trace_mml_track(uint16_t ptr_adr) {
     uint32_t ticks = 0;
     first_seen_tick[pos] = 0;
 
-    for (int step = 0; step < 200000; ++step) {
+    constexpr uint8_t MML_PCM_FINALIZE = 0x19;
+
+    for (int step = 0; step < 500000; ++step) {
         uint8_t b = z80[pos];
         if (b < 0x80 || b >= 0xBF) {
             pos++;
@@ -234,7 +261,10 @@ static TrackTiming trace_mml_track(uint16_t ptr_adr) {
                     tempo = z80[pos++];
                     break;
                 case mml::SAMPLE_LEVEL:
-                    if (fm_flags & 0x80) {
+                    // Hardware check from osound.cpp:676:
+                    // BIT_6 (0x40) == 1 => PCM channel (2 bytes: vol_l, vol_r)
+                    // BIT_6 (0x40) == 0 => YM channel (1 byte: FM_MARKER)
+                    if (!(fm_flags & 0x40)) {
                         fm_marker = z80[pos++];
                     } else {
                         pos += 2;
@@ -249,7 +279,8 @@ static TrackTiming trace_mml_track(uint16_t ptr_adr) {
                 case mml::BOTH_CH:
                     break;
                 case mml::END_FM_TRACK:
-                    return {false, 0, ticks};
+                case MML_PCM_FINALIZE:
+                    return {ChannelStatus::End, 0, ticks};
                 case mml::SET_TL:
                 case mml::KEY_FRACTIONS:
                 case mml::TRANSPOSE:
@@ -272,9 +303,11 @@ static TrackTiming trace_mml_track(uint16_t ptr_adr) {
                     uint16_t target = r16(pos);
                     auto it = first_seen_tick.find(target);
                     if (it != first_seen_tick.end()) {
-                        return {true, it->second, ticks};
+                        return {ChannelStatus::Loop, it->second, ticks};
                     }
-                    return {true, 0, ticks};
+                    // Unconditional GOTO into shared MML stream (e.g. Passing Breeze ch01/ch02 -> ch00)
+                    pos = target;
+                    break;
                 }
                 case mml::LOOP: {
                     uint8_t lid = z80[pos];
@@ -298,14 +331,77 @@ static TrackTiming trace_mml_track(uint16_t ptr_adr) {
                     fm_marker |= 1;
                     break;
                 default:
-                    return {false, 0, ticks > 0 ? ticks : 125 * 60};
+                    return {ChannelStatus::End, 0, ticks};
             }
         }
         if (first_seen_tick.find(pos) == first_seen_tick.end()) {
             first_seen_tick[pos] = ticks;
         }
     }
-    return {false, 0, 125 * 60};
+    return {ChannelStatus::End, 0, ticks};
+}
+
+static TrackTiming trace_mml_track(uint16_t ptr_adr) {
+    const uint8_t* z80 = roms.z80.rom;
+    auto r16 = [&](uint16_t a) -> uint16_t {
+        return static_cast<uint16_t>(z80[a] | (z80[a + 1] << 8));
+    };
+
+    uint16_t hdr = r16(ptr_adr);
+    uint8_t nch = z80[hdr];
+    if (nch == 0) return {false, 0, 125 * 60};
+
+    uint32_t max_end_ticks = 0;
+    uint32_t max_loop_start_ticks = 0;
+    uint64_t composite_loop_ticks = 1;
+    bool has_loop = false;
+    bool any_end = false;
+
+    for (uint8_t c = 0; c < nch; ++c) {
+        uint16_t ch_adr = r16(static_cast<uint16_t>(hdr + 1 + c * 2));
+        ChannelTiming res = trace_mml_channel(z80, ch_adr);
+        if (res.status == ChannelStatus::Disabled) {
+            continue;
+        }
+        if (res.end_ticks > max_end_ticks) {
+            max_end_ticks = res.end_ticks;
+        }
+        if (res.status == ChannelStatus::End) {
+            any_end = true;
+        } else if (res.status == ChannelStatus::Loop) {
+            has_loop = true;
+            if (res.loop_start_ticks > max_loop_start_ticks) {
+                max_loop_start_ticks = res.loop_start_ticks;
+            }
+            if (res.end_ticks > res.loop_start_ticks) {
+                uint64_t ll = static_cast<uint64_t>(res.end_ticks - res.loop_start_ticks);
+                composite_loop_ticks = lcm_u64(composite_loop_ticks, ll);
+            }
+        }
+    }
+
+    if (has_loop && !any_end) {
+        // All active channels loop: align loop point at max(loop_start) and render
+        // full composite LCM loop so every FM & PCM drum channel wraps in exact phase.
+        uint64_t aligned_end = static_cast<uint64_t>(max_loop_start_ticks) + composite_loop_ticks;
+        if (aligned_end < max_end_ticks) {
+            aligned_end = max_end_ticks;
+        }
+        return {true, max_loop_start_ticks, static_cast<uint32_t>(aligned_end)};
+    }
+
+    if (has_loop && any_end) {
+        // Mixed END + LOOP channels (e.g. Splash Wave): render through full all-channel
+        // end and wrap over the composite LCM loop length of the looping channels.
+        uint32_t loop_start = 0;
+        if (composite_loop_ticks > 1 && max_end_ticks > composite_loop_ticks) {
+            loop_start = static_cast<uint32_t>(max_end_ticks - composite_loop_ticks);
+        }
+        return {true, loop_start, max_end_ticks};
+    }
+
+    // Pure one-shot track (e.g. Last Wave): all channels end naturally.
+    return {false, 0, max_end_ticks > 0 ? max_end_ticks : 125 * 60};
 }
 
 // -----------------------------------------------------------------------------
@@ -348,8 +444,9 @@ static bool synthesize_track(
     uint8_t pcm_ram[0x100];
     std::memset(pcm_ram, 0, sizeof(pcm_ram));
 
+    // Authentic MAME segaorun.cpp FM:PCM balance = 0.30 : 0.70
     SegaPCM pcm(SOUND_CLOCK, &roms.pcm, pcm_ram, SegaPCM::BANK_512);
-    YM2151 ym(0.5f, SOUND_CLOCK);
+    YM2151 ym(0.30f, SOUND_CLOCK);
     pcm.init(SAMPLE_RATE, FPS);
     ym.init(SAMPLE_RATE, FPS);
 
@@ -402,7 +499,8 @@ static bool synthesize_track(
         const int16_t* ym_buf = ym.get_buffer();
         const uint32_t n_vals = static_cast<uint32_t>(FRAME_SAMPLES * 2);
         for (uint32_t i = 0; i < n_vals; ++i) {
-            int32_t mixed = static_cast<int32_t>(pcm_buf[i]) + static_cast<int32_t>(ym_buf[i]);
+            int32_t pcm_scaled = (static_cast<int32_t>(pcm_buf[i]) * 7) / 10;
+            int32_t mixed = pcm_scaled + static_cast<int32_t>(ym_buf[i]);
             if (mixed > 32767) mixed = 32767;
             if (mixed < -32768) mixed = -32768;
             int32_t a = mixed < 0 ? -mixed : mixed;

@@ -1,0 +1,17 @@
+{
+  "name": "stage1_split_right",
+  "frames": 1000,
+  "warp": {
+    "enabled": true,
+    "stage_id": 0,
+    "road_pos": 1940,
+    "game_state": "GS_INGAME",
+    "car_speed": 240,
+    "gear": true
+  },
+  "inputs": [
+    {"start": 0, "end": 999, "buttons": ["ACCEL"]},
+    {"start": 80, "end": 300, "buttons": ["ACCEL", "RIGHT"]}
+  ],
+  "png_frames": [60, 220, 450, 950]
+}

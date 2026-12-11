@@ -156,41 +156,41 @@ local function audit_screen_edges()
     local top_non_black = 0
     local bot_non_black = 0
     local win2_red_leak = 0
-    local line16_non_black = 0
-    local line207_non_black = 0
+    local line24_non_black = 0
+    local line199_non_black = 0
 
-    for y = y_off, math.min(y_off + 15, h - 1) do
+    for y = y_off, math.min(y_off + 23, h - 1) do
         local row = y * w
         for x = 0, w - 1 do
             local px = buf[row + x + 1] or 0
             if (px & 0x00FFFFFF) ~= 0 then top_non_black = top_non_black + 1 end
         end
     end
-    for y = y_off + 208, h - 1 do
+    for y = y_off + 200, h - 1 do
         local row = y * w
         for x = 0, w - 1 do
             local px = buf[row + x + 1] or 0
             if (px & 0x00FFFFFF) ~= 0 then bot_non_black = bot_non_black + 1 end
         end
     end
-    if h > y_off + 16 then
-        local row16 = (y_off + 16) * w
+    if h > y_off + 24 then
+        local row24 = (y_off + 24) * w
         for x = 0, w - 1 do
-            if ((buf[row16 + x + 1] or 0) & 0x00FFFFFF) ~= 0 then
-                line16_non_black = line16_non_black + 1
+            if ((buf[row24 + x + 1] or 0) & 0x00FFFFFF) ~= 0 then
+                line24_non_black = line24_non_black + 1
             end
         end
     end
-    if h > y_off + 207 then
-        local row207 = (y_off + 207) * w
+    if h > y_off + 199 then
+        local row199 = (y_off + 199) * w
         for x = 0, w - 1 do
-            if ((buf[row207 + x + 1] or 0) & 0x00FFFFFF) ~= 0 then
-                line207_non_black = line207_non_black + 1
+            if ((buf[row199 + x + 1] or 0) & 0x00FFFFFF) ~= 0 then
+                line199_non_black = line199_non_black + 1
             end
         end
     end
     if w >= 256 then
-        for y = y_off + 16, math.min(y_off + 207, h - 1) do
+        for y = y_off + 24, math.min(y_off + 199, h - 1) do
             local row = y * w
             for x = 254, 255 do
                 local px = buf[row + x + 1] or 0
@@ -207,8 +207,8 @@ local function audit_screen_edges()
         w = w, h = h,
         top_blank = top_non_black,
         bot_blank = bot_non_black,
-        line16 = line16_non_black,
-        line207 = line207_non_black,
+        line24 = line24_non_black,
+        line199 = line199_non_black,
         win2_red_leak = win2_red_leak,
     }
 end
@@ -223,7 +223,7 @@ emu.addEventCallback(function()
         local dma_end = read_u16("cb_dma_end_scanline")
         if dma_end and dma_end > 0 and dma_end < 200 then
             if dma_end > max_post_wrap_v then max_post_wrap_v = dma_end end
-            if dma_end >= 16 then late_frames = late_frames + 1 end
+            if dma_end >= 24 then late_frames = late_frames + 1 end
         end
 
         local pose = read_u8("cb_ferrari_vram_pose")
@@ -268,10 +268,10 @@ emu.addEventCallback(function()
         ))
         if edge_report and not edge_report.error then
             print(string.format(
-                "[telemetry] edges@f%d (%dx%d): top_blank=%d bot_blank=%d line16=%d line207=%d win2_red_leak=%d",
+                "[telemetry] edges@f%d (%dx%d): top_blank=%d bot_blank=%d line24=%d line199=%d win2_red_leak=%d",
                 PNG_FRAME, edge_report.w, edge_report.h,
                 edge_report.top_blank, edge_report.bot_blank,
-                edge_report.line16, edge_report.line207, edge_report.win2_red_leak
+                edge_report.line24, edge_report.line199, edge_report.win2_red_leak
             ))
         end
 

@@ -12,26 +12,26 @@
 ; 1. Display, 2x1 HDMA Mosaic & V-IRQ Timing Constants
 ; ==============================================================================
 CB_SCREEN_W             = 256           ; Active display width (px)
-CB_SCREEN_H             = 192           ; Active display height (scanlines 17..208)
+CB_SCREEN_H             = 176           ; Active display height (scanlines 25..200; 10:7 match to 320x224)
 CB_LOGICAL_W            = 128           ; BG1 2x1 mosaic logical width (px)
-CB_LOGICAL_H            = 192           ; BG1 2x1 mosaic logical height (px)
+CB_LOGICAL_H            = 176           ; BG1 2x1 mosaic logical height (px)
 CB_GSU_SURFACE_W        = 256           ; Interleaved GSU plot width (even=row 2N, odd=row 2N+1)
-CB_GSU_SURFACE_H        = 96            ; Interleaved GSU plot height (12 tiles/col)
+CB_GSU_SURFACE_H        = 88            ; Interleaved GSU plot height (11 tiles/col)
 CB_GSU_HEIGHT_MODE      = 128           ; FX3 SCMR height mode (16 tiles/col = 512 B stride)
 
 CB_NUM_COLS             = 32            ; All 32 columns (0..31) eligible in dirty_col_mask
-CB_TILES_PER_COL        = 12            ; 96 px / 8 px per tile
+CB_TILES_PER_COL        = 11            ; 88 px / 8 px per tile
 CB_COL_GSU_STRIDE       = $0200         ; 512 bytes/col in Bank $70 FB (16 tiles * 32 B)
-CB_COL_DMA_BYTES        = $0180         ; 384 bytes/col DMA to VRAM (12 tiles * 32 B)
-CB_COL_VRAM_WORDS       = $00C0         ; 192 words/col in VRAM
+CB_COL_DMA_BYTES        = $0160         ; 352 bytes/col DMA to VRAM (11 tiles * 32 B)
+CB_COL_VRAM_WORDS       = $00B0         ; 176 words/col in VRAM
 
-CB_ACTIVE_START_V       = 17            ; First visible scanline
-CB_ACTIVE_END_V         = 208           ; Last visible scanline (192 active lines)
-CB_VIRQ_BLANK_V         = 209           ; Bottom V-IRQ: HDMAEN=0, INIDISP=$80, start DMA
-CB_VIRQ_DISPLAY_V       = 16            ; Top V-IRQ: restore INIDISP before line 17
+CB_ACTIVE_START_V       = 25            ; First visible scanline (24 top blank lines)
+CB_ACTIVE_END_V         = 200           ; Last visible scanline (176 active lines)
+CB_VIRQ_BLANK_V         = 201           ; Bottom V-IRQ: HDMAEN=0, INIDISP=$80, start DMA (86 blank lines!)
+CB_VIRQ_DISPLAY_V       = 24            ; Top V-IRQ: restore INIDISP before line 25
 
-CB_DMA_COL_CAP_STEADY   = 24            ; Steady-state single-VBlank dirty-col cap (9.2 KB)
-CB_DMA_COL_CAP_FERRARI  = 20            ; Cap on frames streaming Ferrari OAM CHR (~1.5 KB)
+CB_DMA_COL_CAP_STEADY   = 32            ; Single-VBlank zero-split capacity (31 cols = 10.9 KB)
+CB_DMA_COL_CAP_FERRARI  = 32            ; 86 blank lines (~13.8 KB) fits BG1 + OBJ arena + OAM + CGRAM
 
 ; ==============================================================================
 ; 2. Hardware-Aligned 64 KB SNES VRAM Layout (Byte Addresses)
@@ -47,6 +47,13 @@ CB_VRAM_BG2_TILES       = $8000         ; 12 KB ($8000..$AFFF): BG2 4bpp tiles (
 CB_VRAM_BG1_MAP         = $B000         ;  2 KB ($B000..$B7FF): BG1 32x32 static col-major map
 CB_VRAM_SCRATCH         = $B800         ;  2 KB ($B800..$BFFF): Reserved VRAM scratch
 CB_VRAM_OBJ_BASE        = $C000         ;  8 KB ($C000..$DFFF): OBJ Name Table 0 (8x8 / 16x16)
+CB_VRAM_OBJ_SMOKE       = $C800         ;  1 KB ($C800..$CBFF): 32 tiles ($40..$5F) smoke/spray/lights
+CB_VRAM_OBJ_ARENA0      = $CC00         ;  2.5 KB ($CC00..$D5FF): 80 tiles ($60..$AF) Traffic OBJ Arena A
+CB_VRAM_OBJ_ARENA1      = $D600         ;  2.5 KB ($D600..$DFFF): 80 tiles ($B0..$FF) Traffic OBJ Arena B
+CB_OBJ_ARENA_TILES      = 80            ; 5 x 16-tile rows (128x40 px) per double-buffered traffic arena
+CB_OBJ_ARENA_BYTES      = $0A00         ; 2,560 bytes max per traffic OBJ arena
+CB_OBJ_ROW_BYTES        = $0200         ; 512 bytes per 16-tile OBJ row
+CB_MAX_OBJ_VEHICLES     = 8             ; Up to 8 SuperFX-scaled traffic vehicles per frame
 CB_VRAM_BG2_MAP         = $E000         ;  8 KB ($E000..$FFFF): BG2 64x64 Tilemap (sky + Road 0)
 
 ; Precomputed PPU register constants
@@ -77,7 +84,11 @@ CB_CGRAM_BG3_ROAD1_DK   = 20            ; CGRAM 20..23: BG3 Pal 5 (Road 1 dark s
 CB_CGRAM_BG3_HUD        = 24            ; CGRAM 24..27: BG3 Pal 6 (top HUD)
 CB_CGRAM_BG3_ALERT      = 28            ; CGRAM 28..31: BG3 Pal 7 ("MSU-1 REQUIRED" alert)
 CB_CGRAM_BG2_BASE       = 32            ; CGRAM 32..127: BG2 Pal 2..7 (skybox + Road 0)
-CB_CGRAM_OBJ_BASE       = 128           ; CGRAM 128..255: OBJ Pal 0..7 (Ferrari, smoke, HUD)
+CB_CGRAM_OBJ_BASE       = 128           ; CGRAM 128..255: OBJ Pal 0..7 (Ferrari, passengers, smoke, vehicles)
+CB_OAM_PAL_FERRARI      = 0             ; CGRAM 128..143: Ferrari body (2 brake RGBs toggled in-place)
+CB_OAM_PAL_PASSENGERS   = 1             ; CGRAM 144..159: Male driver + blonde passenger (0xA6EC)
+CB_OAM_PAL_SMOKE        = 2             ; CGRAM 160..175: Tire smoke / water spray / start lights
+CB_OAM_PAL_VEH_BASE     = 3             ; CGRAM 176..255: OBJ Pal 3..7 (5 dynamic unquantized traffic pals)
 
 CB_BG3_PAL_ROAD1_LT     = 4
 CB_BG3_PAL_ROAD1_DK     = 5
@@ -101,7 +112,10 @@ CB_GSU_PBR              = $03           ; GSUCODE ROM bank ($03:8000)
 CB_GSU_ROMBR_LUT        = $04           ; GSUDATA ROM bank ($04:8000)
 CB_GSU_SCBR_FB0         = $08           ; $70:2000 ($08 * $0400)
 CB_GSU_SCBR_FB1         = $18           ; $70:6000 ($18 * $0400)
+CB_GSU_SCBR_OBJ0        = $36           ; $70:D800 ($36 * $0400): Pass 2 OBJ Traffic Arena 0 (80 tiles)
+CB_GSU_SCBR_OBJ1        = $39           ; $70:E400 ($39 * $0400): Pass 2 OBJ Traffic Arena 1 (80 tiles)
 CB_GSU_SCMR_RUN         = $19           ; RON=1, RAN=1, HT=128 (00), MD=4bpp (01)
+CB_GSU_SCMR_OBJ         = $3D           ; RON=1, RAN=1, HT=OBJ (11), MD=4bpp (01) — 16-tile row stride
 CB_GSU_SCMR_CPU         = $00           ; RON=0, RAN=0 — clear before CPU read/DMA (Mesen CE)
 CB_GSU_CFGR             = $A0           ; Mask GSU IRQ ($80) + Fast Multiply ($20)
 CB_GSU_CLSR             = $01           ; 21.47 MHz high-speed clock
@@ -126,7 +140,15 @@ CB_SRAM_FB1_OFF         = $6000         ; $70:6000..$70:9FFF (16 KB, 32 cols x 5
 
 CB_SRAM_OT_HEAD_OFF     = $A000         ; $70:A000..$70:A1FF (256 Z-bucket head ptrs, 512 B)
 CB_SRAM_QUEUE_OFF       = $A200         ; $70:A200..$70:B1FF (128 x 32 B sprite render queue)
-CB_SRAM_ROAD_SCR_OFF    = $C000         ; $70:C000..$70:FFFF (16 KB GSU road scratch)
+CB_SRAM_COLL_LIST_OFF   = $B280         ; $70:B280..$70:B28F (+0=cnt 0..4, +2..+8=slot offsets)
+CB_SRAM_CREST_FB_OFF    = $B290         ; $70:B290..$70:B295 (+0=crest_top, +2=crest_row, +4=valid)
+CB_SRAM_RAW_SCENERY_OFF = $B400         ; $70:B400..$70:B8FF (80 x 16 B CbWorldSprite raw queue)
+CB_SRAM_ROAD_SCR_OFF    = $C000         ; $70:C000..$70:D7FF (6 KB GSU road scratch)
+CB_SRAM_OBJ_FB0_OFF     = $D800         ; $70:D800..$70:E1FF (2.5 KB Pass 2 OBJ Traffic Arena 0)
+CB_SRAM_OBJ_FB1_OFF     = $E400         ; $70:E400..$70:EDFF (2.5 KB Pass 2 OBJ Traffic Arena 1)
+CB_SRAM_OBJ_QUEUE_OFF   = $F000         ; $70:F000..$70:F0FF (8 x 32 B CbObjVehicleCmd queue)
+CB_SRAM_RAW_TRAFFIC_OFF = $F100         ; $70:F100..$70:F17F (8 x 16 B CbRawTraffic input -> FX3)
+CB_SRAM_OBJ_OAM_OUT_OFF = $F200         ; $70:F200..$70:F27F (8 x 16 B CbObjOamOut sorted output <- FX3)
 
 ; 24-bit CPU long addresses
 CB_DESC_LONG            = $700000 + CB_SRAM_DESC_OFF
@@ -137,7 +159,19 @@ CB_FB0_LONG             = $700000 + CB_SRAM_FB0_OFF
 CB_FB1_LONG             = $700000 + CB_SRAM_FB1_OFF
 CB_OT_HEAD_LONG         = $700000 + CB_SRAM_OT_HEAD_OFF
 CB_QUEUE_LONG           = $700000 + CB_SRAM_QUEUE_OFF
+CB_COLL_LIST_LONG       = $700000 + CB_SRAM_COLL_LIST_OFF
+CB_CREST_FB_LONG        = $700000 + CB_SRAM_CREST_FB_OFF
+CB_RAW_SCENERY_LONG     = $700000 + CB_SRAM_RAW_SCENERY_OFF
+CB_OBJ_FB0_LONG         = $700000 + CB_SRAM_OBJ_FB0_OFF
+CB_OBJ_FB1_LONG         = $700000 + CB_SRAM_OBJ_FB1_OFF
+CB_OBJ_QUEUE_LONG       = $700000 + CB_SRAM_OBJ_QUEUE_OFF
+CB_RAW_TRAFFIC_LONG     = $700000 + CB_SRAM_RAW_TRAFFIC_OFF
+CB_OBJ_OAM_OUT_LONG     = $700000 + CB_SRAM_OBJ_OAM_OUT_OFF
 CB_HISCORE_LONG         = $71FF80       ; $71:FF80..$71:FFFF (128 B persistent SRAM)
+
+; Extra CannonballSceneDesc::road_reserved (+$5C..+$5F) offsets
+CB_DESC_RAW_TRAFFIC_CNT = $005C         ; +$5C: uint16 active CbRawTraffic count at $70:F100 (0..8)
+CB_DESC_SPLIT_STATE     = $005E         ; +$5E: uint16 rd_split_state / road extra flags
 
 ; Output Buffer Internal Offsets (within CB_SRAM_OUT0_OFF / CB_SRAM_OUT1_OFF)
 ; Each 192-line HDMA table uses: 16-line blank skip + 96 continuous + 96 continuous + $00 end
@@ -165,8 +199,9 @@ CB_OUT_HORIZON_Y_OFF    = $0AEA         ; uint16 effective horizon Y (0..191)
 ; ==============================================================================
 CB_CMD_NOP              = $0000
 CB_CMD_TEST_GRID        = $0001         ; Phase 0 diagnostic 2x1 mosaic pattern
-CB_CMD_RENDER_FRAME     = $0002         ; Full road projection + OT sort + mask + blit
+CB_CMD_RENDER_FRAME     = $0002         ; Pass 1: road projection + BG1 scenery OT + punch mask
 CB_CMD_CLEAR_FB         = $0003         ; Clear active back-buffer only
+CB_CMD_RENDER_OBJ       = $0004         ; Pass 2: SCMR=$3D native 1x1 OBJ traffic vehicle blitter
 
 CB_FLAG_DRAW_ROAD       = $0001
 CB_FLAG_DRAW_SPRITES    = $0002
@@ -186,11 +221,17 @@ CB_ROAD_R1_SPLIT        = 8
 
 ; Sprite Render Queue limits & flags
 CB_MAX_SPRITES          = 128           ; >= OSprites::JUMP_ENTRIES_TOTAL (122)
+CB_MAX_RAW_SCENERY      = 80            ; Max world-space scenery entries at $70:B400
 CB_OT_BUCKETS           = 256           ; 256-bucket Z-radix Ordering Table
 
 CB_SPR_FLAG_HFLIP       = $0001
 CB_SPR_FLAG_SHADOW      = $0002
 CB_SPR_FLAG_CLIP_HILL   = $0004
+CB_SPR_FLAG_ZOOM2       = $0008         ; Half-scale zoom in CbWorldSprite (stripped before blit)
+CB_SPR_FLAG_FAST_2Y     = $0008         ; Distant CbSpriteCmd (zb > 175): 1-row/pair fast blit
+CB_SPR_FLAG_NO_WIDE     = $0010         ; Do not apply road_width>>1 X offset (arches/towers)
+CB_SPR_FLAG_PRECLIPPED  = $0010         ; Unclipped CbSpriteCmd from FX3 proj (fast blit path)
+CB_SPR_FLAG_COLLIDABLE  = $0020         ; Roadside bump collision enabled (checked by CPU)
 CB_SPR_FLAG_ENABLED     = $0080
 
 ; ROM Bank Constants (4 MB Mode $30 Map.cfg)
@@ -237,7 +278,10 @@ CB_HISCORE_MAGIC_HI     = $524F         ; "OR"
         ferrari_mask_x  .word           ; +12: Mask X in logical coords (0..127)
         ferrari_mask_y  .word           ; +14: Mask Y in screen scanlines (0..191)
         ferrari_mask_fl .word           ; +16: Bit 0=HFLIP, Bit 1=enable mask punch
-        hdr_reserved    .res 8          ; +18..+1F
+        obj_veh_count   .word           ; +18: Active entries in CbObjVehicleCmd queue (0..8)
+        obj_tile_rows   .word           ; +1A: Allocated 16-tile rows in OBJ arena (0..5)
+        raw_scenery_cnt .word           ; +1C: Active CbWorldSprite scan count at $70:B400 (0..80)
+        scenery_z_speed .word           ; +1E: Scenery Z-advance speed (0=hold, >0=FX3 advances z_val)
 
         ; ORoad Projection Inputs (+20..+5F, 64 bytes)
         road_pos_lo     .word           ; +20: road_pos low 16 bits
@@ -280,8 +324,68 @@ CB_HISCORE_MAGIC_HI     = $524F         ; "OR"
         u_step          .word           ; +14: Q8.8 horizontal texel step (src_w / dst_w)
         v_step          .word           ; +16: Q8.8 vertical texel step (src_h / dst_h)
         flags           .word           ; +18: CB_SPR_FLAG_*
-        clip_bottom     .word           ; +1A: Optional pre-clip bottom Y (default 192)
+        clip_bottom     .word           ; +1A: Optional pre-clip bottom Y (default 176)
         reserved        .res 4          ; +1C..+1F: Pad to 32 bytes
+.endstruct
+
+; Raw World-Space Scenery Sprite at $70:B400 (16 bytes per entry, max 80 entries)
+; Written by 65816 cb_olevelobjs_tick; projected to CbSpriteCmd ($70:A200) by FX3
+; cb_sprite_project_world immediately after cb_road_render_frame (zero 1-frame lag!).
+.struct CbWorldSprite
+        desc_id         .word           ; +00: Index into Bank $6F cb_sprite_desc_table
+        xw              .word           ; +02: Signed base world X offset
+        yw              .word           ; +04: Unsigned upward elevation in source pixels (0..255)
+        z_half          .word           ; +06: Perspective depth z_half (0=free/inactive, 1..255=active)
+        flags           .word           ; +08: CB_SPR_FLAG_HFLIP/SHADOW/CLIP_HILL/ZOOM2/NO_WIDE/COLLIDABLE
+        draw_props      .word           ; +0A: 9-mode anchor nibble (0..15, default 8=bot-center)
+        z_val           .word           ; +0C: Q8.8 fixed-point z_half (advanced in-place by FX3)
+        bumped          .word           ; +0E: 1 if already bumped Ferrari on this pass
+.endstruct
+
+; Pass 2 SuperFX OBJ Vehicle Command at $70:F000 (32 bytes per entry, max 8 entries)
+.struct CbObjVehicleCmd
+        arena_x         .word           ; +00: Dest X in 128x40 OBJ arena (multiple of 8, 0..120)
+        arena_y         .word           ; +02: Dest Y in 128x40 OBJ arena (multiple of 8, 0..32)
+        dst_w           .word           ; +04: Scaled native width (1..64 px)
+        dst_h           .word           ; +06: Scaled height (1..40 px, pre-clipped to clip_y)
+        src_bank        .word           ; +08: Raw unquantized 4bpp traffic ROM bank ($48..$6E)
+        src_addr        .word           ; +0A: 16-bit ROM offset within src_bank
+        src_w           .word           ; +0C: Source texel width
+        src_h           .word           ; +0E: Source texel height
+        u_step          .word           ; +10: Q8.8 horizontal texel step
+        v_step          .word           ; +12: Q8.8 vertical texel step
+        flags           .word           ; +14: CB_SPR_FLAG_HFLIP / CB_SPR_FLAG_ENABLED
+        z_bucket        .word           ; +16: Z bucket for Pass 1 conditional BG1 silhouette punch
+        screen_lx       .word           ; +18: Signed BG1 logical X (0..127) for Pass 1 punch
+        screen_y        .word           ; +1A: Signed screen Y (0..175) for Pass 1 punch
+        punch_lw        .word           ; +1C: Logical width (dst_w >> 1) for Pass 1 punch
+        reserved        .word           ; +1E: Pad to 32 bytes
+.endstruct
+
+; Raw Traffic Vehicle Input at $70:F100 (16 bytes per entry, max 8 entries)
+; Written by 65816 cb_otraffic_tick; projected/sorted/packed by FX3 cb_obj_project_traffic
+.struct CbRawTraffic
+        desc_id         .word           ; +00: Raw traffic descriptor ID (150..197)
+        xw              .word           ; +02: Signed world X offset
+        z_half          .word           ; +04: Perspective depth z_half (1..255; 0=inactive)
+        flags           .word           ; +06: CB_SPR_FLAG_HFLIP | CB_SPR_FLAG_ENABLED
+        pal_idx         .word           ; +08: Index into cb_obj_vehicle_pals (0..20)
+        veh_type        .word           ; +0A: Vehicle class (0..5)
+        road_side       .word           ; +0C: 0=Road0/highway, 1=Road1 RHS split anchor
+        reserved        .word           ; +0E: Pad to 16 bytes
+.endstruct
+
+; Sorted Projected Traffic OAM Metadata at $70:F200 (16 bytes per entry, max 8 entries)
+; Written by FX3 cb_obj_project_traffic in ascending z_bucket (nearest-first) order
+.struct CbObjOamOut
+        sx              .word           ; +00: Signed native screen X
+        sy              .word           ; +02: Signed screen Y (0..175)
+        w               .word           ; +04: Scaled native width (8..64)
+        h               .word           ; +06: Hill-clipped visible height (1..40)
+        z_bucket        .word           ; +08: 255 - z_half (0=nearest..255=farthest)
+        tile_off        .word           ; +0A: (ty << 4) | tx in 16x5 OBJ arena (0..79)
+        pal_idx         .word           ; +0C: Passthrough cb_obj_vehicle_pals index
+        veh_type        .word           ; +0E: Passthrough vehicle class (0..5)
 .endstruct
 
 ; ROM Sprite Descriptor Directory Entry in Bank $6F (16 bytes)

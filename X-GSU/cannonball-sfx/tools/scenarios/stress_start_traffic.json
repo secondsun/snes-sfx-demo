@@ -1,0 +1,19 @@
+{
+  "name": "stress_start_traffic",
+  "frames": 480,
+  "warp": {
+    "enabled": false,
+    "stage_id": 0,
+    "road_pos": 0,
+    "game_state": "GS_INGAME"
+  },
+  "inputs": [
+    {"start": 0, "end": 10, "buttons": ["COIN"]},
+    {"start": 15, "end": 25, "buttons": ["START"]},
+    {"start": 30, "end": 40, "buttons": ["START"]},
+    {"start": 280, "end": 479, "buttons": ["ACCEL"]},
+    {"start": 340, "end": 370, "buttons": ["ACCEL", "RIGHT"]},
+    {"start": 400, "end": 430, "buttons": ["ACCEL", "LEFT"]}
+  ],
+  "png_frames": [60, 200, 340, 479]
+}

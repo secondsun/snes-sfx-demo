@@ -32,7 +32,7 @@
 
 .import __VBLANK_LOAD__, __VBLANK_RUN__, __VBLANK_SIZE__
 .import __MAIN_LOOP_LOAD__, __MAIN_LOOP_RUN__, __MAIN_LOOP_SIZE__
-.import cb_gsu_entry
+.import cb_gsu_entry, cb_oam_build_traffic_wram
 
 ; ==============================================================================
 ; Locked Bank $70 / $71 SRAM Segment Reservations (Linker Enforces Non-Overlap)
@@ -83,7 +83,26 @@ cb_hiscore_sram:
 cb_lmult_result:        .res 2          ; Echo of GSU cb_lmult diagnostic ($0780)
 cb_msu_status_snap:     .res 1          ; Snapshot of MSU_STATUS after Track 1 start
 cb_main_back_buf:       .res 1          ; Active target back buffer (0 or 1)
+cb_gsu_parallel_oam:    .res 1          ; Non-zero -> overlap WRAM traffic OAM while GSU runs!
 .export cb_lmult_result, cb_msu_status_snap, cb_main_back_buf
+
+; ==============================================================================
+; LORAM Optional Boot Warp Mailbox (Zero-Cost When cb_warp_magic != $CB57)
+; ==============================================================================
+CB_WARP_MAGIC           = $CB57
+.export CB_WARP_MAGIC
+
+.segment "LORAM"
+cb_warp_magic:          .res 2          ; $CB57 activates one-shot boot warp
+cb_warp_stage:          .res 2          ; Target stage_id (0..14)
+cb_warp_road_pos:       .res 2          ; Target road segment (cb_eng_road_seg)
+cb_warp_game_state:     .res 2          ; Target CB_GS_* state (0..6)
+cb_warp_car_x:          .res 2          ; Target signed cb_car_x
+cb_warp_car_speed:      .res 2          ; Target cb_ferrari_speed (0..293)
+cb_warp_car_gear:       .res 1          ; Target cb_ferrari_gear (0=LOW, 1=HIGH)
+cb_warp_reserved:       .res 3
+.export cb_warp_magic, cb_warp_stage, cb_warp_road_pos, cb_warp_game_state
+.export cb_warp_car_x, cb_warp_car_speed, cb_warp_car_gear
 
 ; ==============================================================================
 ; MAIN_LOOP Segment (Copied to HIRAM $7E:2000 at Boot — 100% GSU RON=1 Safe!)
@@ -101,7 +120,27 @@ cb_main_loop:
 
 @do_frame:
         stz     z:cb_vblank_ready
+        ; Locked 30.00 FPS 2-VBlank Cadence (exact 1.0x arcade 60 Hz logic & audio!):
+        ;   - cb_dma_state == 0 (Even Frame): Tick #2 + GSU Pass 1 + Pass 2 + Submit Half 1
+        ;   - cb_dma_state == 2 (Odd  Frame): OAM latch + HDMA mirror + HUD + Tick #1 (for VBlank 2 Flip!)
+        ;   - cb_dma_state == 1 (Rare): Half 1 still awaiting VBlank 1 -> pump 60 Hz audio only
+        lda     z:cb_dma_state
+        beq     @do_even_render
+        cmp     #$02
+        beq     @do_odd_frame
+        jsl     cb_hook_audio_tick_60hz
+        bra     cb_main_loop
+
+@do_even_render:
         jsl     cb_main_frame_60hz
+        stz     z:cb_vblank_ready               ; Prevent any overrun from re-triggering mid-screen
+        jsl     cb_hook_audio_tick_60hz         ; 60 Hz Audio Tick #1
+        bra     cb_main_loop
+
+@do_odd_frame:
+        jsl     cb_main_frame_odd_60hz
+        stz     z:cb_vblank_ready
+        jsl     cb_hook_audio_tick_60hz         ; 60 Hz Audio Tick #2
         bra     cb_main_loop
 
 ; ------------------------------------------------------------------------------
@@ -138,10 +177,76 @@ cb_launch_gsu_frame:
         lda     #.loword(cb_gsu_entry)
         sta     GSU_R15                         ; Writing R15 high byte starts GSU!
         RW a8
+
 @wait_gsu_done:
+        lda     #CB_GSU_SCMR_RUN                ; Re-assert RON/RAN if V-IRQ cleared SCMR
+        sta     GSU_SCMR
         lda     GSU_SFR                         ; Polled strictly from WRAM ($7E)!
         and     #$20                            ; G flag (GSU running)?
         bne     @wait_gsu_done
+
+        ; MANDATORY FX3 / Mesen CE bus rule: clear GSU_SCMR = $00 before ROM/$70 access!
+        lda     #CB_GSU_SCMR_CPU
+        sta     GSU_SCMR
+
+        RW_pull
+        rtl
+
+; ------------------------------------------------------------------------------
+; cb_launch_gsu_obj_pass (WRAM-resident in MAIN_LOOP $7E:2xxx — safe while RON=1!)
+; Executes Pass 2 SuperFX OBJ vehicle plotter (CB_CMD_RENDER_OBJ, SCMR = $3D)
+; into Bank $70 OBJ Arena 0 ($70:D800, SCBR=$36) or Arena 1 ($70:E400, SCBR=$39),
+; polls GSU_SFR & $20 from WRAM until idle, and IMMEDIATELY clears GSU_SCMR = $00!
+; In:       A (8-bit) = back_buf (0 or 1), DB = $80
+; Preconditions: GSU_SCMR = $00, CbObjVehicleCmd queue at $70:F000 populated.
+; Clobbers: A
+; ------------------------------------------------------------------------------
+cb_launch_gsu_obj_pass:
+        RW_push set:a8i16
+        pha
+        RW a16
+        lda     #CB_CMD_RENDER_OBJ
+        sta     f:CB_DESC_LONG + CannonballSceneDesc::cmd
+        RW a8
+        pla
+        and     #$01
+        bne     @scbr_obj1
+        lda     #CB_GSU_SCBR_OBJ0               ; $36 ($70:D800)
+        bra     @set_obj_regs
+@scbr_obj1:
+        lda     #CB_GSU_SCBR_OBJ1               ; $39 ($70:E400)
+@set_obj_regs:
+        sta     GSU_SCBR
+        lda     #CB_GSU_PBR                     ; $03 (GSUCODE)
+        sta     GSU_PBR
+        lda     #CB_GSU_ROMBR_LUT               ; $04 (GSUDATA)
+        sta     GSU_ROMBR
+        lda     #CB_GSU_CFGR                    ; $A0 (IRQ masked + fast mul)
+        sta     GSU_CFGR
+        lda     #CB_GSU_CLSR                    ; $01 (21.47 MHz)
+        sta     GSU_CLSR
+        lda     #CB_GSU_SCMR_OBJ                ; $3D (RON=1, RAN=1, HT=OBJ, 4bpp)
+        sta     GSU_SCMR
+
+        RW a16
+        lda     #.loword(cb_gsu_entry)
+        sta     GSU_R15                         ; Writing R15 high byte starts GSU!
+        RW a8
+
+        ; Overlap WRAM-resident Traffic OAM build IN PARALLEL while FX3 Pass 2 renders!
+        ; Uses same-frame fresh cb_obj_veh_oam_list (0.00 ms wall-clock + zero 1-frame lag!)
+        lda     z:cb_gsu_parallel_oam
+        beq     @wait_obj_done
+        stz     z:cb_gsu_parallel_oam
+        lda     z:cb_main_back_buf
+        jsr     cb_oam_build_traffic_wram
+
+@wait_obj_done:
+        lda     #CB_GSU_SCMR_OBJ                ; Re-assert RON/RAN if V-IRQ cleared SCMR
+        sta     GSU_SCMR
+        lda     GSU_SFR                         ; Polled strictly from WRAM ($7E)!
+        and     #$20                            ; G flag (GSU running)?
+        bne     @wait_obj_done
 
         ; MANDATORY FX3 / Mesen CE bus rule: clear GSU_SCMR = $00 before ROM/$70 access!
         lda     #CB_GSU_SCMR_CPU
@@ -197,6 +302,7 @@ Main:
         jsl     cb_ocrash_init
         jsl     cb_oattract_init
         jsl     cb_hook_audio_init
+        jsr     cb_apply_boot_warp
 
         ; ----------------------------------------------------------------------
         ; 5. Start MSU-1 Track 1 Looped Playback (Magical Sound Shower)
@@ -226,12 +332,48 @@ Main:
         lda     #$01
         jsl     cb_dma_fb_all_cols_sync
 
-        ; Step & render Frame 0 directly into Buffer 0 so scanline 17 opens live!
+        ; Step & render Frame 0 directly into Buffer 0 so scanline 25 opens live!
         stz     z:cb_main_back_buf
         lda     #$00
         jsl     cb_engine_step_60hz
         lda     #$00
         jsl     cb_launch_gsu_frame
+        jsl     cb_otraffic_sync_oam
+
+        ; Frame 0 Pass 2: Render initial traffic into OBJ Arena 0 & DMA synchronously to VRAM $CC00
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::obj_veh_count
+        beq     @boot_skip_obj
+        lda     #$00
+        jsl     cb_launch_gsu_obj_pass
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::obj_tile_rows
+        beq     @boot_skip_obj
+        cmp     #6
+        bcc     @boot_obj_rows_ok
+        lda     #5
+@boot_obj_rows_ok:
+        asl     a
+        xba
+        lda     #$00
+        RW a16
+        sta     DAS7L
+        RW a8
+        ldx     #CB_SRAM_OBJ_FB0_OFF            ; $70:D800
+        stx     A1T7L
+        lda     #^CB_OBJ_FB0_LONG
+        sta     A1B7
+        ldx     #(CB_VRAM_OBJ_ARENA0 >> 1)      ; VRAM $CC00 (word $6600)
+        stx     VMADDL
+        lda     #$80
+        sta     VMAINC
+        lda     #DMA_TRANS_2_LH
+        sta     DMAP7
+        lda     #<VMDATAL
+        sta     BBAD7
+        lda     #DMA7_ON
+        sta     MDMAEN
+@boot_skip_obj:
+        ; Flush any Frame 0 dynamic OBJ traffic palette updates during forced blank
+        jsl     cb_pal_dma_vblank
 
         ; Mirror Frame 0 HDMA -> WRAM, sync Frame 0 Ferrari CHR & latch OAM, sync BG1 Buffer 0
         lda     #$00
@@ -270,10 +412,6 @@ cb_main_frame_60hz:
         RW_push set:a8i16
         dbank   $80
 
-        ; Guard against clobbering active 2-frame BG1 split DMA source buffer!
-        lda     z:cb_dma_state
-        bne     @skip_frame_for_split
-
         ; Mandatory Mesen CE / FX3 bus rule: clear GSU_SCMR = $00 before $70 access
         lda     #CB_GSU_SCMR_CPU
         sta     GSU_SCMR
@@ -285,44 +423,186 @@ cb_main_frame_60hz:
         sta     z:cb_main_back_buf
 
         ; 1) Run 60 Hz gameplay state machine, engine step, crash physics & HUD
+        ;    (Never skipped: single-VBlank 32-col DMA keeps cb_dma_state == 0!)
         jsl     cb_oattract_pre_step
         lda     z:cb_main_back_buf
         jsl     cb_engine_step_60hz
         jsl     cb_ocrash_tick
         jsl     cb_oattract_tick_60hz
 
-        ; 2) Launch GSU CB_CMD_RENDER_FRAME on back_buf and wait for completion
-        ;    (clears GSU_SCMR = CB_GSU_SCMR_CPU immediately upon GSU_SFR & $20 == 0!)
+        ; 2) Pass 1: Launch GSU CB_CMD_RENDER_FRAME on back_buf (road + scenery + traffic proj + BG1 blit)
+        ;    Clears GSU_SCMR = CB_GSU_SCMR_CPU immediately upon GSU_SFR & $20 == 0!
         lda     z:cb_main_back_buf
         jsl     cb_launch_gsu_frame
 
-        ; 3) Pre-stage Ferrari + Smoke Shadow OAM in active display BEFORE DMA6 mirror
-        ;    (100% interruptible by V=16 cb_virq_display, while cb_dma_state==0 & SCMR==0!)
-        lda     z:cb_main_back_buf
-        and     #$01
-        beq     @latch_out0
-        ldx     #CB_SRAM_OUT1_OFF
-        bra     @do_latch_oam
-@latch_out0:
-        ldx     #CB_SRAM_OUT0_OFF
-@do_latch_oam:
-        jsl     cb_latch_ferrari_oam
+        ; Sync FX3-projected traffic OAM list + dynamic OBJ Pal 3..7 (zero 1-frame lag!)
+        jsl     cb_otraffic_sync_oam
 
-        ; 4) Mirror GSU-generated CB_OUT[back_buf] CH1..CH4 HDMA -> EXRAM ($7F) via DMA6
-        ;    (Runs strictly after V=16 and well before V=208 -> never delays either V-IRQ!)
-        lda     z:cb_main_back_buf
-        jsl     cb_hdma_mirror_sram_to_wram
+        ; Mirror FX3-projected sprite count back into z:cb_eng_spr_count for telemetry
+        RW a16
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::sprite_count
+        sta     z:cb_eng_spr_count
+        RW a8
 
-        ; 5) Submit synchronized BG1 + Road HDMA + Ferrari OAM flip for V=209 IRQ
+        ; 2b) Pass 2: Launch GSU CB_CMD_RENDER_OBJ (SCMR=$3D) when traffic vehicles queued,
+        ;     overlapping WRAM Traffic OAM build IN PARALLEL (0.00 ms wall-clock + zero lag!)
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::obj_veh_count
+        beq     @skip_obj_pass
+        lda     #$01
+        sta     z:cb_gsu_parallel_oam
+        lda     z:cb_main_back_buf
+        jsl     cb_launch_gsu_obj_pass
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::obj_tile_rows
+        and     #$07
+        xba
+        lda     #$00
+        xba
+        tax
+        lda     z:cb_main_back_buf
+        jsl     cb_ppu_submit_obj_arena
+@skip_obj_pass:
+
+        ; 3) Submit synchronized 2-VBlank Split-DMA (VBlank 1 = Half 1 + OBJ Arena;
+        ;    Odd Frame = OAM latch + HDMA mirror + Tick #1; VBlank 2 = Half 2 + Atomic Flip!)
         lda     #$00
         xba
         lda     z:cb_main_back_buf
         tax
         jsl     cb_ppu_submit_bg1_frame
 
-@skip_frame_for_split:
         RW_pull
         rtl
+
+; ------------------------------------------------------------------------------
+; cb_main_frame_odd_60hz
+; Executes on the Odd VBlank (cb_dma_state == 2, between VBlank 1 Half 1 and
+; VBlank 2 Atomic Flip) with ~16 ms of clean active-display CPU headroom:
+;   1. Pre-stages Ferrari + Smoke + Traffic Shadow OAM from CB_OUT[back_buf]
+;   2. Mirrors CB_OUT[back_buf] CH1..CH4 HDMA -> EXRAM ($7F) with 0 B deferred
+;   3. Stages Race HUD into WRAM buffer for VBlank 2
+;   4. Advances 60 Hz gameplay logic Tick #1 (exact 1.0x arcade speed & 60 Hz input!)
+; Preconditions: cb_dma_state == 2, GSU idle, DB = $80, A8, I16.
+; ------------------------------------------------------------------------------
+cb_main_frame_odd_60hz:
+        RW_push set:a8i16
+        dbank   $80
+
+        lda     #CB_GSU_SCMR_CPU
+        sta     GSU_SCMR
+
+        ; 1) Stage Ferrari + Smoke + Traffic Shadow OAM from completed CB_OUT[back_buf]
+        lda     z:cb_main_back_buf
+        and     #$01
+        beq     @odd_oam0
+        ldx     #CB_SRAM_OUT1_OFF
+        bra     @odd_oam_go
+@odd_oam0:
+        ldx     #CB_SRAM_OUT0_OFF
+@odd_oam_go:
+        jsl     cb_latch_ferrari_oam
+
+        ; 2) Mirror completed CB_OUT[back_buf] CH1..CH4 HDMA -> EXRAM ($7F) for VBlank 2 Flip!
+        ;    Runs early in Odd Frame active display -> completes with 0 bytes deferred!
+        lda     z:cb_main_back_buf
+        jsl     cb_hdma_mirror_sram_to_wram
+
+        ; 3) Stage 30 Hz Race HUD tilemap into WRAM for VBlank 2 DMA
+        jsl     cb_engine_hud_update
+
+        ; 4) Run 60 Hz gameplay Logic Tick #1 (keeps exact 1.0x arcade speed, timers,
+        ;    countdowns, physics, steering, traffic & 60 Hz joypad responsiveness!).
+        ;    Safe during cb_dma_state == 2: VBlank 2 never reads CB_OUT[back_buf],
+        ;    $70:0200, $70:B400, or $70:F100 — only CB_FB[back_buf] Half 2 & WRAM mirrors!
+        jsl     cb_oattract_pre_step
+        lda     z:cb_main_back_buf
+        jsl     cb_engine_step_60hz
+        jsl     cb_ocrash_tick
+        jsl     cb_oattract_tick_60hz
+
+        RW_pull
+        rtl
+
+; ------------------------------------------------------------------------------
+; cb_apply_boot_warp
+; Optional one-shot test harness boot warp (zero runtime cost when inactive).
+; If mesen_diff.lua pokes cb_warp_magic = $CB57 into LORAM before Main runs,
+; jumps directly to target stage / game_state / road_pos / Ferrari state.
+; Preconditions: Forced blank, DB = $80, A8, I16.
+; ------------------------------------------------------------------------------
+cb_apply_boot_warp:
+        RW_push set:a8i16
+        RW a16
+        lda     cb_warp_magic
+        cmp     #CB_WARP_MAGIC
+        bne     @warp_done_a16
+
+        ; Consume one-shot magic
+        stz     cb_warp_magic
+
+        ; Load target stage if non-zero (0..14)
+        lda     cb_warp_stage
+        and     #$00FF
+        beq     @warp_state
+        cmp     #CB_STAGE_TOTAL
+        bcs     @warp_state
+        RW a8
+        ldx     #$0001                          ; Immediate forced-blank load (palette + skybox + scenery!)
+        jsl     cb_hook_stage_load
+        jsl     cb_pal_dma_vblank
+        RW a16
+
+@warp_state:
+        lda     cb_warp_game_state
+        and     #$00FF
+        RW a8
+        jsl     cb_oattract_set_state
+        RW a16
+
+        ; Apply road segment, car X, speed (Q12.4 = km/h << 4) & gear
+        lda     cb_warp_road_pos
+        sta     cb_eng_road_seg
+        lda     cb_warp_car_x
+        sta     cb_car_x
+        lda     cb_warp_car_speed
+        sta     cb_ferrari_speed
+        asl     a
+        asl     a
+        asl     a
+        asl     a                               ; speed << 4 -> Q12.4 speed_fp
+        sta     cb_ferrari_speed_fp
+        ; Fast-forward active stage curve/wh/road_width cursors to warped road_pos!
+        RW a8
+        jsl     cb_engine_sync_warp_pos
+        lda     cb_warp_game_state
+        cmp     #CB_GS_RACE
+        bne     @warp_chk_props
+        lda     #$01
+        sta     cb_ferrari_manual               ; Take immediate manual control for scenario replay
+@warp_chk_props:
+        RW a16
+        ; Guard Start-Line PROPS1 on Stage 0 boot warps past seg 40 (e.g. seg 1940 fork)
+        lda     cb_eng_stage
+        bne     @warp_gear
+        lda     cb_eng_road_seg
+        cmp     #40
+        bcc     @warp_gear
+        RW a8
+        jsl     cb_olevelobjs_reset_lap
+        bra     @warp_gear_a8
+@warp_gear:
+        RW_assume a16
+        RW a8
+@warp_gear_a8:
+        lda     cb_warp_car_gear
+        and     #$01
+        sta     cb_ferrari_gear
+        bra     @warp_exit
+
+@warp_done_a16:
+        RW_forced a8i16
+@warp_exit:
+        RW_pull
+        rts
 
 ; ------------------------------------------------------------------------------
 ; cb_verify_gsu_lmult
@@ -331,6 +611,7 @@ cb_main_frame_60hz:
 ; ------------------------------------------------------------------------------
 cb_verify_gsu_lmult:
         RW_push set:a8i16
+        stz     z:cb_gsu_parallel_oam
         lda     #CB_GSU_SCMR_CPU
         sta     GSU_SCMR
 
@@ -417,6 +698,10 @@ _cb_init_road_feedback_sram:
 
         lda     #$0000
         sta     f:$70B208                       ; Reset @gsu-sprites $CB52 cold-init sentinel
+        sta     f:CB_COLL_LIST_LONG + 0         ; Reset FX3 collision candidate count
+        sta     f:CB_CREST_FB_LONG + 4          ; Reset FX3 crest feedback valid flag
+        sta     f:$70C550                       ; Reset @gsu-road X curve cache magic ($CB77)
+        sta     f:$70C552                       ; Reset @gsu-road Y elevation cache magic ($CB77)
         sta     f:CB_OUT0_LONG + CB_OUT_HORIZON_Y_OFF
         sta     f:CB_OUT1_LONG + CB_OUT_HORIZON_Y_OFF
         sta     f:CB_OUT0_LONG + CB_OUT_DIRTY_LO_OFF

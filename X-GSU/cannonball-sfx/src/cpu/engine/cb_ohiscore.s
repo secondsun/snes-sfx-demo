@@ -2,10 +2,11 @@
 ; cb_ohiscore.s — Persistent $71:FF80 Battery SRAM High-Score Table & Name Entry
 ;
 ; Implements:
-;   - 128-byte persistent SRAM table at $71:FF80..$71:FFFF (CB_HISCORE_LONG):
+;   - 20-entry BEST OUTRUNNERS table in WRAM (160 B: 20 x 8 B)
+;   - 128-byte persistent SRAM block at $71:FF80..$71:FFFF (CB_HISCORE_LONG):
 ;       * 8 B header: CB_HISCORE_MAGIC_LO ($4243 "CB"), CB_HISCORE_MAGIC_HI
 ;         ($524F "OR"), version ($0001), 16-bit XOR checksum ($A55A)
-;       * 15 x 8 B entries (120 B): score_lo(2), score_hi(2), init[3], stage(1)
+;       * Top 15 x 8 B entries (120 B): score_lo(2), score_hi(2), init[3], stage(1)
 ;   - Always clears GSU_SCMR = CB_GSU_SCMR_CPU ($00) before Bank $71 access!
 ;   - Authentic OutRun factory default scores on cold boot / invalid checksum
 ;   - 32-bit descending score insertion & 3-initial Name Entry ("A..Z 0..9 . ")
@@ -16,16 +17,17 @@
 .include "cb_gameplay_defs.i"
 
 CB_HS_ALPHA_LEN         = 38            ; "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789. "
-CB_HS_TABLE_BYTES       = (CB_HS_MAX_ENTRIES * CB_HS_ENTRY_SIZE) ; 120 bytes
+CB_HS_TABLE_BYTES       = (CB_HS_MAX_ENTRIES * CB_HS_ENTRY_SIZE)   ; 160 bytes (20 entries in WRAM)
+CB_HS_SRAM_BYTES        = (CB_HS_SRAM_ENTRIES * CB_HS_ENTRY_SIZE)  ; 120 bytes (top 15 in $71:FF88..$71:FFFF)
 
 ; ==============================================================================
 ; LORAM State (Bank $00, accessible via a:sym with DB = $80)
 ; ==============================================================================
 .segment "LORAM"
 
-cb_hs_table_ram:        .res CB_HS_TABLE_BYTES  ; 120 B RAM mirror of $71:FF88..$71:FFFF
+cb_hs_table_ram:        .res CB_HS_TABLE_BYTES  ; 160 B WRAM 20-entry BEST OUTRUNNERS table
 cb_hs_state:            .res 2                  ; CB_HS_ST_* (0..3)
-cb_hs_rank:             .res 2                  ; Inserted rank (0..14, or $FFFF if none)
+cb_hs_rank:             .res 2                  ; Inserted rank (0..19, or $FFFF if none)
 cb_hs_cur_init:         .res 2                  ; Active initial slot (0, 1, 2)
 cb_hs_char_idx:         .res 2                  ; Active alphabet index (0..37)
 cb_hs_timer:            .res 2                  ; Frame countdown (1800 = 30s entry)
@@ -42,53 +44,68 @@ cb_hs_checksum:         .res 2
 _cb_hs_alphabet:
         .byte "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789. "
 
-; 15 authentic OutRun factory default entries (8 bytes each = 120 bytes)
+; 20 authentic OutRun factory default entries (8 bytes each = 160 bytes)
 _cb_hs_factory_defaults:
-        ; #1: 1,000,000 ($000F4240) "YU " Stage 14
-        .word $4240, $000F
+        ; #1: 5,000,000 ($004C4B40) "YU " Stage 14 (Goal A)
+        .word $4B40, $004C
         .byte "YU ", $0E
-        ; #2:   900,000 ($000DBBA0) "MIY" Stage 13
-        .word $BBA0, $000D
+        ; #2: 4,000,000 ($003D0900) "MIY" Stage 13 (Goal B)
+        .word $0900, $003D
         .byte "MIY", $0D
-        ; #3:   800,000 ($000C3500) "Y.S" Stage 12
-        .word $3500, $000C
+        ; #3: 3,200,000 ($0030D400) "Y.S" Stage 12 (Goal C)
+        .word $D400, $0030
         .byte "Y.S", $0C
-        ; #4:   700,000 ($000AAE60) "M.K" Stage 11
-        .word $AE60, $000A
+        ; #4: 2,500,000 ($002625A0) "M.K" Stage 11 (Goal D)
+        .word $25A0, $0026
         .byte "M.K", $0B
-        ; #5:   600,000 ($000927C0) "H.I" Stage 10
-        .word $27C0, $0009
+        ; #5: 2,000,000 ($001E8480) "H.I" Stage 10 (Goal E)
+        .word $8480, $001E
         .byte "H.I", $0A
-        ; #6:   500,000 ($0007A120) "K.T" Stage 9
-        .word $A120, $0007
+        ; #6: 1,500,000 ($0016E360) "K.T" Stage 9
+        .word $E360, $0016
         .byte "K.T", $09
-        ; #7:   450,000 ($0006DDD0) "S.N" Stage 8
-        .word $DDD0, $0006
+        ; #7: 1,200,000 ($00124F80) "S.N" Stage 8
+        .word $4F80, $0012
         .byte "S.N", $08
-        ; #8:   400,000 ($00061A80) "T.K" Stage 7
-        .word $1A80, $0006
+        ; #8: 1,000,000 ($000F4240) "T.K" Stage 7
+        .word $4240, $000F
         .byte "T.K", $07
-        ; #9:   350,000 ($00055730) "A.M" Stage 6
-        .word $5730, $0005
+        ; #9:   850,000 ($000CF850) "A.M" Stage 6
+        .word $F850, $000C
         .byte "A.M", $06
-        ; #10:  300,000 ($000493E0) "R.S" Stage 5
-        .word $93E0, $0004
+        ; #10:  700,000 ($000AAE60) "R.S" Stage 5
+        .word $AE60, $000A
         .byte "R.S", $05
-        ; #11:  250,000 ($0003D090) "N.O" Stage 4
-        .word $D090, $0003
+        ; #11:  550,000 ($00086470) "N.O" Stage 4
+        .word $6470, $0008
         .byte "N.O", $04
-        ; #12:  200,000 ($00030D40) "F.H" Stage 3
-        .word $0D40, $0003
+        ; #12:  450,000 ($0006DDD0) "F.H" Stage 3
+        .word $DDD0, $0006
         .byte "F.H", $03
-        ; #13:  150,000 ($000249F0) "C.W" Stage 2
-        .word $49F0, $0002
+        ; #13:  350,000 ($00055730) "C.W" Stage 2
+        .word $5730, $0005
         .byte "C.W", $02
-        ; #14:  100,000 ($000186A0) "SFX" Stage 1
-        .word $86A0, $0001
+        ; #14:  250,000 ($0003D090) "SFX" Stage 1
+        .word $D090, $0003
         .byte "SFX", $01
-        ; #15:   50,000 ($0000C350) "FX3" Stage 0
+        ; #15:  200,000 ($00030D40) "FX3" Stage 1
+        .word $0D40, $0003
+        .byte "FX3", $01
+        ; #16:  150,000 ($000249F0) "O.R" Stage 0
+        .word $49F0, $0002
+        .byte "O.R", $00
+        ; #17:  120,000 ($0001D4C0) "SEG" Stage 0
+        .word $D4C0, $0001
+        .byte "SEG", $00
+        ; #18:  100,000 ($000186A0) "AM2" Stage 0
+        .word $86A0, $0001
+        .byte "AM2", $00
+        ; #19:   75,000 ($000124F8) "JPN" Stage 0
+        .word $24F8, $0001
+        .byte "JPN", $00
+        ; #20:   50,000 ($0000C350) "USA" Stage 0
         .word $C350, $0000
-        .byte "FX3", $00
+        .byte "USA", $00
 
 ; ==============================================================================
 ; ROM2 Segment (Bank $82 FastROM)
@@ -97,7 +114,8 @@ _cb_hs_factory_defaults:
 
 ; ------------------------------------------------------------------------------
 ; _cb_hs_calc_ram_checksum (internal, ROM2 — A16, I16, DB=$80)
-; Computes 16-bit additive word checksum of cb_hs_table_ram (60 words) XOR $A55A.
+; Computes 16-bit additive word checksum of the persisted top 15 entries
+; (CB_HS_SRAM_BYTES = 120 B = 60 words) XOR $A55A.
 ; Out: A (16-bit) = checksum.
 ; ------------------------------------------------------------------------------
 _cb_hs_calc_ram_checksum:
@@ -109,7 +127,7 @@ _cb_hs_calc_ram_checksum:
         adc     a:cb_hs_table_ram,x
         inx
         inx
-        cpx     #CB_HS_TABLE_BYTES
+        cpx     #CB_HS_SRAM_BYTES
         bcc     @sum_loop
         eor     #CB_HS_CHECKSUM_XOR
         rts
@@ -166,14 +184,14 @@ cb_ohiscore_save_sram:
         lda     a:cb_hs_checksum
         sta     f:CB_HISCORE_LONG + 6
 
-        ; Write 120-byte entry table to $71:FF88..$71:FFFF
+        ; Write top 15 entries (120 B) to $71:FF88..$71:FFFF (exact 128 B SRAM block)
         ldx     #$0000
 @wr_loop:
         lda     a:cb_hs_table_ram,x
         sta     f:CB_HISCORE_LONG + CB_HS_HDR_SIZE,x
         inx
         inx
-        cpx     #CB_HS_TABLE_BYTES
+        cpx     #CB_HS_SRAM_BYTES
         bcc     @wr_loop
 
         RW a8
@@ -203,6 +221,11 @@ cb_ohiscore_init_sram:
         stz     a:cb_hs_rep_timer
         stz     a:cb_hs_valid_flag
 
+        ; Seed all 20 WRAM entries with factory defaults first so #16..#20 are always valid
+        RW a8
+        jsl     cb_ohiscore_load_defaults
+        RW a16
+
         ; Verify magic & version at $71:FF80..$71:FF85
         lda     f:CB_HISCORE_LONG + 0
         cmp     #CB_HISCORE_MAGIC_LO
@@ -214,14 +237,14 @@ cb_ohiscore_init_sram:
         cmp     #CB_HS_VERSION
         bne     @cold_boot
 
-        ; Copy 120 B from $71:FF88 -> cb_hs_table_ram and validate checksum
+        ; Copy top 15 entries (120 B) from $71:FF88 -> cb_hs_table_ram and validate checksum
         ldx     #$0000
 @rd_loop:
         lda     f:CB_HISCORE_LONG + CB_HS_HDR_SIZE,x
         sta     a:cb_hs_table_ram,x
         inx
         inx
-        cpx     #CB_HS_TABLE_BYTES
+        cpx     #CB_HS_SRAM_BYTES
         bcc     @rd_loop
 
         jsr     _cb_hs_calc_ram_checksum

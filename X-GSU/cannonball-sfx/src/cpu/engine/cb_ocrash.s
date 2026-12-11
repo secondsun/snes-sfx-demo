@@ -34,6 +34,8 @@ cb_crash_lookup_idx:    .res 2          ; Parabolic arc table index (0..15)
 cb_crash_side:          .res 2          ; 0 = RHS impact, 1 = LHS impact
 cb_crash_total_count:   .res 2          ; Cumulative crashes this session
 cb_crash_prev_skid:     .res 2          ; Previous frame cb_ferrari_skid_timer
+cb_crash_is_traffic:    .res 1          ; 1 if fresh bump came from traffic (spin/bump only, NEVER flip!)
+cb_crash_pad:           .res 1
 
 ; Passenger ejection / animation state (man + girl)
 cb_pass_state:          .res 2          ; CB_PASS_ST_* (0..5)
@@ -112,6 +114,7 @@ cb_ocrash_reset:
         stz     a:cb_crash_lookup_idx
         stz     a:cb_crash_side
         stz     a:cb_crash_prev_skid
+        stz     a:cb_crash_is_traffic
         stz     a:cb_pass_state
         lda     #120
         sta     a:cb_pass1_x
@@ -310,10 +313,19 @@ _cb_crash_step_passengers:
         rts
 
 @pass_fly:
-        ; Update driver (pass1)
+        ; Update driver (pass1), clamped to on-screen [16..240]
         lda     a:cb_pass1_x
         clc
         adc     a:cb_pass1_vx
+        cmp     #16
+        bpl     @p1_xhi
+        lda     #16
+        bra     @p1_xst
+@p1_xhi:
+        cmp     #240
+        bcc     @p1_xst
+        lda     #240
+@p1_xst:
         sta     a:cb_pass1_x
         lda     a:cb_pass1_y
         clc
@@ -329,10 +341,19 @@ _cb_crash_step_passengers:
         inc     a:cb_pass1_vy
 
 @p2_upd:
-        ; Update girl (pass2)
+        ; Update girl (pass2), clamped to on-screen [16..240]
         lda     a:cb_pass2_x
         clc
         adc     a:cb_pass2_vx
+        cmp     #16
+        bpl     @p2_xhi
+        lda     #16
+        bra     @p2_xst
+@p2_xhi:
+        cmp     #240
+        bcc     @p2_xst
+        lda     #240
+@p2_xst:
         sta     a:cb_pass2_x
         lda     a:cb_pass2_y
         clc
@@ -493,19 +514,44 @@ cb_ocrash_tick:
         bne     @idle_done_save
 
         ; 1) Detect fresh cb_oferrari_bump trigger (skid_timer jumped 0 -> >=14)
+        ;    (NO fake |car_x| >= 390 invisible-wall crash! Only scenery & traffic collide!)
         lda     a:cb_ferrari_skid_timer
         cmp     #14
-        bcc     @chk_fence_crash
+        bcc     @clear_trf_idle
         lda     a:cb_crash_prev_skid
-        bne     @chk_fence_crash
+        bne     @clear_trf_idle
 
-        ; Fresh bump! Escalate to SPIN/FLIP if post-bump speed >= 80 km/h
+        ; Check whether collision source was Traffic (spin/bump ONLY, NEVER flip!) vs Scenery
+        RW a8
+        lda     a:cb_crash_is_traffic
+        stz     a:cb_crash_is_traffic
+        bne     @traffic_hit
+
+        ; --- Scenery Collision (low=BUMP, mid=SPIN, high=FLIP with passenger ejection!) ---
+        RW a16
         lda     a:cb_ferrari_speed
-        cmp     #125                            ; Pre-bump >= 200 km/h -> FLIP!
+        cmp     #120                            ; Pre-bump >= ~192 km/h -> FLIP!
         bcs     @esc_flip
-        cmp     #70                             ; Pre-bump >= 112 km/h -> SPIN!
+        cmp     #62                             ; Pre-bump >= ~100 km/h -> SPIN!
         bcs     @esc_spin
-        bra     @idle_done_save
+        bra     @esc_bump
+
+@traffic_hit:
+        RW_assume a8
+        ; --- Traffic Collision (NEVER FLIP per ref/cannonball ocrash.cpp!) ---
+        RW a16
+        lda     a:cb_ferrari_speed
+        cmp     #85                             ; High-speed traffic hit -> SPIN only!
+        bcs     @esc_spin
+        bra     @esc_bump
+
+@esc_bump:
+        ldx     a:cb_ferrari_skid_dir
+        RW a8
+        lda     #1                              ; Force BUMP
+        jsl     cb_ocrash_trigger
+        RW a16
+        bra     @run_active_crash
 
 @esc_flip:
         ldx     a:cb_ferrari_skid_dir
@@ -523,40 +569,10 @@ cb_ocrash_tick:
         RW a16
         bra     @run_active_crash
 
-@chk_fence_crash:
-        ; 2) High-speed hard off-road barrier impact (|car_x| >= 390 & speed >= 115)
+@clear_trf_idle:
+        RW_assume a16
         RW a8
-        lda     a:cb_ferrari_offroad
-        beq     @idle_done_a8
-        RW a16
-        lda     a:cb_ferrari_speed
-        cmp     #115
-        bcc     @idle_done_save
-        lda     a:cb_car_x
-        bpl     @chk_pos_wall
-        eor     #$FFFF
-        inc     a
-        cmp     #390
-        bcc     @idle_done_save
-        ldx     #$0001                          ; Hit left barrier -> push right
-        RW a8
-        lda     #$00                            ; Auto tier by speed
-        jsl     cb_ocrash_trigger
-        RW a16
-        bra     @run_active_crash
-
-@chk_pos_wall:
-        cmp     #390
-        bcc     @idle_done_save
-        ldx     #$FFFF                          ; Hit right barrier -> push left
-        RW a8
-        lda     #$00                            ; Auto tier by speed
-        jsl     cb_ocrash_trigger
-        RW a16
-        bra     @run_active_crash
-
-@idle_done_a8:
-        RW_assume a8
+        stz     a:cb_crash_is_traffic
         RW a16
 @idle_done_save:
         RW_assume a16
@@ -654,13 +670,13 @@ cb_ocrash_tick:
         brl     @sync_and_exit
 
 @do_spin_step:
-        ; Apply lateral slide to car_x & bounce at outer barrier (±390)
+        ; Apply lateral slide to car_x & soft outer bound (±500)
         lda     a:cb_car_x
         clc
         adc     a:cb_crash_slide
-        cmp     #390
+        cmp     #500
         bmi     @spin_chk_neg_w
-        lda     #390
+        lda     #500
         sta     a:cb_car_x
         lda     a:cb_crash_slide
         eor     #$FFFF
@@ -668,9 +684,9 @@ cb_ocrash_tick:
         sta     a:cb_crash_slide
         bra     @spin_anim
 @spin_chk_neg_w:
-        cmp     #.loword(-390)
+        cmp     #.loword(-500)
         bpl     @spin_store_x
-        lda     #.loword(-390)
+        lda     #.loword(-500)
         sta     a:cb_car_x
         lda     a:cb_crash_slide
         eor     #$FFFF
@@ -777,18 +793,18 @@ cb_ocrash_tick:
         lda     #$0001
         sta     a:cb_ferrari_smoke_on
 
-        ; Apply reduced lateral drift during rollover
+        ; Apply reduced lateral drift during rollover (±500 soft bound)
         lda     a:cb_car_x
         clc
         adc     a:cb_crash_slide
-        cmp     #390
+        cmp     #500
         bmi     @fl_chk_neg
-        lda     #390
+        lda     #500
         bra     @fl_stx
 @fl_chk_neg:
-        cmp     #.loword(-390)
+        cmp     #.loword(-500)
         bpl     @fl_stx
-        lda     #.loword(-390)
+        lda     #.loword(-500)
 @fl_stx:
         sta     a:cb_car_x
 
@@ -876,11 +892,29 @@ cb_ocrash_tick:
         lda     #128
         sta     a:cb_ferrari_x
 
+        ; Compute nearest asphalt center target (matching ocrash.cpp:796-806):
+        ; if road_width > $0118 -> ±road_width, else 0
+        lda     a:cb_eng_road_width
+        cmp     #$0119
+        bcc     @pan_tgt_zero
+        ldx     a:cb_car_x
+        bpl     @pan_tgt_set
+        eor     #$FFFF
+        inc     a
+        bra     @pan_tgt_set
+@pan_tgt_zero:
+        lda     #$0000
+@pan_tgt_set:
+        sta     a:cb_crash_tmp                  ; target_x
+
         lda     a:cb_car_x
+        sec
+        sbc     a:cb_crash_tmp                  ; diff = car_x - target_x
         beq     @pan_done
         bmi     @pan_from_neg
         cmp     #16
         bcc     @pan_snap
+        lda     a:cb_car_x
         sec
         sbc     #16
         sta     a:cb_car_x
@@ -888,12 +922,14 @@ cb_ocrash_tick:
 @pan_from_neg:
         cmp     #.loword(-16)
         bcs     @pan_snap
+        lda     a:cb_car_x
         clc
         adc     #16
         sta     a:cb_car_x
         bra     @sync_and_exit
 @pan_snap:
-        stz     a:cb_car_x
+        lda     a:cb_crash_tmp
+        sta     a:cb_car_x
 @pan_done:
         lda     #CB_CRASH_ST_END
         sta     a:cb_crash_state
@@ -903,7 +939,7 @@ cb_ocrash_tick:
         ; State 7: CB_CRASH_ST_END (Restore full control + invulnerability)
         ; ----------------------------------------------------------------------
 @st_end:
-        stz     a:cb_car_x
+        ; Keep car_x centered on nearest road (already snapped in @st_pan!)
         stz     a:cb_ferrari_steer
         stz     a:cb_ferrari_skid_timer
         stz     a:cb_ferrari_smoke_on

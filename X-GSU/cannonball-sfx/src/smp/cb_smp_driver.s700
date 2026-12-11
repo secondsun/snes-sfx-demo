@@ -156,6 +156,8 @@ smp_main_loop:
         beq     @do_stream_2b
         cmp     a, #CB_SPC_CMD_STREAM_1B
         beq     @do_stream_1b
+        cmp     a, #CB_SPC_CMD_BULK
+        beq     @do_bulk
         bra     @ack_cmd
 
 @do_play_sfx:
@@ -201,6 +203,9 @@ smp_main_loop:
         mov     a, smp_p1
         mov     [smp_wr_ptr]+y, a
         incw    smp_wr_ptr
+        bra     @ack_cmd
+@do_bulk:
+        call    !smp_cmd_bulk
 
 @ack_cmd:
         mov     CPUIO0, smp_last_seq    ; Echo sequence token as ACK
@@ -296,12 +301,13 @@ smp_cmd_set_engine:
         and     a, #$7F
         bne     @eng_active
 
-        ; Volume == 0 -> mute & key off Voice 0 if active
+        ; Volume == 0 -> mute & key off Voice 0 if active (pulse KOF cleanly!)
         mov     a, smp_eng_on
         beq     @eng_ret
         DSP_set V0VOLL, #$00
         DSP_set V0VOLR, #$00
-        DSP_set KOF,    #$01
+        mov     a, #$01
+        call    !smp_kof_pulse
         mov     smp_eng_on, #$00
 @eng_ret:
         ret
@@ -334,11 +340,14 @@ smp_cmd_set_engine:
         mov     a, smp_eng_on
         bne     @eng_ret
 
+        DSP_set KOF,     #$00
         DSP_set V0SRCN,  #18            ; ENGINE_LOOP
         DSP_set V0ADSR1, #$FF           ; Instant attack, max sustain
         DSP_set V0ADSR2, #$E0
         DSP_set V0GAIN,  #$00
-        DSP_set KOF,     #$00
+        mov     y, #$08                 ; Ensure >=2 DSP samples since KOF=$00
+@eng_kof_wait:
+        dbnz    y, @eng_kof_wait
         DSP_set KON,     #$01
         mov     smp_eng_on, #$01
         ret
@@ -380,20 +389,22 @@ smp_cmd_play_loop:
         ret
 
 ; ------------------------------------------------------------------------------
-; CMD $04: STOP_LOOP -> Key off Voice 1
+; CMD $04: STOP_LOOP -> Key off Voice 1 (level-sensitive KOF cleared after pulse)
 ; ------------------------------------------------------------------------------
 smp_cmd_stop_loop:
         DSP_set V1VOLL, #$00
         DSP_set V1VOLR, #$00
-        DSP_set KOF,    #$02
+        mov     a, #$02
+        call    !smp_kof_pulse
         mov     smp_loop_id, #$FF
         ret
 
 ; ------------------------------------------------------------------------------
-; CMD $05: STOP_ALL -> Key off all 8 voices & reset state
+; CMD $05: STOP_ALL -> Key off all 8 voices & reset state (clear KOF after pulse)
 ; ------------------------------------------------------------------------------
 smp_cmd_stop_all:
-        DSP_set KOF, #$FF
+        mov     a, #$FF
+        call    !smp_kof_pulse
         mov     smp_eng_on,   #$00
         mov     smp_loop_id,  #$FF
         mov     smp_ovr_flag, #$00
@@ -428,7 +439,8 @@ smp_cmd_set_pitch:
 ; ------------------------------------------------------------------------------
 smp_cmd_stop_voice:
         mov     a, smp_p1
-        DSP_set KOF, a
+        call    !smp_kof_pulse
+        mov     a, smp_p1
         and     a, #$01
         beq     @chk_v1
         mov     smp_eng_on, #$00
@@ -440,9 +452,141 @@ smp_cmd_stop_voice:
 @sv_ret:
         ret
 
+; ------------------------------------------------------------------------------
+; CMD $0C: BULK (p1 = triplets 1..84 -> 3..252 bytes -> smp_wr_ptr)
+; High-speed 3-bytes/handshake bulk receiver (~70.6 KB/s = 14.5 SPC cyc/byte).
+; Precondition: 65816 committed CMD_BULK with seq token in $01..$7F (bit 7 = 0).
+; ------------------------------------------------------------------------------
+smp_cmd_bulk:
+        mov     a, smp_p1
+        bne     @bulk_go
+        ret
+@bulk_go:
+
+        ; Patch store base addresses to current smp_wr_ptr
+        mov     a, smp_wr_ptr
+        mov     !@st0+1, a
+        mov     !@st1+1, a
+        mov     !@st2+1, a
+        mov     !@st3+1, a
+        mov     !@st4+1, a
+        mov     !@st5+1, a
+        mov     !@sto0+1, a
+        mov     !@sto1+1, a
+        mov     !@sto2+1, a
+        mov     a, smp_wr_ptr+1
+        mov     !@st0+2, a
+        mov     !@st1+2, a
+        mov     !@st2+2, a
+        mov     !@st3+2, a
+        mov     !@st4+2, a
+        mov     !@st5+2, a
+        mov     !@sto0+2, a
+        mov     !@sto1+2, a
+        mov     !@sto2+2, a
+
+        ; Split triplets = (pairs * 2) + odd
+        mov     a, smp_p1
+        and     a, #$01
+        mov     smp_tmp0, a             ; 1 if odd trailing triplet
+        mov     a, smp_p1
+        lsr     a
+        mov     smp_tmp1, a             ; pairs count (0..42)
+        mov     y, #$00
+
+        ; Signal bulk-ready by echoing smp_last_seq ($01..$7F, bit 7 == 0, distinct from $00/$80)
+        mov     CPUIO0, smp_last_seq
+
+        mov     a, smp_tmp1
+        beq     @bulk_odd
+
+@pair_loop:
+        ; Pass A (even triplet): wait for CPUIO0 bit 7 == 1 ($80)
+@w1:    mov     a, CPUIO0
+        bpl     @w1
+        mov     a, CPUIO1
+@st0:   mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO2
+@st1:   mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO3
+        mov     CPUIO0, #$80            ; ACK ($80) — overlap 65816 next load
+@st2:   mov     !$0000+y, a
+        inc     y
+
+        ; Pass B (odd triplet): wait for CPUIO0 bit 7 == 0 ($00)
+@w2:    mov     a, CPUIO0
+        bmi     @w2
+        mov     a, CPUIO1
+@st3:   mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO2
+@st4:   mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO3
+        mov     CPUIO0, #$00            ; ACK ($00) — overlap 65816 next load
+@st5:   mov     !$0000+y, a
+        inc     y
+
+        dbnz    smp_tmp1, @pair_loop
+
+        mov     a, smp_tmp0
+        beq     @bulk_done_even
+
+@bulk_odd:
+        ; Final odd triplet: wait for CPUIO0 bit 7 == 1 ($80)
+@w3:    mov     a, CPUIO0
+        bpl     @w3
+        mov     a, CPUIO1
+@sto0:  mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO2
+@sto1:  mov     !$0000+y, a
+        inc     y
+        mov     a, CPUIO3
+        mov     CPUIO0, #$80            ; Final ACK ($80)
+@sto2:  mov     !$0000+y, a
+        inc     y
+        mov     smp_last_seq, #$80
+        bra     @bulk_adv_ptr
+
+@bulk_done_even:
+        mov     smp_last_seq, #$00
+
+@bulk_adv_ptr:
+        ; Advance smp_wr_ptr += Y (total bytes received: 3..252)
+        mov     smp_tmp0, y
+        clrc
+        mov     a, smp_wr_ptr
+        adc     a, smp_tmp0
+        mov     smp_wr_ptr, a
+        bcc     @bulk_noop
+        inc     smp_wr_ptr+1
+@bulk_noop:
+        ret
+
 ; ==============================================================================
 ; Internal Helper Subroutines
 ; ==============================================================================
+
+; ------------------------------------------------------------------------------
+; smp_kof_pulse
+; Pulses level-sensitive S-DSP KOF ($5C) high for >2 DSP samples (~120 SPC cyc),
+; then clears KOF = $00 and waits >2 DSP samples (~72 SPC cyc) so subsequent KON
+; writes are never silenced by a latched KOF bit.
+; In: A = voice bitmask ($01..$FF). Clobbers: Y.
+; ------------------------------------------------------------------------------
+smp_kof_pulse:
+        DSP_set KOF, a
+        mov     y, #$14                 ; 20 * 6 = 120 SPC cycles (~3.75 DSP samples)
+@kof_w1:
+        dbnz    y, @kof_w1
+        DSP_set KOF, #$00
+        mov     y, #$0C                 ; 12 * 6 = 72 SPC cycles (>2 DSP samples)
+@kof_w2:
+        dbnz    y, @kof_w2
+        ret
 
 ; ------------------------------------------------------------------------------
 ; smp_resolve_sfx_params
@@ -454,10 +598,13 @@ smp_resolve_sfx_params:
         cmp     a, #CB_SPC_ROM_SFX_COUNT
         bcs     @is_synth
 
-        ; Standard ROM BRR sample (0..18)
+        ; Standard ROM BRR sample (0..18) — authentic Z80 0x93 VOICE_PITCH LUT
         mov     smp_srcn,  a
-        mov     smp_plo,   #CB_SPC_DEFAULT_PITCH_LO
-        mov     smp_phi,   #CB_SPC_DEFAULT_PITCH_HI
+        mov     x, a
+        mov     a, !smp_sfx_pitch_lo_tbl+x
+        mov     smp_plo,   a
+        mov     a, !smp_sfx_pitch_hi_tbl+x
+        mov     smp_phi,   a
         mov     smp_adsr1, #$FF         ; Instant attack, full sustain
         mov     smp_adsr2, #$E0
         bra     @apply_ovr
@@ -501,12 +648,9 @@ smp_trigger_voice:
         xcn     a                       ; Voice DSP register base = voice * $10
         mov     smp_vbase, a
 
-        ; Key off voice first so re-triggers are click-free
-        DSP_set KOF, smp_vmask
-        mov     y, #$14                 ; ~80 SPC cycles (>2 DSP samples)
-@kof_wait:
-        dbnz    y, @kof_wait
-        DSP_set KOF, #$00
+        ; Key off voice cleanly (level-sensitive KOF pulsed & cleared >2 DSP samples)
+        mov     a, smp_vmask
+        call    !smp_kof_pulse
 
         ; Program voice registers VnVOLL..VnGAIN
         mov     x, smp_vbase
@@ -552,6 +696,24 @@ smp_pan_l_tbl:
 smp_pan_r_tbl:
         .byte $1F, $3F, $5F, $7F, $9F, $BF, $DF, $FF
         .byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF
+
+; Authentic OutRun Rev B Z80 0x93 <VOICE_PITCH> per-sample S-DSP pitch LUT
+; (SegaPCM delta at 32 kHz/256 -> S-DSP 14-bit pitch = delta << 4; IDs 0..18):
+;   0: CRASH1 ($0400, 8k)     1: GURGLE ($0800, 16k)   2: SLIP ($0200, 4k)
+;   3: CRASH2 ($0800, 16k)    4: CRASH3 ($0800, 16k)   5: SKID ($0800, 16k)
+;   6: REBOUND ($0A00, 20k)   7: HORN ($0800, 16k)     8: TYRES ($0800, 16k)
+;   9: SAFETY ($0700, 14k)   10: LOSKID ($0490, 9.1k) 11: CHEERS ($0500, 10k)
+;  12: VOICE1 ($0480, 9k)    13: VOICE2 ($0480, 9k)   14: VOICE3 ($0480, 9k)
+;  15: VOICE4 ($0480, 9k)    16: WAVE ($0500, 10k)    17: CRASH4 ($0800, 16k)
+;  18: ENGINE_LOOP ($0800, dynamic via SET_ENGINE)
+smp_sfx_pitch_lo_tbl:
+        .byte $00, $00, $00, $00, $00, $00, $00, $00
+        .byte $00, $00, $90, $00, $80, $80, $80, $80
+        .byte $00, $00, $00
+smp_sfx_pitch_hi_tbl:
+        .byte $04, $08, $02, $08, $08, $08, $0A, $08
+        .byte $08, $07, $04, $05, $04, $04, $04, $04
+        .byte $05, $08, $08
 
 ; Built-in synth SFX parameter tables (IDs 19..22):
 ;   0: COUNTDOWN_BEEP (~440 Hz square, ~180 ms decay)

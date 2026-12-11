@@ -1,0 +1,52 @@
+; ==============================================================================
+; cb_obj_proj/Test.sgs — SuperFX 3 Unit Test for cb_obj_project_traffic
+;
+; Executes directly from ROM Bank $03 (GSU_PBR = $03) under sfx-optimizer --Werror.
+; ==============================================================================
+
+.include "libSFX.i"
+.include "cb_abi.i"
+
+__VARS_DEFINED__ = 1
+
+.segment "GSURAM"
+cb_test_zp:
+        .res CB_SRAM_STACK_OFF          ; $70:0000..$70:007F (128 B ZP scratch)
+gsu_stack_ram:
+.export gsu_stack_ram
+        .res CB_SRAM_STACK_SIZE         ; $70:0080..$70:01FF (384 B stack)
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/control.i"
+.include "../../common/util.i"
+
+.include "../../gsu_maths/gsu_recip.i"
+.include "../../cannonball-sfx/src/gsu/cb_obj_proj.i"
+
+.segment "GSUCODE"
+
+test_start:
+.export test_start
+        init_stack
+
+        ibt     r0, #$00
+        ramb
+        ibt     r0, #CB_CMODE_NORMAL
+        cmode
+
+        call    cb_obj_project_traffic
+
+        ; Mandatory FX3 plot flush & RAM settling before stop
+        rpix
+        rpix
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        nop
+        stop
+        nop

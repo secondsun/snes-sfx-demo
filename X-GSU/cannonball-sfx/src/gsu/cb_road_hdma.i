@@ -22,8 +22,12 @@ CB_ROAD_BG3_LIGHT_Y     = 24                    ; Y =  24..135 (112 rows)
 CB_ROAD_BG3_DARK_Y      = 136                   ; Y = 136..247 (112 rows)
 CB_ROAD_BG3_BLANK_Y     = 248                   ; Y = 248..255 (blank prio 0)
 
-CB_ROAD_M3_END_OFF      = 775
-CB_ROAD_M1_END_OFF      = 389
+CB_ROAD_TOP_SKIP        = (CB_ACTIVE_START_V - 1) ; 24 top forced-blank lines (V=1..24)
+CB_ROAD_HALF_LINES      = (CB_SCREEN_H / 2)       ; 88 continuous lines/block (88+88=176)
+CB_ROAD_M3_HI_HDR       = (6 + (CB_ROAD_HALF_LINES * 4))       ; 358
+CB_ROAD_M3_END_OFF      = (CB_ROAD_M3_HI_HDR + 1 + (CB_ROAD_HALF_LINES * 4)) ; 711
+CB_ROAD_M1_HI_HDR       = (4 + (CB_ROAD_HALF_LINES * 2))       ; 180
+CB_ROAD_M1_END_OFF      = (CB_ROAD_M1_HI_HDR + 1 + (CB_ROAD_HALF_LINES * 2)) ; 357
 
 ; Writes 16-bit little-endian word from ValReg to (PtrReg) via two byte stores
 ; and advances PtrReg by 2. Safe on both even and odd RAM addresses!
@@ -40,14 +44,14 @@ CB_ROAD_M1_END_OFF      = 389
 
 ; ------------------------------------------------------------------------------
 ; _cb_road_init_mode3_hdr
-; Writes Mode 3 HDMA block headers (16-line skip, $80|96 upper, $80|96 lower,
+; Writes Mode 3 HDMA block headers (24-line skip, $80|88 upper, $80|88 lower,
 ; $00 terminator) at channel base r1.
 ; In:       r1 = channel base in Bank $70 ($0600+$0000, +$0310, +$0620, etc.)
 ; Clobbers: r0, r2, r3, flags
 ; ------------------------------------------------------------------------------
 function _cb_road_init_mode3_hdr
         move    r2, r1
-        ibt     r0, #16
+        ibt     r0, #CB_ROAD_TOP_SKIP
         stb     (r2)
         inc     r2
         ibt     r0, #0
@@ -59,21 +63,21 @@ function _cb_road_init_mode3_hdr
         inc     r2
         stb     (r2)
         inc     r2
-        iwt     r3, #$00E0                      ; $80 | 96
+        iwt     r3, #($80 | CB_ROAD_HALF_LINES) ; $D8 = $80 | 88
         from    r3
         stb     (r2)                            ; +5
 
-        iwt     r0, #390
+        iwt     r0, #CB_ROAD_M3_HI_HDR
         to      r2
         add     r1
         from    r3
-        stb     (r2)                            ; +390
+        stb     (r2)                            ; +358
 
         iwt     r0, #CB_ROAD_M3_END_OFF
         to      r2
         add     r1
         ibt     r0, #0
-        stb     (r2)                            ; +775 ($00 terminator)
+        stb     (r2)                            ; +711 ($00 terminator)
         return
 endfunction
 
@@ -106,53 +110,80 @@ function cb_road_emit_hdma
         lms     r0, (CB_ZP_HORIZON_SNES)
         stw     (r2)
 
-        ; 2. Pre-fetch reciprocal_table[85] ($0303) from gsu_recip.i for CH4 half_w
-        ibt     r2, #85
-        reciprocal_lookup_rom r2, r3
-        sms     (CB_ZP_RECIP_85), r3
-
-        ; 3. Snapshot descriptor parameters & flags into ZP
+        ; 2. Snapshot descriptor parameters & exact ORoad::road_ctrl (0..8) gating into ZP:
+        ;    road_ctrl: 0=OFF, 1=R0, 2=R1, 3..6=BOTH, 7=R0_SPLIT, 8=R1_SPLIT
+        ;    r0_on = 1 iff road_ctrl in {1, 3, 4, 5, 6, 7}
+        ;    r1_on = 1 iff road_ctrl in {2, 3, 4, 5, 6, 8}
+        ;    win1_mode:
+        ;      -1 ($FFFF): r0_on == 0 -> CH4 emits $FF00 (full-width mask hiding BG2 Road 0!)
+        ;       0        : r0_on == 1, r1_on == 0 -> CH4 emits $00FF (Window 1 disabled)
+        ;      +1        : r0_on == 1, r1_on == 1 -> per-scanline overlap check (no global rw cap!)
         lm      r1, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_ctrl)
         sms     (CB_ZP_ROAD_CTRL), r1
         lm      r2, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_width)
         sms     (CB_ZP_ROAD_WIDTH), r2
 
-        ; r1_on = 1 iff 2 <= road_ctrl <= 8
-        ibt     r3, #0
-        ibt     r4, #CB_ROAD_R1
-        from    r1
-        cmp     r4
-        blt     @r1_flag_done
+        ibt     r3, #0                          ; r3 = r0_on
+        ibt     r4, #0                          ; r4 = r1_on
+        moves   r0, r1
+        beq     @ctrl_flags_done                ; 0 = CB_ROAD_OFF: both off
         nop
-        ibt     r4, #(CB_ROAD_R1_SPLIT + 1)
+        ibt     r5, #CB_ROAD_R0                 ; 1
         from    r1
-        cmp     r4
-        bge     @r1_flag_done
+        cmp     r5
+        beq     @ctrl_r0_only
+        nop
+        ibt     r5, #CB_ROAD_R0_SPLIT           ; 7
+        from    r1
+        cmp     r5
+        beq     @ctrl_r0_only
+        nop
+        ibt     r5, #CB_ROAD_R1                 ; 2
+        from    r1
+        cmp     r5
+        beq     @ctrl_r1_only
+        nop
+        ibt     r5, #CB_ROAD_R1_SPLIT           ; 8
+        from    r1
+        cmp     r5
+        beq     @ctrl_r1_only
+        nop
+        ; 3..6 (CB_ROAD_BOTH_P0..P1_INV): both roads ON
+        ibt     r5, #CB_ROAD_BOTH_P0            ; 3
+        from    r1
+        cmp     r5
+        blt     @ctrl_flags_done
+        nop
+        ibt     r5, #(CB_ROAD_BOTH_P1_INV + 1)  ; 7
+        from    r1
+        cmp     r5
+        bge     @ctrl_flags_done
         nop
         ibt     r3, #1
-@r1_flag_done:
-        sms     (CB_ZP_R1_ON), r3
+        ibt     r4, #1
+        bra     @ctrl_flags_done
+        nop
+@ctrl_r0_only:
+        ibt     r3, #1
+        bra     @ctrl_flags_done
+        nop
+@ctrl_r1_only:
+        ibt     r4, #1
+@ctrl_flags_done:
+        sms     (CB_ZP_R0_ON), r3
+        sms     (CB_ZP_R1_ON), r4
 
-        ; win1_on = 1 iff (3 <= road_ctrl <= 6) and (road_width unsigned <= $00F0)
-        ibt     r3, #0
-        ibt     r4, #CB_ROAD_BOTH_P0            ; 3
-        from    r1
-        cmp     r4
-        blt     @w1_flag_done
+        ; Derive win1_mode: r0_on == 0 -> -1; r1_on == 1 -> +1; else 0
+        moves   r0, r3
+        bne     @w1_r0_active
         nop
-        ibt     r4, #(CB_ROAD_BOTH_P1_INV + 1)  ; 7
-        from    r1
-        cmp     r4
-        bge     @w1_flag_done
+        ibt     r5, #<(-1)                      ; Full-screen BG2 Road 0 blank mask ($FF00)
+        bra     @w1_flag_done
         nop
-        iwt     r4, #$00F1
-        from    r2
-        cmp     r4
-        bcs     @w1_flag_done                   ; unsigned >= $00F1 -> off
-        nop
-        ibt     r3, #1
+@w1_r0_active:
+        move    r5, r4                          ; 0 if R0-only, 1 if BOTH roads active
 @w1_flag_done:
-        sms     (CB_ZP_WIN1_ON), r3
+        sms     (CB_ZP_WIN1_MODE), r5
 
         ; stripe_phase = road_pos_lo + road_pos_fine
         lm      r1, (CB_SRAM_DESC_OFF + CannonballSceneDesc::road_pos_lo)
@@ -203,13 +234,13 @@ function cb_road_emit_hdma
         add     r2
         call    _cb_road_init_mode3_hdr
 
-        ; CH4 Mode 1 header (+0: 16, +1: $FF, +2: $00, +3: $E0, +196: $E0, +389: $00)
+        ; CH4 Mode 1 header (+0: 24, +1: $FF, +2: $00, +3: $D8, +180: $D8, +357: $00)
         lms     r0, (CB_ZP_OUT_BASE)
         iwt     r2, #CB_OUT_CH4_OFF
         to      r1
         add     r2
         move    r2, r1
-        ibt     r0, #16
+        ibt     r0, #CB_ROAD_TOP_SKIP
         stb     (r2)
         inc     r2
         ibt     r0, #<(-1)                      ; $FF
@@ -218,21 +249,21 @@ function cb_road_emit_hdma
         ibt     r0, #0
         stb     (r2)
         inc     r2
-        iwt     r3, #$00E0
+        iwt     r3, #($80 | CB_ROAD_HALF_LINES)
         from    r3
         stb     (r2)                            ; +3
 
-        iwt     r0, #196
+        iwt     r0, #CB_ROAD_M1_HI_HDR
         to      r2
         add     r1
         from    r3
-        stb     (r2)                            ; +196
+        stb     (r2)                            ; +180
 
         iwt     r0, #CB_ROAD_M1_END_OFF
         to      r2
         add     r1
         ibt     r0, #0
-        stb     (r2)                            ; +389
+        stb     (r2)                            ; +357
 
         ; 5. Initialize running table pointers:
         ;    r8 = m3_ptr (out_base + 6), r9 = m1_ptr (out_base + CB_OUT_CH4_OFF + 4)
@@ -252,16 +283,18 @@ endfunction
 
 ; ------------------------------------------------------------------------------
 ; _cb_road_emit_sky_hdma
-; Dedicated <= 240-byte 512B-cached leaf loop emitting Y = 0 .. horizon_snes_y - 1.
+; Dedicated <= 240-byte 512B-cached leaf loop emitting Y = 0 .. road_top - 1.
+; Uses sky_dist = horizon_snes - Y so clouds/ocean stay anchored to the true
+; world horizon and tuck naturally behind rising hill crests (road_top < horz).
 ; In/Out:   r7 = Y, r8 = m3_ptr, r9 = m1_ptr
 ; ------------------------------------------------------------------------------
 function _cb_road_emit_sky_hdma
-        lms     r12, (CB_ZP_HORIZON_SNES)       ; horizon_snes_y >= 16
+        lms     r12, (CB_ZP_ROAD_TOP)           ; road_top >= 24 (<= horizon_snes)
 
         cache
         move    r13, r15
-        ; Skip 1-byte second-block header ($E0) when crossing Y == 96
-        iwt     r1, #96
+        ; Skip 1-byte second-block header ($D8) when crossing Y == 88
+        iwt     r1, #CB_ROAD_HALF_LINES
         from    r7
         cmp     r1
         bne     @sky_no_hdr
@@ -398,6 +431,10 @@ endfunction
 ; Dedicated <= 460-byte 512B-cached leaf loop emitting Y = horizon_snes_y .. 191.
 ; In/Out:   r7 = Y, r8 = m3_ptr, r9 = m1_ptr
 ; ------------------------------------------------------------------------------
+.align 16
+cb_road_ground_cache_start:
+.export cb_road_ground_cache_start
+
 function _cb_road_emit_ground_hdma
         iwt     r0, #CB_SCREEN_H
         sub     r7
@@ -405,8 +442,8 @@ function _cb_road_emit_ground_hdma
 
         cache
         move    r13, r15
-        ; Skip 1-byte second-block header ($E0) when crossing Y == 96
-        iwt     r1, #96
+        ; Skip 1-byte second-block header ($D8) when crossing Y == 88
+        iwt     r1, #CB_ROAD_HALF_LINES
         from    r7
         cmp     r1
         bne     @rd_no_hdr
@@ -445,7 +482,18 @@ function _cb_road_emit_ground_hdma
         and     r2                              ; 0 = light, $20 = dark
         sms     (CB_ZP_STRIPE_DARK), r0
 
-        ; 3. Map row_idx (0..255) to BG2 Road 0 row y_bg2 = (row_idx * 7) >> 3 (0..223)
+        ; 3. Exact 0.80x Rev B full-ROM half_w = 2 + (row_idx * 198) // 255 (2..200 px)
+        ;    Matches opr-10185.11 rows 0..255 scaled 0.80x (verified 0 diffs across 0..255)
+        from    r5
+        add     r5                              ; r0 = row_idx * 2 (0..510)
+        iwt     r6, #$6364
+        to      r3
+        lmult                                   ; r3 = (row_idx * 198) // 255 (0..198)
+        with    r3
+        add     #2                              ; r3 = half_w (2..200)
+        sms     (CB_ZP_D2_LO), r3
+
+        ; 3b. Map row_idx (0..255) to BG2 Road 0 row y_bg2 = (row_idx * 7) >> 3 (0..223)
         from    r5
         add     r5
         add     r0
@@ -470,17 +518,17 @@ function _cb_road_emit_ground_hdma
         nop
         lm      r3, (CB_SRAM_DESC_OFF + CannonballSceneDesc::gnd_col_light)
         iwt     r2, #(CB_ROAD_BG2_LIGHT_Y - CB_ACTIVE_START_V)
-        ibt     r4, #(CB_ROAD_BG3_LIGHT_Y - CB_ACTIVE_START_V)
+        ibt     r4, #<(CB_ROAD_BG3_LIGHT_Y - CB_ACTIVE_START_V)
         bra     @rd_ch3_wr
         nop
 @rd_dark_cols:
         lm      r3, (CB_SRAM_DESC_OFF + CannonballSceneDesc::gnd_col_dark)
         iwt     r2, #(CB_ROAD_BG2_DARK_Y - CB_ACTIVE_START_V)
-        ibt     r4, #(CB_ROAD_BG3_DARK_Y - CB_ACTIVE_START_V)
+        ibt     r4, #<(CB_ROAD_BG3_DARK_Y - CB_ACTIVE_START_V)
 @rd_ch3_wr:
         _cb_hdma_wr16 r1, r3
 
-        ; --- CH1 (BG2 Road 0): HOFS = (128 + (r0_h >> 1)) & $03FF, VOFS = (vbase + y_bg2 - Y) & $03FF ---
+        ; --- CH1 (BG2 Road 0): HOFS = (128 + r0_h) & $03FF, VOFS = (vbase + y_bg2 - Y) & $03FF ---
         ; Index CB_SCR_ROAD0_H by y_bg2 * 2 (byte offset y_bg2 * 4 <= 892) so bottom
         ; scanlines never touch the $3210 sentinel at indices 448..511.
         ; Save BG3 vbase (r4) in CB_ZP_D1 temporarily.
@@ -493,13 +541,11 @@ function _cb_road_emit_ground_hdma
         to      r3
         add     r1
         to      r4
-        ldw     (r3)                            ; r4 = road0_h[y_bg2 * 2]
-        with    r4
-        asr                                     ; r4 = r0_h >> 1
+        ldw     (r3)                            ; r4 = road0_h[y_bg2 * 2] (1:1 SNES px!)
 
         iwt     r0, #128
         sub     r4
-        sms     (CB_ZP_TX), r0                  ; cache r0_cx = 128 - (r0_h >> 1) for CH4!
+        sms     (CB_ZP_TX), r0                  ; cache r0_cx = 128 - r0_h for CH4!
 
         iwt     r3, #$03FF
         iwt     r0, #128
@@ -532,6 +578,8 @@ function _cb_road_emit_ground_hdma
         _cb_hdma_wr16 r1, r2
         iwt     r2, #((65536 - CB_ACTIVE_START_V) & $03FF)
         _cb_hdma_wr16 r1, r2
+        iwt     r0, #512                        ; HUD scanline: mark r1_cx offscreen for CH4
+        sms     (CB_ZP_TY), r0
         bra     @rd_ch4
         nop
 
@@ -541,7 +589,7 @@ function _cb_road_emit_ground_hdma
         beq     @rd_r1_blank
         nop
 
-        ; Road 1 enabled: HOFS = (128 + (r1_h >> 1)) & $03FF, VOFS = (bg3_vbase + (y_bg2 >> 1) - Y) & $03FF
+        ; Road 1 enabled: compute r1_h and r1_cx = 128 - r1_h ONCE (cached in CB_ZP_TY!)
         from    r6
         add     r6
         add     r0                              ; y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
@@ -549,9 +597,26 @@ function _cb_road_emit_ground_hdma
         to      r4
         add     r2
         to      r4
-        ldw     (r4)                            ; r4 = road1_h[y_bg2 * 2]
-        with    r4
-        asr
+        ldw     (r4)                            ; r4 = road1_h[y_bg2 * 2] (1:1 SNES px!)
+
+        iwt     r0, #128
+        sub     r4                              ; r0 = r1_cx
+        sms     (CB_ZP_TY), r0
+
+        ; 512-px tilemap wrap guard for Road 1 (BG3): if offscreen (r1_cx + half_w < 0 or
+        ; r1_cx - half_w >= 256), blank BG3 on this scanline so wrap copy never leaks!
+        lms     r2, (CB_ZP_D2_LO)               ; r2 = half_w
+        add     r2                              ; r0 = r1_cx + half_w
+        bmi     @rd_r1_blank
+        nop
+        lms     r0, (CB_ZP_TY)                  ; reload r1_cx
+        sub     r2                              ; r0 = r1_cx - half_w
+        bmi     @r1_vis_ok
+        nop
+        hib
+        bne     @rd_r1_blank
+        nop
+@r1_vis_ok:
         iwt     r0, #128
         add     r4
         to      r4
@@ -579,86 +644,102 @@ function _cb_road_emit_ground_hdma
         and     r3
         _cb_hdma_wr16 r1, r2
 
-        ; --- CH4 (Window 1 WH0/WH1 Inner-Curb Seam Mask: WH0 = max(0, mid_x), WH1 = 255) ---
+        ; --- CH4 (Window 1 WH0/WH1: Full-blank BG2 if r0_on==0 or Road 0 offscreen;
+        ;          Per-scanline Overlap Seam + 512px Left/Right Wrap Guard!) ---
 @rd_ch4:
-        lms     r0, (CB_ZP_WIN1_ON)
+        lms     r0, (CB_ZP_WIN1_MODE)
         moves   r0, r0
-        beq     @ch4_off
+        bmi     @ch4_mask_all                   ; r0_on == 0 -> mask BG2 Road 0 completely ($FF00)
         nop
 
-        ; Compute r1_cx (r1) = 128 - (road1_h[y_bg2 * 2] >> 1) before cb_lmult uses r6
-        from    r6
-        add     r6
-        add     r0                              ; y_bg2 * 4 bytes (word index y_bg2 * 2 <= 446)
-        iwt     r2, #CB_SCR_ROAD1_H
-        to      r1
-        add     r2
-        to      r1
-        ldw     (r1)
-        with    r1
-        asr
-        iwt     r0, #128
-        to      r1
-        sub     r1                              ; r1 = r1_cx (preserved across cb_lmult)
-
-        ; half_w (r3) = 4 + (row_idx * 192) // 255 via cb_lmult(row_idx << 6, recip[85])
-        from    r5
-        add     r5
-        .repeat 5
-            add r0
-        .endrepeat
-        move    r2, r0                          ; r2 = row_idx << 6 (0..16320)
-        lms     r6, (CB_ZP_RECIP_85)            ; $0303
-        cb_lmult r2, r3
-        with    r3
-        add     #1
-        from    r3
-        hib
-        to      r3
-        add     #4                              ; r3 = exact half_w
-
-        ; Check road overlap: r0_right (r0_cx + half_w) > r1_left (r1_cx - half_w)
+        ; 512-px tilemap wrap guard for Road 0 (BG2): if r0_cx + half_w < 0 or
+        ; r0_cx - half_w >= 256, blank BG2 completely ($FF00) so wrap copy never leaks!
         lms     r2, (CB_ZP_TX)                  ; r2 = r0_cx
+        lms     r3, (CB_ZP_D2_LO)               ; r3 = half_w (2..200)
         from    r2
         to      r4
-        add     r3                              ; r4 = r0_right
-        from    r1
+        add     r3                              ; r4 = r0_right = r0_cx + half_w
+        bmi     @ch4_mask_all
+        nop
+        from    r2
         to      r6
-        sub     r3                              ; r6 = r1_left
+        sub     r3                              ; r6 = r0_left = r0_cx - half_w
+        moves   r0, r6
+        bmi     @r0_vis_ok
+        nop
+        hib
+        bne     @ch4_mask_all
+        nop
+@r0_vis_ok:
+        ; Check right-side 512px BG2 wrap (r0_left + 256 < 0 -> wrap_l = r0_left + 512 < 256)
+        iwt     r1, #256
         from    r6
-        cmp     r4
-        bge     @ch4_off
+        add     r1                              ; r0 = r0_left + 256
+        bmi     @r0_has_rwrap
+        nop
+        move    r6, r1                          ; r6 = right_clip = 256 (no right wrap)
+        bra     @ch4_chk_ovl
+        nop
+@r0_has_rwrap:
+        to      r6
+        add     r1                              ; r6 = r0_left + 512 (< 256)
+
+@ch4_chk_ovl:
+        lms     r0, (CB_ZP_WIN1_MODE)
+        moves   r0, r0
+        beq     @ch4_fin_clip                   ; r0_on == 1, r1_on == 0 -> skip overlap check
         nop
 
-        ; Seam mid_x (r6) = (r0_cx + r1_cx) >> 1 (signed)
+        ; Per-scanline overlap check: r0_right (r4) > r1_left (r1_cx - half_w)
+        lms     r1, (CB_ZP_TY)                  ; r1 = cached r1_cx
+        from    r1
+        sub     r3                              ; r0 = r1_left
+        cmp     r4
+        bge     @ch4_fin_clip                   ; Separated on this scanline -> keep wrap_l only!
+        nop
+
+        ; Seam mid_x = (r0_cx + r1_cx) >> 1 (signed); right_clip = min(right_clip, mid_x)
         from    r2
         add     r1
-        to      r6
-        asr
-
-        ; If mid_x >= 256 -> disabled ($00FF)
-        iwt     r4, #256
-        from    r6
-        cmp     r4
-        bge     @ch4_off
+        asr                                     ; r0 = mid_x
+        cmp     r6
+        bge     @ch4_fin_clip
         nop
+        move    r6, r0
 
-        ; WH0 = max(0, mid_x), WH1 = 255 ($FF00 | WH0)
+@ch4_fin_clip:
+        ; r6 < 0 -> mask all ($FF00); 0 <= r6 <= 255 -> WH0=r6, WH1=255; r6 >= 256 -> check left wrap!
         moves   r0, r6
-        bpl     @wh0_pos
+        bmi     @ch4_mask_all
         nop
-        ibt     r6, #0
+        hib
+        beq     @wh0_pos
+        nop
+        ; Check left-side 512px BG2 wrap (r0_right >= 512 -> mask [0..min(255, r0_right-512)])
+        from    r4
+        hib
+        sub     #2
+        bmi     @ch4_off
+        nop
+        iwt     r15, #_cb_road_ch4_lwrap_cold
+        nop
+
 @wh0_pos:
         iwt     r4, #$FF00
         from    r6
         to      r3
         or      r4
-        bra     @ch4_wr
+        bra     _cb_road_ch4_wr
+        nop
+
+@ch4_mask_all:
+        iwt     r3, #$FF00                      ; WH0 = 0, WH1 = 255 (blank BG2 Road 0)
+        bra     _cb_road_ch4_wr
         nop
 
 @ch4_off:
-        iwt     r3, #$00FF
-@ch4_wr:
+        iwt     r3, #$00FF                      ; WH0 = 255, WH1 = 0 (Window 1 disabled)
+_cb_road_ch4_wr:
         _cb_hdma_wr16 r9, r3                    ; advances r9 by 2
 
         with    r8
@@ -668,6 +749,25 @@ function _cb_road_emit_ground_hdma
         nop
 
         return
+
+cb_road_ground_cache_end:
+.export cb_road_ground_cache_end
+
+_cb_road_ch4_lwrap_cold:
+        ; Rare BG2 left-wrap (r0_right >= 512): WH0 = 0, WH1 = min(255, r0_right - 512)
+        iwt     r0, #512
+        from    r4
+        sub     r0                              ; r0 = wrap_r >= 0
+        iwt     r1, #255
+        cmp     r1
+        blt     @lw_ok
+        nop
+        move    r0, r1
+@lw_ok:
+        to      r3
+        swap                                    ; r3 = (WH1 << 8) | 0 (WH0 = 0!)
+        iwt     r15, #_cb_road_ch4_wr
+        nop
 endfunction
 
 .endif ; __CB_ROAD_HDMA_DEFINED__

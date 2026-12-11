@@ -110,10 +110,40 @@ cb_msu1_boot_gate:
 ; ------------------------------------------------------------------------------
 cb_msu1_play_track:
         RW_push set:a8i16
-        pha                             ; Save control flags
+        pha                             ; Save control flags (1,s)
         lda     z:cb_msu_detected
         beq     @err_pop
 
+        ; Guard against redundant restart if requested track is ALREADY playing
+        ; with matching repeat/loop flag (avoids seeking back to 0:00).
+        lda     1,s
+        bit     #CB_MSU_CTRL_PLAY
+        beq     @switch_track
+        cpx     z:cb_msu_cur_track
+        bne     @switch_track
+        lda     MSU_STATUS
+        and     #(CB_MSU_STAT_AUDIO_PLAY | CB_MSU_STAT_AUDIO_ERR | CB_MSU_STAT_AUDIO_BUSY)
+        cmp     #CB_MSU_STAT_AUDIO_PLAY
+        bne     @switch_track
+        ; Compare requested repeat bit (ctrl bit 1 -> bit 5) vs MSU_STATUS bit 5
+        lda     1,s
+        and     #$02
+        asl     a
+        asl     a
+        asl     a
+        asl     a                       ; $20 if loop requested, $00 if one-shot
+        eor     MSU_STATUS
+        and     #CB_MSU_STAT_AUDIO_REP
+        bne     @switch_track
+
+        ; Already playing this exact track & loop mode: keep position, refresh volume
+        lda     z:cb_msu_volume
+        sta     MSU_VOLUME
+        pla
+        lda     #$01
+        bra     @exit
+
+@switch_track:
         ; Stop current playback cleanly before switching tracks
         stz     MSU_CONTROL
         stx     MSU_TRACK
@@ -136,6 +166,8 @@ cb_msu1_play_track:
 @err_pop:
         pla
         stz     MSU_CONTROL
+        stz     z:cb_msu_cur_track
+        stz     z:cb_msu_cur_track+1
         lda     #$00
 @exit:
         RW_pull

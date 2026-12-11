@@ -39,23 +39,22 @@ CB_DMA_IDLE             = 0
 CB_DMA_PENDING_NEW      = 1
 CB_DMA_CONTINUING       = 2
 
-; Safe single-VBlank column burst caps strictly within frozen cb_abi.i <=24/<=20
-; ceilings: ensures cb_virq_blank + NMI + cb_latch_ferrari_oam + OAM/CGRAM/HUD
-; always completes by V <= 11 (late == 0) even with 20-sprite Rev B Ferrari OAM!
-CB_IRQ_SAFE_CAP_STEADY  = 20
-CB_IRQ_SAFE_CAP_FERRARI = 16
+; Locked 30.00 fps 2-VBlank Split-DMA column caps (Tiles 1..10 = 320 B/col):
+;   - VBlank 1 (CB_DMA_PENDING_NEW): <= 16 cols (<= 5,120 B, ~32 sl) + OBJ Arena (<= 2,560 B)
+;     into INACTIVE VRAM buffers (NEVER flips yet; always advances state 1 -> 2!).
+;   - VBlank 2 (CB_DMA_CONTINUING): remaining <= 16 cols (<= 5,120 B) + Ferrari CHR + OAM +
+;     CGRAM + HUD + ATOMIC FLIP (BG12NBA + HDMA + OAM swap together -> locked 30.00 fps!).
+CB_IRQ_30HZ_HALF1_CAP   = 16
+CB_IRQ_30HZ_HALF2_CAP   = 32
 
 ; H/V-IRQ trigger coordinates (exact HBlank edges accounting for IRQVector latency)
-;   - Display IRQ (V=16, H=195): IRQVector (~65 dots) lands at V=16 H~265..272
-;     (strictly after V=16 active pixels end at H=256 AND strictly BEFORE H=278
-;     line-16 HDMA!). Writing MOSAIC+INIDISP here lets line-16 HDMA load all 5
-;     channels cleanly before V=17 dot 0 -> 0 top blank leaks & 256/256 clean sy=16!
-;   - Blank IRQ   (V=208, H=140): lands at V=208 H~205, spins to HBlank (H=274),
-;     clears HDMAEN before H=278 HDMA and forces blank before V=209 pixel 0!
-CB_IRQ_DISP_V           = CB_VIRQ_DISPLAY_V     ; Scanline 16
-CB_IRQ_DISP_H           = 104                   ; Lands at V=16 HBlank before V=17 tile fetch
-CB_IRQ_BLANK_V          = (CB_VIRQ_BLANK_V - 1) ; Scanline 208
-CB_IRQ_BLANK_H          = 140                   ; Lands at V=208 H~205 -> HBlank H=274
+;   - Display IRQ (V=24, H=104): lands in V=24 HBlank before V=25 tile fetch!
+;   - Blank IRQ   (V=200, H=140): lands at V=200 H~205, spins to HBlank (H=274),
+;     clears HDMAEN before H=278 HDMA and forces blank before V=201 pixel 0!
+CB_IRQ_DISP_V           = CB_VIRQ_DISPLAY_V     ; Scanline 24
+CB_IRQ_DISP_H           = 104                   ; Lands at V=24 HBlank before V=25 tile fetch
+CB_IRQ_BLANK_V          = (CB_VIRQ_BLANK_V - 1) ; Scanline 200
+CB_IRQ_BLANK_H          = 140                   ; Lands at V=200 H~205 -> HBlank H=274
 
 ; ==============================================================================
 ; ZEROPAGE State (Dedicated to V-IRQ / NMI — Never Uses ZPAD)
@@ -82,6 +81,12 @@ cb_dma_pending_hi:      .res 2          ; Remaining dirty cols 16..31 bitmask
 cb_road_flip_pending:   .res 1          ; 1 if road/HDMA/OAM swap pending without BG1 DMA
 cb_road_flip_buf:       .res 1          ; CB_OUT buffer index (0 or 1) to flip to
 
+; Pass 2 SuperFX OBJ Traffic Arena DMA state ($70:D800/$E400 -> VRAM $CC00/$D600)
+cb_obj_front_buf:       .res 1          ; Currently displayed VRAM OBJ arena (0=$CC00, 1=$D600)
+cb_obj_dma_pending:     .res 1          ; 1 if Pass 2 OBJ arena transfer pending this VBlank
+cb_obj_dma_buf:         .res 1          ; Target OBJ arena index (0 or 1)
+cb_obj_dma_rows:        .res 1          ; 16-tile rows to DMA (0..5 -> 0..2,560 B)
+
 ; Profiling & diagnostics
 cb_dma_last_cols:       .res 1          ; Columns DMA'd during the most recent bottom IRQ
 cb_dma_split_count:     .res 2          ; Cumulative count of 2-frame (>24 col) DMA splits
@@ -92,6 +97,7 @@ cb_irq_rem_cols:        .res 1          ; popcount(cb_dma_pending_lo/hi)
 cb_irq_col_cap:         .res 1          ; Max cols allowed this VBlank (24 or 20)
 cb_irq_do_ferrari:      .res 1          ; 1 -> stream Ferrari CHR this VBlank
 cb_irq_do_flip:         .res 1          ; 1 -> flip BG12NBA + HDMA + OAM this VBlank
+cb_irq_mir_flushed:     .res 1          ; Non-zero if deferred HDMA mirror tail ran this VBlank
 cb_irq_out_off:         .res 2          ; $0600 (OUT0) or $1100 (OUT1)
 cb_irq_scan:            .res 2          ; Shifting bitmask during column DMA scan
 cb_irq_cols_left:       .res 2          ; 16-bit countdown (hi=0) for A16 `dec` in hot loop
@@ -113,39 +119,47 @@ _cb_mask_ge_col:
         .endrepeat
         .word $0000                             ; next_col == 16 -> all 16 bits cleared
 
-; Precomputed Bank $70 source offsets (512 B GSU stride) & VRAM word addrs (192 W/col)
+; Active BG1 column DMA window: in 2x1 HDMA Mosaic mode each 8x8 tile is 16 screen
+; scanlines tall (8 GSU rows), so ONLY Tile 0 (Y=0..15) is permanently under the BG3 HUD.
+; Transferring Tiles 1..10 ($0020..$015F = 320 B/col) covers ALL visible Y=24..175 with
+; zero top-of-tree ghosting or cutoff!
+CB_COL_ACTIVE_OFF       = (1 * 32)                      ; $0020 (32 B = Tile 0 skip only)
+CB_COL_ACTIVE_VRAM_W    = (1 * 16)                      ; $0010 (16 VRAM words)
+CB_COL_ACTIVE_DMA_BYTES = (CB_COL_DMA_BYTES - CB_COL_ACTIVE_OFF) ; $0140 (320 B/col = 10 tiles)
+
+; Precomputed Bank $70 source offsets (512 B GSU stride + 96 B HUD skip) & VRAM word addrs
 _cb_src_fb0_lo:
         .repeat 16, c_i
-            .word (.loword(CB_FB0_LONG) + (c_i * CB_COL_GSU_STRIDE))
+            .word (.loword(CB_FB0_LONG) + (c_i * CB_COL_GSU_STRIDE) + CB_COL_ACTIVE_OFF)
         .endrepeat
 _cb_src_fb0_hi:
         .repeat 16, c_i
-            .word (.loword(CB_FB0_LONG) + ((16 + c_i) * CB_COL_GSU_STRIDE))
+            .word (.loword(CB_FB0_LONG) + ((16 + c_i) * CB_COL_GSU_STRIDE) + CB_COL_ACTIVE_OFF)
         .endrepeat
 _cb_src_fb1_lo:
         .repeat 16, c_i
-            .word (.loword(CB_FB1_LONG) + (c_i * CB_COL_GSU_STRIDE))
+            .word (.loword(CB_FB1_LONG) + (c_i * CB_COL_GSU_STRIDE) + CB_COL_ACTIVE_OFF)
         .endrepeat
 _cb_src_fb1_hi:
         .repeat 16, c_i
-            .word (.loword(CB_FB1_LONG) + ((16 + c_i) * CB_COL_GSU_STRIDE))
+            .word (.loword(CB_FB1_LONG) + ((16 + c_i) * CB_COL_GSU_STRIDE) + CB_COL_ACTIVE_OFF)
         .endrepeat
 
 _cb_vram_buf0_lo:
         .repeat 16, c_i
-            .word ((CB_VRAM_BG1_BUF0 >> 1) + (c_i * CB_COL_VRAM_WORDS))
+            .word ((CB_VRAM_BG1_BUF0 >> 1) + (c_i * CB_COL_VRAM_WORDS) + CB_COL_ACTIVE_VRAM_W)
         .endrepeat
 _cb_vram_buf0_hi:
         .repeat 16, c_i
-            .word ((CB_VRAM_BG1_BUF0 >> 1) + ((16 + c_i) * CB_COL_VRAM_WORDS))
+            .word ((CB_VRAM_BG1_BUF0 >> 1) + ((16 + c_i) * CB_COL_VRAM_WORDS) + CB_COL_ACTIVE_VRAM_W)
         .endrepeat
 _cb_vram_buf1_lo:
         .repeat 16, c_i
-            .word ((CB_VRAM_BG1_BUF1 >> 1) + (c_i * CB_COL_VRAM_WORDS))
+            .word ((CB_VRAM_BG1_BUF1 >> 1) + (c_i * CB_COL_VRAM_WORDS) + CB_COL_ACTIVE_VRAM_W)
         .endrepeat
 _cb_vram_buf1_hi:
         .repeat 16, c_i
-            .word ((CB_VRAM_BG1_BUF1 >> 1) + ((16 + c_i) * CB_COL_VRAM_WORDS))
+            .word ((CB_VRAM_BG1_BUF1 >> 1) + ((16 + c_i) * CB_COL_VRAM_WORDS) + CB_COL_ACTIVE_VRAM_W)
         .endrepeat
 
 ; ==============================================================================
@@ -168,7 +182,7 @@ cb_vblank_nmi:
         lda     z:cb_hdma_active_mask
         sta     HDMAEN
 
-        ; Arm Top Display H/V-IRQ (V=16, H=296 -> opens right before scanline 17)
+        ; Arm Top Display H/V-IRQ (V=24, H=104 -> opens right before scanline 25)
         ldx     #.loword(cb_virq_display)
         stx     z:SFX_irq_jml+1
         lda     #^cb_virq_display
@@ -177,6 +191,9 @@ cb_vblank_nmi:
         stx     VTIMEL
         ldx     #CB_IRQ_DISP_H
         stx     HTIMEL
+        lda     #(NMI_NMI_ON | NMI_H_TIMER_ON | NMI_V_TIMER_ON | NMI_JOY_ON)
+        sta     z:SFX_nmitimen
+        sta     NMITIMEN
 
         lda     #$01
         sta     z:cb_vblank_ready
@@ -216,24 +233,31 @@ cb_virq_display:
         rtl
 
 ; ------------------------------------------------------------------------------
-; cb_virq_blank (V = 208, H = 205 Bottom Forced-Blank & Single-VBlank DMA IRQ)
-; Spins <=6 dots for scanline 208 HBlank (H=274), clears HDMAEN before line-208
-; HDMA (H=278), forces blank before V=209 pixel 0, then jumps to FastROM ($80).
+; cb_virq_blank (V = 200, H = 140 Bottom Forced-Blank & Single-VBlank DMA IRQ)
+; Spins <=6 dots for scanline 200 HBlank (H=274), clears HDMAEN before line-200
+; HDMA (H=278), forces blank before V=201 pixel 0, increments cb_virq_blank_count
+; immediately (so V=225 NMI preemption during DMA never lags vb behind fc!), then
+; jumps to FastROM ($80).
 ; ------------------------------------------------------------------------------
 cb_virq_blank:
         RW_forced a8i16
         dbank   $80
 
-        ; Wait for active pixel 255 of scanline 208 to finish (HBlank starts H=274)
+        ; Wait for active pixel 255 of scanline 200 to finish (HBlank starts H=274)
 @wait_208_hb:
         lda     HVBJOY
         and     #HVBJOY_H_BLANK
         beq     @wait_208_hb
 
-        ; Immediately halt HDMA (before H=278) and enter forced blank before V=209!
+        ; Immediately halt HDMA (before H=278) and enter forced blank before V=201!
         stz     HDMAEN
         lda     #inidisp(OFF, DISP_BRIGHTNESS_MIN)
         sta     INIDISP
+
+        ; Increment vb immediately at V=200 before any DMA that spans V=225 NMI!
+        RW a16
+        inc     z:cb_virq_blank_count
+        RW a8
 
         jml     cb_virq_blank_fastrom
 
@@ -245,6 +269,7 @@ RW_assume a8i16
 
 cb_virq_blank_fastrom:
         stz     z:cb_dma_last_cols
+        stz     z:cb_irq_mir_flushed
 
         ; 2) Check GSU run status: never touch Bank $70 while GSU is executing!
         lda     GSU_SFR
@@ -269,6 +294,7 @@ cb_virq_blank_fastrom:
         beq     @aux_no_fchr
         jsl     cb_oam_dma_ferrari_chr
 @aux_no_fchr:
+        jsr     _cb_dma_obj_arena_if_pending
         jsr     _cb_dma_oam_if_dirty
         jsl     cb_pal_dma_vblank
         brl     @finish_virq_blank
@@ -303,6 +329,8 @@ cb_virq_blank_fastrom:
         jsl     cb_oam_dma_ferrari_chr
 
 @ro_latch:
+        ; Complete any deferred HDMA mirror tail bytes in forced blank before flip!
+        jsl     cb_hdma_flush_mirror_vblank
         ; Ferrari Shadow OAM is pre-staged in active display before submit!
         lda     z:cb_road_flip_buf
         and     #$01
@@ -310,12 +338,25 @@ cb_virq_blank_fastrom:
         jsl     cb_hdma_select_buffer
         stz     z:cb_road_flip_pending
 
+        jsr     _cb_dma_obj_arena_if_pending
         jsr     _cb_dma_oam_if_dirty
         jsl     cb_pal_dma_vblank
         brl     @finish_virq_blank
 
 ; ------------------------------------------------------------------------------
-; Case B: BG1 Dirty-Column DMA + Synchronized BG12NBA Flip & OAM Latch
+; Case B: Locked 30.00 FPS 2-VBlank Split-DMA & Synchronized Atomic Flip
+;   - VBlank 1 (cb_dma_state == CB_DMA_PENDING_NEW = 1):
+;       * Loads 32-bit dirty_col_mask from CB_OUT[target_out]
+;       * Latches Ferrari CHR pose target (streamed atomically with OAM on VBlank 2!)
+;       * DMAs Pass 2 OBJ Traffic Arena into INACTIVE OBJ VRAM ($CC00/$D600)
+;       * DMAs first <= 16 BG1 dirty cols (<= 5,120 B, Tiles 1..10) into INACTIVE BG1 VRAM
+;       * Transitions cb_dma_state = CB_DMA_CONTINUING (2) WITHOUT flipping yet!
+;   - VBlank 2 (cb_dma_state == CB_DMA_CONTINUING = 2):
+;       * DMAs remaining <= 16 BG1 dirty cols (<= 5,120 B) into INACTIVE BG1 VRAM
+;       * DMAs Ferrari CHR (<= 2,048 B, never deferred!), OAM (544 B), CGRAM, HUD
+;       * Flushes any deferred HDMA mirror tail (0 B steady state)
+;       * Atomically flips BG12NBA + CH1..CH4 HDMA + OAM on the exact same VBlank!
+;       * Resets cb_dma_state = CB_DMA_IDLE (0)
 ; ------------------------------------------------------------------------------
 @handle_bg1_dma:
         lda     z:cb_dma_target_out
@@ -328,129 +369,52 @@ cb_virq_blank_fastrom:
 @bg1_got_out:
         stx     z:cb_irq_out_off
 
-        ; If freshly submitted (state == 1), read 32-bit dirty_col_mask from CB_OUT
         lda     z:cb_dma_state
         cmp     #CB_DMA_PENDING_NEW
-        bne     @mask_loaded
+        bne     @handle_bg1_half2
+
+        ; --- VBlank 1 (Half 1): Load dirty mask, queue Ferrari CHR, DMA OBJ + <=16 BG1 cols ---
         RW a16
         lda     f:$700000 + CB_OUT_DIRTY_LO_OFF,x
         sta     z:cb_dma_pending_lo
         lda     f:$700000 + CB_OUT_DIRTY_HI_OFF,x
         sta     z:cb_dma_pending_hi
         RW a8
-        lda     #CB_DMA_CONTINUING
-        sta     z:cb_dma_state
 
-@mask_loaded:
-        ; Popcount all 32 dirty bits (4 FastROM LUT reads -> 0..32)
-        lda     #$00
-        xba
-        lda     z:cb_dma_pending_lo
-        tax
-        lda     a:cb_popcnt_lut,x
-        sta     z:cb_irq_rem_cols
-        lda     z:cb_dma_pending_lo+1
-        tax
-        lda     a:cb_popcnt_lut,x
-        clc
-        adc     z:cb_irq_rem_cols
-        sta     z:cb_irq_rem_cols
-        lda     z:cb_dma_pending_hi
-        tax
-        lda     a:cb_popcnt_lut,x
-        clc
-        adc     z:cb_irq_rem_cols
-        sta     z:cb_irq_rem_cols
-        lda     z:cb_dma_pending_hi+1
-        tax
-        lda     a:cb_popcnt_lut,x
-        clc
-        adc     z:cb_irq_rem_cols
-        sta     z:cb_irq_rem_cols
-
-        ; Peek Ferrari pose in CB_OUT::oam_latch to detect pose change
-        ldx     z:cb_irq_out_off
+        ; Peek Ferrari pose in CB_OUT::oam_latch now (before Odd Frame Tick #1 runs!)
         lda     f:$700000 + CB_OUT_OAM_LATCH_OFF + CbOamLatch::ferrari_pose,x
         cmp     #CB_FERRARI_POSE_COUNT
         bcc     @pose_ok
         lda     #$00
 @pose_ok:
         cmp     z:cb_ferrari_vram_pose
-        beq     @decide_budget
+        beq     @half1_dmas
         sta     z:cb_ferrari_target_pose
         lda     #$01
         sta     z:cb_ferrari_chr_pending
 
-@decide_budget:
-        ; Enforce <= 20 cols steady-state cap / <= 16 cols on Ferrari CHR flip frames
-        ; (strictly within frozen cb_abi.i <=24/<=20 ceilings for V <= 11 late=0!).
-        ; Ferrari CHR ONLY streams atomically on flip frames (do_flip == 1) so VRAM $C000
-        ; and pre-staged Shadow OAM always commit together on the exact same VBlank!
-        stz     z:cb_irq_do_ferrari
-        lda     #CB_IRQ_SAFE_CAP_STEADY         ; Safe steady cap = 20 cols
+@half1_dmas:
+        ; DMA Pass 2 OBJ Traffic Arena into INACTIVE OBJ VRAM ($CC00/$D600) on VBlank 1
+        jsr     _cb_dma_obj_arena_if_pending
+
+        ; DMA first <= 16 BG1 dirty columns (<= 5,120 B = ~32 sl) into INACTIVE BG1 VRAM
+        lda     #CB_IRQ_30HZ_HALF1_CAP
         sta     z:cb_irq_col_cap
+        jsr     _cb_dma_bg1_dirty_cols
 
-        ; If rem_cols > 20, this VBlank is split half-1 (do_flip=0): transfer full 20 cols,
-        ; keep do_ferrari=0 (half-2 will have <=12 cols and stream Ferrari CHR + flip!)
-        lda     z:cb_irq_rem_cols
-        cmp     #(CB_IRQ_SAFE_CAP_STEADY + 1)
-        bcs     @check_flip
+        ; Always advance to VBlank 2 (locked 30.00 fps cadence; never flip on VBlank 1!)
+        lda     #CB_DMA_CONTINUING
+        sta     z:cb_dma_state
+        brl     @finish_virq_blank
 
-        lda     z:cb_ferrari_chr_pending
-        beq     @check_flip
-
-        lda     z:cb_irq_rem_cols
-        cmp     #(CB_IRQ_SAFE_CAP_FERRARI + 1)  ; <= 16?
-        bcc     @allow_ferrari_chr
-
-        ; 17..20 col burst with pending pose change:
-        ;   - First frame (deferred==0): defer CHR 1 frame, flip at 20 cols with old pose
-        ;   - Already deferred (!=0): split 16 + (1..4) so half-2 commits CHR + OAM atomically
-        lda     z:cb_ferrari_chr_deferred
-        bne     @force_chr_split
-        inc     z:cb_ferrari_chr_deferred
-        bra     @check_flip
-
-@force_chr_split:
-        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols on half-1 (do_flip=0), <=4 on half-2!
+        ; --- VBlank 2 (Half 2 + Atomic Flip): Complete BG1 cols, Ferrari CHR, HDMA, OAM, CGRAM ---
+@handle_bg1_half2:
+        ; 1) Complete all remaining BG1 dirty columns (<= 16 cols <= 5,120 B = ~32 sl)
+        lda     #CB_IRQ_30HZ_HALF2_CAP
         sta     z:cb_irq_col_cap
-        bra     @check_flip
+        jsr     _cb_dma_bg1_dirty_cols
 
-@allow_ferrari_chr:
-        lda     #$01
-        sta     z:cb_irq_do_ferrari
-        lda     #CB_IRQ_SAFE_CAP_FERRARI        ; 16 cols + <=1.5 KB Ferrari CHR -> do_flip=1
-        sta     z:cb_irq_col_cap
-
-@check_flip:
-        stz     z:cb_irq_do_flip
-        lda     z:cb_irq_rem_cols
-        cmp     z:cb_irq_col_cap
-        beq     @will_flip
-        bcc     @will_flip
-
-        ; Rare >20 (or deferred >16) col wipe: split cleanly across 2 frames!
-        RW a16
-        inc     z:cb_dma_split_count
-        RW a8
-        bra     @run_dmas
-
-@will_flip:
-        lda     #$01
-        sta     z:cb_irq_do_flip
-
-@run_dmas:
-        ; Step 1: Synchronized Flip (atomic Ferrari CHR + BG12NBA + CH1..CH4 HDMA + OAM DMA)
-        ; NOTE: cb_latch_ferrari_oam runs in active display (cb_main_frame_60hz) before
-        ; submit, keeping VBlank DMA strictly <= V=11 (late == 0)!
-        lda     z:cb_irq_do_flip
-        beq     @after_flip
-
-        lda     z:cb_irq_do_ferrari
-        beq     @after_fchr
-        jsl     cb_oam_dma_ferrari_chr
-@after_fchr:
-
+        ; 2) Atomic Flip: BG12NBA + HDMA WRAM buffer + Ferrari CHR + OAM + CGRAM
         lda     z:cb_dma_target_buf
         and     #$01
         sta     z:cb_bg1_front_buf
@@ -462,34 +426,32 @@ cb_virq_blank_fastrom:
 @wr_nba:
         sta     BG12NBA
 
+        ; Complete any deferred HDMA mirror tail bytes (0 B steady state on 30 fps Odd Frame!)
+        lda     z:cb_hdma_mir_rem+1
+        sta     z:cb_irq_mir_flushed
+        jsl     cb_hdma_flush_mirror_vblank
+
         lda     z:cb_dma_target_out
         and     #$01
         sta     z:cb_front_buf
         jsl     cb_hdma_select_buffer
         stz     z:cb_road_flip_pending
 
-        ; OAM DMA (544 B, ~3.6 sl) commits pre-staged Ferrari + Smoke + HUD OAM atomically!
+        ; Stream Ferrari CHR unconditionally alongside OAM flip (zero deferral, zero 1-frame mismatch!)
+        lda     z:cb_ferrari_chr_pending
+        beq     @after_fchr
+        jsl     cb_oam_dma_ferrari_chr
+@after_fchr:
+        ; Safety fallback if OBJ arena wasn't pending on VBlank 1
+        jsr     _cb_dma_obj_arena_if_pending
+        ; OAM DMA (544 B, ~3.3 sl) commits pre-staged Ferrari + Traffic + Smoke OAM atomically!
         jsr     _cb_dma_oam_if_dirty
-
-@after_flip:
-        ; Step 3: CGRAM palette update (<= 238 B when dirty)
+        ; CGRAM palette update (<= 238 B when dirty)
         jsl     cb_pal_dma_vblank
 
-        ; Step 4: FastROM LUT-driven BG1 Dirty-Column DMA (zero SEP/REP, zero per-col mask RMW!)
-        jsr     _cb_dma_bg1_dirty_cols
-
-        ; If all 32 dirty bits are now cleared, transition state machine back to IDLE
-        RW a16
-        lda     z:cb_dma_pending_lo
-        ora     z:cb_dma_pending_hi
-        bne     @still_splitting
-        RW a8
+        ; Done with 2-VBlank 30 fps frame -> return to IDLE (state 0) so Even Frame launches immediately!
         stz     z:cb_dma_state
-        bra     @finish_virq_blank
-@still_splitting:
-        RW_assume a16
-        RW a8
-        bra     @finish_virq_blank
+        brl     @finish_virq_blank
 
 @gsu_busy_fallback:
         jsr     _cb_dma_oam_if_dirty
@@ -500,6 +462,8 @@ cb_virq_blank_fastrom:
         ; Skipped on split half-1 (cb_dma_state != 0) to maximize BG1 split burst bandwidth!
         lda     z:cb_dma_state
         bne     @hud_clean
+        lda     z:cb_irq_mir_flushed
+        bne     @hud_clean                      ; Defer 152 B HUD 1 frame when mirror tail ran
         lda     z:cb_hud_dirty
         beq     @hud_clean
         jsl     cb_hud_dma_vblank
@@ -514,7 +478,7 @@ cb_virq_blank_fastrom:
         and     #$01
         sta     z:cb_dma_end_scanline+1
 
-        ; Re-arm Top Display H/V-IRQ (V=16, H=296) as safety fallback (NMI also arms it)
+        ; Re-arm Top Display H/V-IRQ (V=24, H=104) as safety fallback (NMI also arms it)
         ldx     #.loword(cb_virq_display)
         stx     z:SFX_irq_jml+1
         lda     #^cb_virq_display
@@ -523,11 +487,63 @@ cb_virq_blank_fastrom:
         stx     VTIMEL
         ldx     #CB_IRQ_DISP_H
         stx     HTIMEL
-
-        RW a16
-        inc     z:cb_virq_blank_count
-        RW a8
         rtl
+
+; ------------------------------------------------------------------------------
+; _cb_dma_obj_arena_if_pending (FastROM — A8, I16, DB=$80)
+; Single-contiguous DMA7 transfer of Pass 2 SuperFX OBJ Traffic Arena
+; ($70:D800 -> VRAM $CC00 or $70:E400 -> VRAM $D600, obj_tile_rows * 512 B <= 2,560 B).
+; ------------------------------------------------------------------------------
+_cb_dma_obj_arena_if_pending:
+        RW_assume a8i16
+        lda     z:cb_obj_dma_pending
+        beq     @obj_clean
+        stz     z:cb_obj_dma_pending
+
+        lda     z:cb_obj_dma_rows
+        beq     @obj_flip_only
+        cmp     #6
+        bcc     @obj_rows_ok
+        lda     #5
+@obj_rows_ok:
+        ; Byte length = rows * 512 = rows << 9 (hi byte = rows << 1, lo byte = 0)
+        asl     a
+        xba
+        lda     #$00                            ; A16 = rows * 512 ($0200..$0A00)
+        RW a16
+        sta     DAS7L
+        RW a8
+
+        lda     z:cb_obj_dma_buf
+        and     #$01
+        bne     @obj_buf1
+        ldx     #CB_SRAM_OBJ_FB0_OFF            ; $D800
+        stx     A1T7L
+        ldx     #(CB_VRAM_OBJ_ARENA0 >> 1)      ; $6600 word addr ($CC00 byte)
+        bra     @obj_fire
+@obj_buf1:
+        ldx     #CB_SRAM_OBJ_FB1_OFF            ; $E400
+        stx     A1T7L
+        ldx     #(CB_VRAM_OBJ_ARENA1 >> 1)      ; $6B00 word addr ($D600 byte)
+@obj_fire:
+        stx     VMADDL
+        lda     #^CB_OBJ_FB0_LONG               ; Bank $70
+        sta     A1B7
+        lda     #$80
+        sta     VMAINC
+        lda     #DMA_TRANS_2_LH
+        sta     DMAP7
+        lda     #<VMDATAL
+        sta     BBAD7
+        lda     #DMA7_ON
+        sta     MDMAEN
+
+@obj_flip_only:
+        lda     z:cb_obj_dma_buf
+        and     #$01
+        sta     z:cb_obj_front_buf
+@obj_clean:
+        rts
 
 ; ------------------------------------------------------------------------------
 ; _cb_dma_oam_if_dirty (FastROM — A8, I16, DB=$80)
@@ -601,9 +617,9 @@ _cb_dma_bg1_dirty_cols:
         sta     VMADDL
         lda     a:_cb_src_fb0_lo,x
         sta     A1T7L
-        lda     #CB_COL_DMA_BYTES
+        lda     #CB_COL_ACTIVE_DMA_BYTES
         sta     DAS7L
-        sty     MDMAEN                          ; Trigger 384 B DMA7 (ZERO SEP/REP!)
+        sty     MDMAEN                          ; Trigger 256 B DMA7 (tiles 3..10)
         inx
         inx
         dec     z:cb_irq_cols_left
@@ -634,7 +650,7 @@ _cb_dma_bg1_dirty_cols:
         sta     VMADDL
         lda     a:_cb_src_fb0_hi,x
         sta     A1T7L
-        lda     #CB_COL_DMA_BYTES
+        lda     #CB_COL_ACTIVE_DMA_BYTES
         sta     DAS7L
         sty     MDMAEN
         inx
@@ -673,7 +689,7 @@ _cb_dma_bg1_dirty_cols:
         sta     VMADDL
         lda     a:_cb_src_fb1_lo,x
         sta     A1T7L
-        lda     #CB_COL_DMA_BYTES
+        lda     #CB_COL_ACTIVE_DMA_BYTES
         sta     DAS7L
         sty     MDMAEN
         inx
@@ -706,7 +722,7 @@ _cb_dma_bg1_dirty_cols:
         sta     VMADDL
         lda     a:_cb_src_fb1_hi,x
         sta     A1T7L
-        lda     #CB_COL_DMA_BYTES
+        lda     #CB_COL_ACTIVE_DMA_BYTES
         sta     DAS7L
         sty     MDMAEN
         inx
@@ -759,6 +775,10 @@ cb_ppu_virq_init_state:
         stz     z:cb_dma_pending_hi+1
         stz     z:cb_road_flip_pending
         stz     z:cb_road_flip_buf
+        stz     z:cb_obj_front_buf
+        stz     z:cb_obj_dma_pending
+        stz     z:cb_obj_dma_buf
+        stz     z:cb_obj_dma_rows
         stz     z:cb_dma_last_cols
         stz     z:cb_dma_split_count
         stz     z:cb_dma_split_count+1
@@ -796,6 +816,28 @@ cb_ppu_submit_road_only_frame:
         sta     z:cb_road_flip_buf
         lda     #$01
         sta     z:cb_road_flip_pending
+        cli
+        RW_pull
+        rtl
+
+; ------------------------------------------------------------------------------
+; cb_ppu_submit_obj_arena
+; Queues a Pass 2 SuperFX OBJ Traffic Arena VBlank DMA ($70:D800/$E400 -> $CC00/$D600).
+; In:  A (8-bit) = obj_buf (0 or 1), X (low 8) = obj_tile_rows (0..5)
+; ------------------------------------------------------------------------------
+cb_ppu_submit_obj_arena:
+        RW_push set:a8i16
+        sei
+        and     #$01
+        sta     z:cb_obj_dma_buf
+        txa
+        cmp     #6
+        bcc     @rows_ok
+        lda     #5
+@rows_ok:
+        sta     z:cb_obj_dma_rows
+        lda     #$01
+        sta     z:cb_obj_dma_pending
         cli
         RW_pull
         rtl

@@ -17,11 +17,19 @@
 
 .include "cb_ppu_defs.i"
 
-CB_HDMA_MIRROR_BYTES    = CB_OUT_DIRTY_LO_OFF   ; $0AC0 = 2,752 bytes (CH1+CH2+CH3+CH4)
-CB_HDMA_MODE3_HI_OFF    = 391                   ; Byte offset of Y=96 in Mode 3 table
-CB_HDMA_MODE1_HI_OFF    = 197                   ; Byte offset of Y=96 in Mode 1 table
-CB_HDMA_MODE3_END_OFF   = 775                   ; Byte offset of $00 terminator in Mode 3
-CB_HDMA_MODE1_END_OFF   = 389                   ; Byte offset of $00 terminator in Mode 1
+CB_HDMA_MIRROR_BYTES    = (CB_OUT_CH4_OFF + CB_HDMA_MODE1_END_OFF + 1) ; $0A96 = 2,710 bytes (exact CH1..CH4 end!)
+CB_HDMA_CH1_BYTES       = (CB_HDMA_MODE3_END_OFF + 1)                  ; $02C8 = 712 bytes (CH1 only)
+CB_HDMA_CH3_BYTES       = (CB_HDMA_MODE3_END_OFF + 1)                  ; $02C8 = 712 bytes (CH3 only)
+CB_HDMA_CH234_BYTES     = (CB_HDMA_MIRROR_BYTES - CB_OUT_CH2_OFF)      ; $0786 = 1,926 bytes (CH2..CH4 contiguous)
+CB_HDMA_MIRROR_CHUNK    = $0100                 ; 256 B (~1.8 sl) IRQ-safe DMA6 chunk!
+CB_HDMA_TOP_SKIP        = (CB_ACTIVE_START_V - 1) ; 24 top forced-blank lines (V=1..24)
+CB_HDMA_HALF_LINES      = (CB_SCREEN_H / 2)     ; 88 continuous lines per block (88+88=176)
+CB_HDMA_MODE3_HI_HDR    = (6 + (CB_HDMA_HALF_LINES * 4))       ; 358: $80|88 header for Y=88
+CB_HDMA_MODE3_HI_OFF    = (CB_HDMA_MODE3_HI_HDR + 1)           ; 359: Byte offset of Y=88 in Mode 3
+CB_HDMA_MODE3_END_OFF   = (CB_HDMA_MODE3_HI_OFF + (CB_HDMA_HALF_LINES * 4)) ; 711: $00 terminator
+CB_HDMA_MODE1_HI_HDR    = (4 + (CB_HDMA_HALF_LINES * 2))       ; 180: $80|88 header for Y=88
+CB_HDMA_MODE1_HI_OFF    = (CB_HDMA_MODE1_HI_HDR + 1)           ; 181: Byte offset of Y=88 in Mode 1
+CB_HDMA_MODE1_END_OFF   = (CB_HDMA_MODE1_HI_OFF + (CB_HDMA_HALF_LINES * 2)) ; 357: $00 terminator
 
 ; ==============================================================================
 ; EXRAM ($7F:0000): Double-Buffered WRAM Mirror of CB_OUT0 / CB_OUT1 HDMA Tables
@@ -61,6 +69,18 @@ cb_hdma_r0_vbase:       .res 4          ; +0 light, +2 dark (CB_BG2_ROAD0_* - 17
 cb_hdma_r1_vconst:      .res 4          ; +0 light, +2 dark ((CB_BG3_ROAD1_* - 17 - horz_y) & $03FF)
 cb_hdma_gnd_cols:       .res 4          ; +0 gnd_lt, +2 gnd_dk
 cb_hdma_seg_end_dy2:    .res 2          ; Loop limit for road segment (96-horz_y)*2 or (192-horz_y)*2
+cb_hdma_mir_src:        .res 2          ; Deferred VBlank DMA6 mirror tail: Bank $70 src
+cb_hdma_mir_dst:        .res 2          ; Deferred VBlank DMA6 mirror tail: Bank $7F dst
+cb_hdma_mir_rem:        .res 2          ; Deferred VBlank DMA6 mirror tail: bytes left (0=done)
+cb_hdma_mir_valid_mask: .res 1          ; Bit 0/1: WRAM buf 0/1 matches cb_hdma_mir_sig
+
+.segment "LORAM"
+cb_hdma_mir_sig:        .res 60         ; Snapshot of CB_DESC_LONG+$20..+$5B (30 ORoad/sky/gnd words)
+cb_hdma_mir_sig_st:     .res 4          ; +0: stage_id ($08), +2: split_state ($5E)
+cb_hdma_mir2_src:       .res 2          ; Optional 2nd deferred VBlank DMA6 range: Bank $70 src
+cb_hdma_mir2_dst:       .res 2          ; Optional 2nd deferred VBlank DMA6 range: Bank $7F dst
+cb_hdma_mir2_rem:       .res 2          ; Optional 2nd deferred VBlank DMA6 range: bytes left (0=none)
+cb_hdma_ch24_r0_mask:   .res 1          ; Bit 0/1: WRAM buf 0/1 already has single-road CH2 & CH4
 
 ; ==============================================================================
 ; RODATA: Static CH0 2x1 HDMA Mosaic Table & Road Perspective LUTs
@@ -68,25 +88,25 @@ cb_hdma_seg_end_dy2:    .res 2          ; Loop limit for road segment (96-horz_y
 .segment "RODATA"
 
 ; Static ROM CH0 HDMA Table: BG1 2x1 HDMA Mosaic ($210D/$210E, Mode 3: 4 B/line)
-;   - 16 non-repeat forced-blank lines (V = 1..16): dummy HOFS=0, VOFS=0
-;   - 96 continuous lines (V = 17..112): N = 0..47 (even: HOFS=0, odd: HOFS=1, VOFS=(-17-N))
-;   - 96 continuous lines (V = 113..208): N = 48..95
+;   - 24 non-repeat forced-blank lines (V = 1..24): dummy HOFS=0, VOFS=0
+;   - 88 continuous lines (V = 25..112): N = 0..43 (even: HOFS=0, odd: HOFS=1, VOFS=(-25-N))
+;   - 88 continuous lines (V = 113..200): N = 44..87
 ;   - $00 terminator
 .macro _cb_ch0_pair n_idx
-        .word $0000, (.loword(-17 - (n_idx)) & $03FF)   ; Even active scanline 2N (HOFS=0)
-        .word $0001, (.loword(-17 - (n_idx)) & $03FF)   ; Odd  active scanline 2N+1 (HOFS=1)
+        .word $0000, (.loword(-CB_ACTIVE_START_V - (n_idx)) & $03FF) ; Even active scanline 2N (HOFS=0)
+        .word $0001, (.loword(-CB_ACTIVE_START_V - (n_idx)) & $03FF) ; Odd  active scanline 2N+1 (HOFS=1)
 .endmac
 
 cb_hdma_ch0_mosaic:
-        .byte 16                                        ; Skip 16 top forced-blank lines (V=1..16)
+        .byte CB_HDMA_TOP_SKIP                          ; Skip 24 top forced-blank lines (V=1..24)
         .word $0000, $0000
-        .byte $80 | 96                                  ; 96 continuous lines: V = 17..112 (N=0..47)
-        .repeat 48, n_lo
+        .byte $80 | CB_HDMA_HALF_LINES                  ; 88 continuous lines: V = 25..112 (N=0..43)
+        .repeat (CB_HDMA_HALF_LINES / 2), n_lo
             _cb_ch0_pair n_lo
         .endrepeat
-        .byte $80 | 96                                  ; 96 continuous lines: V = 113..208 (N=48..95)
-        .repeat 48, n_hi
-            _cb_ch0_pair (48 + n_hi)
+        .byte $80 | CB_HDMA_HALF_LINES                  ; 88 continuous lines: V = 113..200 (N=44..87)
+        .repeat (CB_HDMA_HALF_LINES / 2), n_hi
+            _cb_ch0_pair ((CB_HDMA_HALF_LINES / 2) + n_hi)
         .endrepeat
         .byte $00                                       ; End of HDMA table
 
@@ -169,6 +189,9 @@ cb_hdma_init:
         ; CH4: WH0/WH1 Mode 1 (Window 1 normal mask on BG2 for dual-road merges)
         HDMA_set_absolute 4, HDMA_TRANS_2_LH,   WH0,     (cb_wram_hdma0 + CB_OUT_CH4_OFF)
 
+        RW a16
+        stz     z:cb_hdma_mir_rem
+        RW a8
         RW_pull
         rtl
 
@@ -208,39 +231,39 @@ _cb_init_one_out_headers:
         RW a8
 
         ; --- CH1 ($0000), CH2 ($0310), CH3 ($0620) Mode 3 headers ---
-        lda     #16
+        lda     #CB_HDMA_TOP_SKIP
         sta     a:CB_OUT_CH1_OFF + 0,x
         sta     a:CB_OUT_CH2_OFF + 0,x
         sta     a:CB_OUT_CH3_OFF + 0,x
-        lda     #($80 | 96)
+        lda     #($80 | CB_HDMA_HALF_LINES)
         sta     a:CB_OUT_CH1_OFF + 5,x
-        sta     a:CB_OUT_CH1_OFF + 390,x
+        sta     a:CB_OUT_CH1_OFF + CB_HDMA_MODE3_HI_HDR,x
         sta     a:CB_OUT_CH2_OFF + 5,x
-        sta     a:CB_OUT_CH2_OFF + 390,x
+        sta     a:CB_OUT_CH2_OFF + CB_HDMA_MODE3_HI_HDR,x
         sta     a:CB_OUT_CH3_OFF + 5,x
-        sta     a:CB_OUT_CH3_OFF + 390,x
+        sta     a:CB_OUT_CH3_OFF + CB_HDMA_MODE3_HI_HDR,x
         stz     a:CB_OUT_CH1_OFF + CB_HDMA_MODE3_END_OFF,x
         stz     a:CB_OUT_CH2_OFF + CB_HDMA_MODE3_END_OFF,x
         stz     a:CB_OUT_CH3_OFF + CB_HDMA_MODE3_END_OFF,x
 
         ; --- CH4 ($0930) Mode 1 headers + disabled Window 1 (WH0=$FF, WH1=$00) ---
-        lda     #16
+        lda     #CB_HDMA_TOP_SKIP
         sta     a:CB_OUT_CH4_OFF + 0,x
         lda     #$FF
         sta     a:CB_OUT_CH4_OFF + 1,x
         stz     a:CB_OUT_CH4_OFF + 2,x
-        lda     #($80 | 96)
+        lda     #($80 | CB_HDMA_HALF_LINES)
         sta     a:CB_OUT_CH4_OFF + 3,x
-        sta     a:CB_OUT_CH4_OFF + 196,x
+        sta     a:CB_OUT_CH4_OFF + CB_HDMA_MODE1_HI_HDR,x
         stz     a:CB_OUT_CH4_OFF + CB_HDMA_MODE1_END_OFF,x
 
-        ; Fill all 192 CH4 lines with disabled window ($FF, $00)
+        ; Fill all 176 CH4 lines with disabled window ($FF, $00)
         RW a16
         txa
         clc
         adc     #(CB_OUT_CH4_OFF + 4)
         tay
-        ldx     #96
+        ldx     #CB_HDMA_HALF_LINES
         lda     #$00FF                          ; lo=$FF (WH0), hi=$00 (WH1)
 @ch4_lo:
         sta     a:$0000,y
@@ -248,8 +271,8 @@ _cb_init_one_out_headers:
         iny
         dex
         bne     @ch4_lo
-        iny                                     ; Skip byte 196 ($80|96)
-        ldx     #96
+        iny                                     ; Skip byte 180 ($80|88)
+        ldx     #CB_HDMA_HALF_LINES
 @ch4_hi:
         sta     a:$0000,y
         iny
@@ -287,41 +310,360 @@ cb_hdma_init_empty_tables:
 ; cb_hdma_mirror_sram_to_wram
 ; Copies 2,752 B ($0AC0) of CH1..CH4 HDMA tables from Bank $70 CB_OUT[buf] into
 ; EXRAM ($7F) cb_wram_hdma[buf] via General DMA Channel 6 (DMA6_ON = $40) ->
-; WMDATA ($2180) (~16 scanlines = 1.02 ms; saves ~93 sl vs CPU copy loop).
-; Channel 6 is strictly independent from HDMA CH0..CH4 ($1F) & VBlank DMA7 ($80).
+; WMDATA ($2180) in <= 256 B (~1.55 sl) IRQ-safe chunks!
+; Guards each chunk with an atomic SLHV+OPVCT scanline check whenever IRQs are
+; armed (SFX_nmitimen != 0), spinning across danger windows [20..25] (V=24 IRQ)
+; and [196..204] (V=200 IRQ) so DMA6 NEVER delays V=200 (bot_blank == 0) or
+; V=24 (vb == vd == fc)!
 ; In:       A (8-bit) = buffer index (0 -> OUT0/wram0, 1 -> OUT1/wram1)
 ; Preconditions: GSU_SCMR = $00 (RAN/RON cleared), DB = $80.
-; Clobbers: A, X
+; Clobbers: A, X, Y, ZPAD+0..ZPAD+5
+; ------------------------------------------------------------------------------
+; cb_hdma_flush_mirror_vblank (CODE — A8, I16, DB=$80)
+; Completes any deferred HDMA mirror tail bytes inside cb_virq_blank forced
+; blank (INIDISP=$80, HDMAEN=$00, GSU_SCMR=$00) before cb_hdma_select_buffer!
+; Fast-path when cb_hdma_mir_rem == 0 (99% of frames): 4 instructions.
+; ------------------------------------------------------------------------------
+cb_hdma_flush_mirror_vblank:
+        RW_push set:a8i16
+        ldy     z:cb_hdma_mir_rem
+        beq     @flush_done
+        ldx     z:cb_hdma_mir_src
+        stx     A1T6L
+        lda     #^CB_OUT0_LONG                  ; Bank $70 (FX3 SRAM)
+        sta     A1B6
+        ldx     z:cb_hdma_mir_dst
+        stx     WMADDL
+        lda     #$01
+        sta     WMADDH                          ; WRAM Bank $7F
+        ldx     #((<WMDATA << 8) | DMA_DIR_MEM_TO_PPU | DMA_TRANS_1 | DMA_INCREMENT)
+        stx     DMAP6
+        sty     DAS6L
+        lda     #DMA6_ON
+        sta     MDMAEN
+        RW a16
+        stz     z:cb_hdma_mir_rem
+        RW a8
+
+        ; Optional 2nd range (CH3 or CH2..CH4 when Pass 1 deferred before finishing CH1)
+        ldy     a:cb_hdma_mir2_rem
+        beq     @flush_done
+        ldx     a:cb_hdma_mir2_src
+        stx     A1T6L
+        ldx     a:cb_hdma_mir2_dst
+        stx     WMADDL
+        lda     #$01
+        sta     WMADDH
+        sty     DAS6L
+        lda     #DMA6_ON
+        sta     MDMAEN
+        RW a16
+        stz     a:cb_hdma_mir2_rem
+        RW a8
+@flush_done:
+        RW_pull
+        rtl
+
+; ------------------------------------------------------------------------------
+; cb_hdma_mirror_sram_to_wram
+; Copies CH1..CH4 HDMA tables from Bank $70 CB_OUT[buf] into EXRAM ($7F)
+; cb_wram_hdma[buf] via General DMA Channel 6 -> WMDATA in <= 256 B IRQ-safe chunks.
+;   - Static-road skip: skips DMA6 completely when all 32 ORoad/sky/ground/stage
+;     words in CannonballSceneDesc match cb_hdma_mir_sig (e.g. GET READY!).
+;   - Single-road fast path: when road_ctrl is CB_ROAD_R0 / CB_ROAD_R0_SPLIT and
+;     WRAM buf already holds single-road CH2 & CH4, copies ONLY CH1 (712 B) +
+;     CH3 (712 B) = 1,424 B instead of 2,638 B (-46% DMA6 & VBlank tail!).
+;   - V in [194..201]: defers remaining bytes (1 or 2 ranges) to V=200 VBlank.
+; In:       A (8-bit) = buffer index (0 -> OUT0/wram0, 1 -> OUT1/wram1)
+; Preconditions: GSU_SCMR = $00 (RAN/RON cleared), DB = $80.
+; Clobbers: A, X, Y, ZPAD+0..ZPAD+5
 ; ------------------------------------------------------------------------------
 cb_hdma_mirror_sram_to_wram:
         RW_push set:a8i16
         and     #$01
+        pha                                     ; Save buf (0 or 1) at 1,s
+
+        ; Static-road mirror skip (e.g. GET READY! stationary Start Line -> 0.02 ms!):
+        ; Skip DMA6 only when live display is active, no palette crossfade is running,
+        ; stage_id ($08), split_state ($5E), and all 30 road/sky/ground words ($20..$5B)
+        ; match cb_hdma_mir_sig, AND this WRAM buffer bit is valid!
+        lda     z:SFX_nmitimen
+        beq     @mir_sig_inval
+        lda     z:cb_pal_fade_active
+        bne     @mir_sig_inval
+        RW a16
+        ; Ultra-fast 1-word fail-fast on road_pos_lo ($20): on 99% of moving frames
+        ; (Race Launch, Attract, driving), road_pos_lo changes every frame -> skip the
+        ; 30-word SlowRAM $70 signature copy in 6 instructions (0.005 ms vs 0.35 ms!)
+        lda     f:CB_DESC_LONG + $20
+        cmp     a:cb_hdma_mir_sig + 0
+        beq     @mir_sig_full_cmp
+        sta     a:cb_hdma_mir_sig + 0
+        RW a8
+        stz     z:cb_hdma_mir_valid_mask
+        bra     @mir_go_buf
+
+@mir_sig_full_cmp:
+        RW_assume a16
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::stage_id
+        cmp     a:cb_hdma_mir_sig_st + 0
+        bne     @mir_sig_update
+        lda     f:CB_DESC_LONG + CB_DESC_SPLIT_STATE
+        cmp     a:cb_hdma_mir_sig_st + 2
+        bne     @mir_sig_update
+        ldx     #$0002
+@mir_sig_cmp:
+        lda     f:CB_DESC_LONG + $20,x
+        cmp     a:cb_hdma_mir_sig,x
+        bne     @mir_sig_update
+        inx
+        inx
+        cpx     #60
+        bcc     @mir_sig_cmp
+        RW a8
+        ; Road signature matches! Check if target WRAM buffer bit (1 or 2) is already valid
+        lda     1,s
+        inc     a                               ; 1 for buf0, 2 for buf1
+        bit     z:cb_hdma_mir_valid_mask
+        bne     @mir_static_hit
+        ora     z:cb_hdma_mir_valid_mask
+        sta     z:cb_hdma_mir_valid_mask
+        bra     @mir_go_buf
+
+@mir_static_hit:
+        pla
+        RW a16
+        stz     z:cb_hdma_mir_rem
+        stz     a:cb_hdma_mir2_rem
+        brl     @mirror_done_a16
+
+@mir_sig_update:
+        RW_assume a16
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::stage_id
+        sta     a:cb_hdma_mir_sig_st + 0
+        lda     f:CB_DESC_LONG + CB_DESC_SPLIT_STATE
+        sta     a:cb_hdma_mir_sig_st + 2
+        ldx     #$0000
+@mir_sig_cpy:
+        lda     f:CB_DESC_LONG + $20,x
+        sta     a:cb_hdma_mir_sig,x
+        inx
+        inx
+        cpx     #60
+        bcc     @mir_sig_cpy
+        RW a8
+        lda     1,s
+        inc     a                               ; Mark ONLY this buffer bit valid after copy
+        sta     z:cb_hdma_mir_valid_mask
+        bra     @mir_go_buf
+
+@mir_sig_inval:
+        RW_assume a8
+        stz     z:cb_hdma_mir_valid_mask
+
+@mir_go_buf:
+        ; Keep buf (0 or 1) on stack (1,s) while setting base pointers
+        lda     1,s
         bne     @mirror_buf1
 
         ; Source: CB_OUT0 ($70:0600) -> Dest: cb_wram_hdma0 ($7F:0000)
         ldx     #CB_SRAM_OUT0_OFF
-        stx     A1T6L
+        stx     z:ZPAD+0
         ldx     #.loword(cb_wram_hdma0)
-        bra     @do_dma6
+        bra     @mirror_init
 
 @mirror_buf1:
         ; Source: CB_OUT1 ($70:1100) -> Dest: cb_wram_hdma1 ($7F:0B00)
         ldx     #CB_SRAM_OUT1_OFF
-        stx     A1T6L
+        stx     z:ZPAD+0
         ldx     #.loword(cb_wram_hdma1)
 
-@do_dma6:
+@mirror_init:
+        stx     z:ZPAD+2
+        ldx     #CB_HDMA_CH1_BYTES              ; Pass 1: exact CH1 (712 B)
+        stx     z:ZPAD+4
+        ldx     #$0000
+        stx     z:cb_hdma_mir_rem
+
+        ; Select Pass 2: CH3 only (712 B) on steady single-road R0 frames, else CH2..CH4 (1,926 B)!
+        pla                                     ; A = buf (0 or 1)
+        inc     a                               ; A = buf_bit (1 or 2)
+        pha
+        lda     z:SFX_nmitimen
+        beq     @mir_full_ch24
+        lda     f:CB_DESC_LONG + CannonballSceneDesc::road_ctrl
+        cmp     #CB_ROAD_R0
+        beq     @mir_is_r0
+        cmp     #CB_ROAD_R0_SPLIT
+        bne     @mir_full_ch24
+@mir_is_r0:
+        lda     1,s                             ; buf_bit (1 or 2)
+        bit     a:cb_hdma_ch24_r0_mask
+        bne     @mir_fast_ch3_only
+        ; First single-road frame for this buffer: copy CH2..CH4 once and set bit!
+        ora     a:cb_hdma_ch24_r0_mask
+        sta     a:cb_hdma_ch24_r0_mask
+        bra     @mir_set_ch234
+
+@mir_full_ch24:
+        ; Boot or dual-road/R1: invalidate single-road bit for this buffer
+        lda     1,s
+        eor     #$FF
+        and     a:cb_hdma_ch24_r0_mask
+        sta     a:cb_hdma_ch24_r0_mask
+@mir_set_ch234:
+        ; Full dual-road/boot transfer: single contiguous 2,710 B pass (zero 2-pass overhead!)
+        pla
+        ldx     #CB_HDMA_MIRROR_BYTES
+        stx     z:ZPAD+4
+        RW a16
+        stz     a:cb_hdma_mir2_rem
+        RW a8
+        bra     @chunk_loop
+
+@mir_fast_ch3_only:
+        pla
+        RW a16
+        lda     z:ZPAD+0
+        clc
+        adc     #CB_OUT_CH3_OFF
+        sta     a:cb_hdma_mir2_src
+        lda     z:ZPAD+2
+        clc
+        adc     #CB_OUT_CH3_OFF
+        sta     a:cb_hdma_mir2_dst
+        lda     #CB_HDMA_CH3_BYTES
+        sta     a:cb_hdma_mir2_rem
+        RW a8
+
+@chunk_loop:
+        ; Check if current pass still has remaining bytes; if not, transition to Pass 2
+        RW a16
+        lda     z:ZPAD+4
+        bne     @chunk_has_rem
+        lda     a:cb_hdma_mir2_rem
+        bne     @start_pass2
+        brl     @mirror_done_a16
+@start_pass2:
+        sta     z:ZPAD+4
+        lda     a:cb_hdma_mir2_src
+        sta     z:ZPAD+0
+        lda     a:cb_hdma_mir2_dst
+        sta     z:ZPAD+2
+        stz     a:cb_hdma_mir2_rem
+        lda     z:ZPAD+4
+@chunk_has_rem:
+        RW a8
+
+        ; During boot forced blank (SFX_nmitimen == 0), fire full remaining transfer immediately!
+        lda     z:SFX_nmitimen
+        bne     @wait_safe_v
+        ldy     z:ZPAD+4
+        bra     @fire_chunk
+
+        ; Check current PPU scanline V atomically via SLHV + OPVCT & pick adaptive chunk size:
+        ;   - V in [26..191] or V >= 202: 512 B chunk (~3.1 sl, halves chunk overhead!)
+        ;   - V <= 19 or V in [192..196]: 256 B chunk (~1.6 sl, never clips V=24 or V=200!)
+        ;   - V in [20..25]: wait <= 6 sl for V=24 IRQ
+        ;   - V in [197..201]: defer remaining bytes cleanly to V=200 VBlank!
+@wait_safe_v:
+        php
+        sei
+        lda     STAT78                          ; Reset OPVCT low/high flip-flop
+        lda     SLHV                            ; Latch current H/V counters
+        lda     OPVCT                           ; Low byte -> A
+        xba                                     ; Low byte -> B
+        lda     OPVCT                           ; High byte -> A
+        and     #$01                            ; Mask bit 8
+        xba                                     ; B = hi, A = lo
+        plp
+        RW a16
+        and     #$01FF                          ; A16 = current scanline V (0..261)
+        cmp     #20
+        bcc     @chunk_256_a16                  ; V <= 19: 256 B safe before V=24
+        cmp     #26
+        bcc     @v_wait_a8                      ; 20..25: danger zone for V=24 IRQ!
+        cmp     #192
+        bcc     @chunk_512_a16                  ; 26..191: 512 B fast chunk (191 + 3.1 < 200)!
+        cmp     #197
+        bcc     @chunk_256_a16                  ; 192..196: 256 B tail chunk (196 + 1.6 < 200)!
+        cmp     #202
+        bcc     @defer_tail_a16                 ; 197..201: defer tail to V=200 VBlank!
+@chunk_512_a16:
+        lda     z:ZPAD+4
+        cmp     #$0200
+        bcc     @chunk_set_y
+        lda     #$0200
+        bra     @chunk_set_y
+@chunk_256_a16:
+        lda     z:ZPAD+4
+        cmp     #CB_HDMA_MIRROR_CHUNK
+        bcc     @chunk_set_y
+        lda     #CB_HDMA_MIRROR_CHUNK
+@chunk_set_y:
+        tay                                     ; Y = chunk_len (1..512)
+        RW a8
+        bra     @fire_chunk
+@v_wait_a8:
+        RW_assume a16
+        RW a8
+        bra     @wait_safe_v
+
+@defer_tail_a16:
+        RW_assume a16
+        ; Save remaining (src, dst, rem) for cb_hdma_flush_mirror_vblank inside V=200 IRQ!
+        ; Note: if still in Pass 1, Pass 2 stays intact in cb_hdma_mir2_* for VBlank too!
+        lda     z:ZPAD+0
+        sta     z:cb_hdma_mir_src
+        lda     z:ZPAD+2
+        sta     z:cb_hdma_mir_dst
+        lda     z:ZPAD+4
+        sta     z:cb_hdma_mir_rem
+        brl     @mirror_done_a16
+
+@fire_chunk:
+        RW_assume a8
+        ldx     z:ZPAD+0
+        stx     A1T6L
+        lda     #^CB_OUT0_LONG                  ; Bank $70 (FX3 SRAM)
+        sta     A1B6
+        ldx     z:ZPAD+2
         stx     WMADDL                          ; WRAM EXRAM ($7F) low/mid offset
         lda     #$01
         sta     WMADDH                          ; WRAM bank $7F (bit 0 = 1)
-        lda     #^CB_OUT0_LONG                  ; Bank $70 (FX3 SRAM)
-        sta     A1B6
         ldx     #((<WMDATA << 8) | DMA_DIR_MEM_TO_PPU | DMA_TRANS_1 | DMA_INCREMENT)
         stx     DMAP6                           ; DMAP6 = $00, BBAD6 = $80 (<WMDATA)
-        ldx     #CB_HDMA_MIRROR_BYTES           ; $0AC0 = 2,752 bytes
-        stx     DAS6L
+        sty     DAS6L                           ; 1..512 bytes (adaptive IRQ-safe chunk!)
         lda     #DMA6_ON                        ; Trigger Channel 6 DMA ($40)
         sta     MDMAEN
+
+        ; Advance cur_src, cur_dst, rem_bytes by exact Y
+        RW a16
+        sty     z:ZPAD+6                        ; Save chunk_len Y
+        tya
+        clc
+        adc     z:ZPAD+0
+        sta     z:ZPAD+0
+        tya
+        clc
+        adc     z:ZPAD+2
+        sta     z:ZPAD+2
+        lda     z:ZPAD+4
+        sec
+        sbc     z:ZPAD+6
+        beq     @chunk_end_pass
+        bcc     @chunk_end_pass
+        sta     z:ZPAD+4
+        RW a8
+        brl     @chunk_loop
+@chunk_end_pass:
+        stz     z:ZPAD+4
+        RW a8
+        brl     @chunk_loop
+
+@mirror_done_a16:
+        RW_assume a16
+        RW a8
         RW_pull
         rtl
 
@@ -376,15 +718,15 @@ cb_hdma_build_dual_road:
         lda     a:cb_backdrop_cur + CB_BD_GND_DARK
         sta     z:cb_hdma_gnd_cols + 2
 
-        ; Clamp horizon_y to even [80..152] so both Y<96 & Y>=96 segments are exact 2-line pairs
+        ; Clamp horizon_y to even [72..144] so both Y<88 & Y>=88 segments are exact 2-line pairs
         lda     f:CB_DESC_LONG + CannonballSceneDesc::horizon_y
-        cmp     #80
+        cmp     #72
         bcs     @horz_min_ok
-        lda     #80
+        lda     #72
 @horz_min_ok:
-        cmp     #152
+        cmp     #144
         bcc     @horz_max_ok
-        lda     #152
+        lda     #144
 @horz_max_ok:
         and     #$FFFE
         sta     z:cb_hdma_horz_y
@@ -403,7 +745,7 @@ cb_hdma_build_dual_road:
         adc     #CB_BG2_ROAD0_ROWS
         sta     z:cb_hdma_r0_vbase + 2
 
-        lda     #(CB_BG3_ROAD1_LIGHT_Y - CB_ACTIVE_START_V)
+        lda     #.loword(CB_BG3_ROAD1_LIGHT_Y - CB_ACTIVE_START_V)
         sec
         sbc     z:cb_hdma_horz_y
         and     #$03FF
@@ -486,7 +828,7 @@ cb_hdma_build_dual_road:
 
         ; Ensure block headers & terminators are valid in cb_wram_hdma[back_buf] ($7F)
         ldx     z:cb_hdma_out_base
-        lda     #16
+        lda     #CB_HDMA_TOP_SKIP
         sta     a:CB_OUT_CH1_OFF + 0,x
         sta     a:CB_OUT_CH2_OFF + 0,x
         sta     a:CB_OUT_CH3_OFF + 0,x
@@ -494,15 +836,15 @@ cb_hdma_build_dual_road:
         lda     #$FF
         sta     a:CB_OUT_CH4_OFF + 1,x
         stz     a:CB_OUT_CH4_OFF + 2,x
-        lda     #($80 | 96)
+        lda     #($80 | CB_HDMA_HALF_LINES)
         sta     a:CB_OUT_CH1_OFF + 5,x
-        sta     a:CB_OUT_CH1_OFF + 390,x
+        sta     a:CB_OUT_CH1_OFF + CB_HDMA_MODE3_HI_HDR,x
         sta     a:CB_OUT_CH2_OFF + 5,x
-        sta     a:CB_OUT_CH2_OFF + 390,x
+        sta     a:CB_OUT_CH2_OFF + CB_HDMA_MODE3_HI_HDR,x
         sta     a:CB_OUT_CH3_OFF + 5,x
-        sta     a:CB_OUT_CH3_OFF + 390,x
+        sta     a:CB_OUT_CH3_OFF + CB_HDMA_MODE3_HI_HDR,x
         sta     a:CB_OUT_CH4_OFF + 3,x
-        sta     a:CB_OUT_CH4_OFF + 196,x
+        sta     a:CB_OUT_CH4_OFF + CB_HDMA_MODE1_HI_HDR,x
         stz     a:CB_OUT_CH1_OFF + CB_HDMA_MODE3_END_OFF,x
         stz     a:CB_OUT_CH2_OFF + CB_HDMA_MODE3_END_OFF,x
         stz     a:CB_OUT_CH3_OFF + CB_HDMA_MODE3_END_OFF,x
@@ -534,7 +876,7 @@ cb_hdma_build_dual_road:
 ; ------------------------------------------------------------------------------
 @sky_loop:
         lda     z:cb_hdma_y
-        cmp     #96
+        cmp     #CB_HDMA_HALF_LINES
         bne     @sky_no_split
         inx
         iny
@@ -632,17 +974,17 @@ cb_hdma_build_dual_road:
         sty     z:cb_hdma_m1_off
         stz     z:cb_hdma_dy2
 
-        ; If horz_y < 96, run segment 1 (Y = horz_y..95), then skip byte 96, then segment 2 (96..191)
+        ; If horz_y < 88, run segment 1 (Y = horz_y..87), then skip byte 88, then segment 2 (88..175)
         lda     z:cb_hdma_horz_y
-        cmp     #96
+        cmp     #CB_HDMA_HALF_LINES
         bcs     @road_seg2_setup
-        lda     #96
+        lda     #CB_HDMA_HALF_LINES
         sec
         sbc     z:cb_hdma_horz_y
         asl     a
         sta     z:cb_hdma_seg_end_dy2
         jsr     _cb_hdma_road_segment
-        ; Skip 1-byte second-half header ($80|96) at Y == 96!
+        ; Skip 1-byte second-half header ($80|88) at Y == 88!
         inc     z:cb_hdma_m3_off
         inc     z:cb_hdma_m1_off
 
@@ -762,7 +1104,7 @@ _cb_sf_hud_run:
         RW_assume a16i16
         lda     z:cb_hdma_sky_hofs
         sta     a:CB_OUT_CH1_OFF + 0,x
-        lda     #(.loword(-33) & $03FF)
+        lda     #(.loword(-16 - CB_ACTIVE_START_V) & $03FF)
         sta     a:CB_OUT_CH1_OFF + 2,x
         stz     a:CB_OUT_CH2_OFF + 0,x
         lda     #(.loword(-CB_ACTIVE_START_V) & $03FF)
@@ -782,7 +1124,7 @@ _cb_sf_blank_run:
         RW_assume a16i16
         lda     z:cb_hdma_sky_hofs
         sta     a:CB_OUT_CH1_OFF + 0,x
-        lda     #(.loword(-33) & $03FF)
+        lda     #(.loword(-16 - CB_ACTIVE_START_V) & $03FF)
         sta     a:CB_OUT_CH1_OFF + 2,x
         stz     a:CB_OUT_CH2_OFF + 0,x
         lda     z:cb_hdma_tmp

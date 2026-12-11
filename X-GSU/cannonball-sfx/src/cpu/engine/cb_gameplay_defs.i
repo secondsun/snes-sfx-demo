@@ -64,12 +64,14 @@ CB_PASS_ST_POINTING     = 5
 
 ; ==============================================================================
 ; 3. Persistent $71:FF80 High-Score SRAM Layout (Exact 128 Bytes)
+;    WRAM holds all 20 BEST OUTRUNNERS entries (160 B); SRAM persists top 15:
 ;    Header (8 B): magic_lo($4243), magic_hi($524F), version($0001), checksum
 ;    Entries (15 x 8 B = 120 B): score_lo(2), score_hi(2), init[3], stage_route(1)
 ; ==============================================================================
 CB_HS_HDR_SIZE          = 8
 CB_HS_ENTRY_SIZE        = 8
-CB_HS_MAX_ENTRIES       = 15
+CB_HS_MAX_ENTRIES       = 20
+CB_HS_SRAM_ENTRIES      = 15
 CB_HS_VERSION           = $0001
 CB_HS_CHECKSUM_XOR      = $A55A
 
@@ -129,10 +131,14 @@ CB_SFX_UI_CONFIRM       = 22
 ; --- cb_ocrash.s ---
 .global cb_crash_state, cb_crash_type, cb_crash_counter, cb_crash_invuln
 .global cb_crash_spin_cnt, cb_crash_slide, cb_crash_frame, cb_crash_delay
-.global cb_crash_y_off, cb_crash_total_count
+.global cb_crash_y_off, cb_crash_total_count, cb_crash_is_traffic
 .global cb_pass_state, cb_pass1_x, cb_pass1_y, cb_pass2_x, cb_pass2_y
 .global cb_ocrash_init, cb_ocrash_reset, cb_ocrash_trigger
 .global cb_ocrash_is_active, cb_ocrash_tick
+
+; --- cb_oferrari.s extra Workstream 6A exports ---
+.global cb_ferrari_offroad_sub, cb_ferrari_rw_old, cb_ferrari_revs_q7
+.global cb_ferrari_tq_idx, cb_ferrari_prev_sp_fp
 
 ; --- cb_ohiscore.s ---
 .global cb_hs_state, cb_hs_rank, cb_hs_char_idx, cb_hs_cur_init
