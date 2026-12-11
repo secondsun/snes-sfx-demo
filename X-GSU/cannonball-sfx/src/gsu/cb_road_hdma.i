@@ -444,10 +444,6 @@ endfunction
 ; Dedicated <= 460-byte 512B-cached leaf loop emitting Y = road_top .. 175.
 ; In:       y_line = start Y, m3_ptr = CH1 ptr, m1_ptr = CH4 ptr
 ; ------------------------------------------------------------------------------
-.align 16
-cb_road_ground_cache_start:
-.export cb_road_ground_cache_start
-
 function _cb_road_emit_ground_hdma y_line, m3_ptr, m1_ptr
         register mul_b = r6
         register ch_ptr, t2, t3, t4, row_idx, y_bg2
@@ -456,6 +452,11 @@ function _cb_road_emit_ground_hdma y_line, m3_ptr, m1_ptr
         sub     y_line
         move    r12, r0                         ; r12 = CB_SCREEN_H - road_top
 
+        bra     cb_road_ground_cache_start
+        nop
+.align 16
+cb_road_ground_cache_start:
+.export cb_road_ground_cache_start
         cache
         move    r13, r15
         ; Skip 1-byte second-block header ($D8) when crossing Y == 88

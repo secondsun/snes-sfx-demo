@@ -1456,8 +1456,9 @@ endfunction
 ; ------------------------------------------------------------------------------
 ; _cb_maybe_punch_obj
 ; Exact 1-scanline per-column 2D overlap check (CB_SPR_COL_MAX_Y[cx0..cx1] > veh_y0)
-; before invoking cb_punch_obj_vehicle. Skips punching empty BG1 zeros and avoids
-; thrashing the 512B blitter cache; re-primes cb_blit_prime_cache when hit!
+; before invoking cb_punch_obj_vehicle. Skips punching empty BG1 zeros; because
+; cb_punch_obj_vehicle has no `cache` instruction, CBR stays locked on the 512B
+; blitter window without re-priming!
 ; In:       proxy_node = proxy node ptr in CB_OBJ_PUNCH_NODES
 ; Clobbers: r0, r1, r2, r4, r6, r12, r13, r14, allocated registers, flags
 ; ------------------------------------------------------------------------------
@@ -1555,7 +1556,6 @@ function _cb_maybe_punch_obj proxy_node
         call    cb_punch_obj_vehicle proxy_node
         ibt     r0, #CB_CMODE_NORMAL
         cmode
-        call    cb_blit_prime_cache
 @op_skip_ret:
         return
 endfunction

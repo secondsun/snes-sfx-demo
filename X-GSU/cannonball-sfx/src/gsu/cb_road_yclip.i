@@ -712,12 +712,12 @@ function _cb_road_smooth_y
         loop
         inc     fill_p1
 
+        ; Shares the 512B cache window primed at line 707 (only 22 B away; no second flush!)
         iwt     fill_p1, #CB_SCR_SCAN_ROWS_W
         iwt     fill_p2, #CB_SCR_CLIP_Y_W
         ibt     fill_v1, #<(-1)
         iwt     fill_v2, #CB_SCREEN_H
         iwt     r12, #CB_SCREEN_H
-        cache
         move    r13, r15
         from    fill_v1
         stw     (fill_p1)
@@ -734,7 +734,8 @@ endfunction
 
 ; ------------------------------------------------------------------------------
 ; _cb_road_walk_y_scan
-; Dedicated <= 120-byte 512B-cached leaf loop walking rom_line = 510 down to 1.
+; Dedicated <= 150-byte cached leaf loop walking rom_line = 510 down to 1.
+; Shares the 512B CBR window primed by _cb_road_smooth_y immediately before it.
 ; ------------------------------------------------------------------------------
 function _cb_road_walk_y_scan
         register ry_ptr, src_this, cur_sy, crest_y, src_next, dst_ptr, z_idx
@@ -753,7 +754,6 @@ function _cb_road_walk_y_scan
         iwt     clip_base, #CB_SCR_CLIP_Y_W
         iwt     r12, #510                       ; rom_line = 510..1
 
-        cache
         move    r13, r15
         to      src_next
         ldw     (ry_ptr)

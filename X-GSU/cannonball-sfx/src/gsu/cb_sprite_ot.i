@@ -251,6 +251,7 @@ function cb_sprite_popcount32 mask_lo, mask_hi : bit_cnt
         ibt     bit_cnt, #0
 
         ibt     r12, #16
+        cache
         move    r13, r15
         with    mask_lo
         lsr
@@ -451,6 +452,7 @@ function cb_sprite_ot_build
         iwt     ptr, #CB_SRAM_OT_HEAD_OFF
         iwt     r12, #CB_OT_BUCKETS
         ibt     r0, #0
+        cache
         move    r13, r15
         stw     (ptr)
         inc     ptr

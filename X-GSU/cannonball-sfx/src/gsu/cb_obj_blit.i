@@ -183,7 +183,7 @@ function _cb_obj_clear_arena
         move    r12, r0
         ibt     r0, #0
 
-        cache
+        ; Runs inside the single 512B window primed by _cb_obj_prime_cache (ZERO extra flush!)
         move    r13, r15
         stw     (ptr)
         inc     ptr
@@ -224,10 +224,14 @@ function cb_obj_render_vehicles
         ibt     r0, #CB_CMODE_NORMAL            ; Color 0 transparent
         cmode
 
-        ; 1. Clear ONLY allocated 16-tile rows (obj_tile_rows * 512 B <= 2,560 B)
+        ; 1. Prime the 512B OBJ cache ONCE (covers _cb_obj_blit_one_hot, _cb_obj_clear_arena,
+        ;    and cb_obj_render_vehicles in a single <= 512B window — zero mid-pass flushes!)
+        call    _cb_obj_prime_cache
+
+        ; 2. Clear ONLY allocated 16-tile rows (obj_tile_rows * 512 B <= 2,560 B)
         call    _cb_obj_clear_arena
 
-        ; 2. Validate obj_veh_count in [1 .. CB_MAX_OBJ_VEHICLES (8)]
+        ; 3. Validate obj_veh_count in [1 .. CB_MAX_OBJ_VEHICLES (8)]
         lm      ptr, (CB_SRAM_DESC_OFF + CannonballSceneDesc::obj_veh_count)
         moves   ptr, ptr
         bmi     @obj_done_tramp
@@ -245,8 +249,6 @@ function cb_obj_render_vehicles
         iwt     r0, #CB_SRAM_OBJ_QUEUE_OFF      ; $70:F000
         sms     (CB_OBJ_ZP_CMD_PTR), r0
 
-        ; 3. Prime the 512B blitter cache ONCE for all vehicles!
-        call    _cb_obj_prime_cache
         bra     @veh_loop
         nop
 

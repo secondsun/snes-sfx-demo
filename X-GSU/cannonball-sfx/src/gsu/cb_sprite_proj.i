@@ -109,10 +109,6 @@ CB_PROJ_ACT_LIST_OFF    = $B2E0
 ; In:       raw_ptr = &CbWorldSprite[0], raw_cnt = scan count, z_speed = speed+flag
 ; Out:      act_cnt = count of active visible slots recorded at CB_PROJ_ACT_LIST_OFF
 ; ==============================================================================
-.align 16
-cb_proj_adv_cache_start:
-.export cb_proj_adv_cache_start
-
 function _cb_proj_advance_z raw_ptr, raw_cnt, z_speed : act_cnt
         register z_speed = r6, mul_lo = r4
         register coll_cnt, coll_ptr, despawn_lim, slot_off, ptr, z_half, tmp
@@ -131,6 +127,11 @@ function _cb_proj_advance_z raw_ptr, raw_cnt, z_speed : act_cnt
         with    z_speed
         and     ptr
 
+        bra     cb_proj_adv_cache_start
+        nop
+.align 16
+cb_proj_adv_cache_start:
+.export cb_proj_adv_cache_start
         cache
         move    r13, r15
 @adv_loop:
@@ -280,10 +281,6 @@ cb_proj_adv_cache_end:
 ; Pass 2a: 512B-Cached Bank-$6F Fetch + Scale + Vertical/Hill Projection & Cull
 ; In:       act_cnt = number of active raw slots in CB_PROJ_ACT_LIST_OFF (>= 1)
 ; ==============================================================================
-.align 16
-cb_proj_cache_start:
-.export cb_proj_cache_start
-
 function _cb_proj_loop_y act_cnt
         register mul_b = r6, mul_lo = r4
         register desc_base, raw_ptr, ptr, val_a, val_b, dst_w, dst_h, clip_bot
@@ -295,6 +292,11 @@ function _cb_proj_loop_y act_cnt
         iwt     r0, #CB_PROJ_ACT_LIST_OFF
         sms     (CB_PROJ_ZP_ACT_PTR), r0
 
+        bra     cb_proj_cache_start
+        nop
+.align 16
+cb_proj_cache_start:
+.export cb_proj_cache_start
         cache
 _cb_proj_y_loop:
         ; 1. Pop next active slot ptr from Pass 1 compact list (guaranteed 12 <= z_half <= 255!)
@@ -735,10 +737,6 @@ endfunction
 ; (Walks ONLY vertically-surviving candidates in $70:A200!)
 ; In:       rd_ptr = start_ptr, rem_cnt = candidates count (>= 1)
 ; ==============================================================================
-.align 16
-cb_proj_x_cache_start:
-.export cb_proj_x_cache_start
-
 function _cb_proj_loop_x rd_ptr, rem_cnt
         register mul_b = r6, mul_lo = r4
         register wr_ptr, ptr, val_a, val_b, val_c, val_d
@@ -748,6 +746,11 @@ function _cb_proj_loop_x rd_ptr, rem_cnt
         lms     ptr, (CB_PROJ_ZP_START_CNT)
         sms     (CB_PROJ_ZP_OUT_CNT), ptr
 
+        bra     cb_proj_x_cache_start
+        nop
+.align 16
+cb_proj_x_cache_start:
+.export cb_proj_x_cache_start
         cache
 @px_loop:
         ; 1. Load stashed z_half (+14) -> compute z_x = ((z_half * 205) + 128) >> 8 -> mul_b
@@ -1027,10 +1030,6 @@ cb_proj_x_cache_end:
 ; (Runs ONLY on surviving on-screen CbSpriteCmds, ROMBR = $03 set ONCE!)
 ; In:       cmd_ptr = start_ptr, surv_cnt = surviving sprites count (>= 1)
 ; ==============================================================================
-.align 16
-cb_proj_uv_cache_start:
-.export cb_proj_uv_cache_start
-
 function _cb_proj_loop_uv cmd_ptr, surv_cnt
         register mul_b = r6
         register rec_base, step15, ptr, val_a, val_b, src_dim, bound_ptr
@@ -1041,6 +1040,11 @@ function _cb_proj_loop_uv cmd_ptr, surv_cnt
         iwt     rec_base, #.loword(reciprocal_table)
         ibt     step15, #15
 
+        bra     cb_proj_uv_cache_start
+        nop
+.align 16
+cb_proj_uv_cache_start:
+.export cb_proj_uv_cache_start
         cache
         move    r13, r15
 @uv_loop:
@@ -1240,6 +1244,7 @@ function cb_sprite_project_world
         iwt     scan_ptr, #(CB_ROAD_SCAN_ROWS_OFF + 48)
         iwt     max_y, #CB_SCREEN_H
         iwt     sky_mark, #$00FF
+        cache
 @pw_scan_crest:
         to      r0
         ldb     (scan_ptr)

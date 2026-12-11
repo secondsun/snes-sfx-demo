@@ -127,10 +127,6 @@ CB_OPRJ_ZP_R0_BASE      = $0078         ; CB_SCR_ROAD0_H (or ROAD1_H if road_ctr
 ; In:       raw_cnt = number of CbRawTraffic entries (1..8)
 ; Out:      cand_cnt = surviving candidates written to CB_OPRJ_CANDS_OFF
 ; ==============================================================================
-.align 16
-cb_oprj_y_cache_start:
-.export cb_oprj_y_cache_start
-
 function _cb_oprj_pass_y raw_cnt : cand_cnt
         register mul_b = r6, mul_lo = r4
         register desc_base, raw_ptr, ptr, val_a, val_b, dst_w, dst_h, clip_bot
@@ -145,6 +141,11 @@ function _cb_oprj_pass_y raw_cnt : cand_cnt
         sms     (CB_OPRJ_ZP_CAND_CNT), r0
         sms     (CB_OPRJ_ZP_REM), raw_cnt
 
+        bra     cb_oprj_y_cache_start
+        nop
+.align 16
+cb_oprj_y_cache_start:
+.export cb_oprj_y_cache_start
         cache
 _cb_oprj_y_loop:
         ; 1. Check active depth: 4 <= z_half <= 255
@@ -538,10 +539,6 @@ endfunction
 ; In:       cand_cnt = surviving candidates from Pass 1a (>= 1)
 ; Out:      vis_cnt = horizontally visible candidates compacted at CB_OPRJ_CANDS_OFF
 ; ==============================================================================
-.align 16
-cb_oprj_x_cache_start:
-.export cb_oprj_x_cache_start
-
 function _cb_oprj_pass_x_uv cand_cnt : vis_cnt
         register mul_b = r6
         register rd_ptr, wr_ptr, ptr, val_a, val_b, val_c, val_d
@@ -553,6 +550,11 @@ function _cb_oprj_pass_x_uv cand_cnt : vis_cnt
         ibt     r0, #0
         sms     (CB_OPRJ_ZP_CAND_CNT), r0
 
+        bra     cb_oprj_x_cache_start
+        nop
+.align 16
+cb_oprj_x_cache_start:
+.export cb_oprj_x_cache_start
         cache
 @ox_loop:
         ; 1. Load stashed z_x (+14), ground_y (+16), raw_ptr (+1E)
@@ -870,10 +872,6 @@ cb_oprj_x_cache_end:
 ; In:       vis_cnt = horizontally visible candidates (>= 1)
 ; Out:      out_cnt = packed vehicle count committed to CB_SRAM_OBJ_QUEUE_OFF
 ; ==============================================================================
-.align 16
-cb_oprj_pack_cache_start:
-.export cb_oprj_pack_cache_start
-
 function _cb_oprj_sort_and_pack vis_cnt : out_cnt
         register ptr_a, ptr_b, val_a, val_b, val_c, idx_i, idx_j, ord_ptr
 
@@ -883,6 +881,11 @@ function _cb_oprj_sort_and_pack vis_cnt : out_cnt
         iwt     ptr_b, #CB_OPRJ_CANDS_OFF
         ibt     val_a, #15
 
+        bra     cb_oprj_pack_cache_start
+        nop
+.align 16
+cb_oprj_pack_cache_start:
+.export cb_oprj_pack_cache_start
         cache
         move    r13, r15
         from    ptr_b
