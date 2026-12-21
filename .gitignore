@@ -12,6 +12,8 @@ X-GSU/cannonball-sfx/gen/
 **/*.sym
 **/*.dmap
 **/actual_render.png
+**/.DS_Store
+**/__pycache__/
 
 # Tools submodule dotfiles & CI configurations
 **/.git
