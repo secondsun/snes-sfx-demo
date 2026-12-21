@@ -10,10 +10,10 @@
 ; `asset_source_msu1.i`) alongside this file.
 ; ==============================================================================
 
-.ifndef __GSU_ISO_CPU_ASSET_LOADER__
-__GSU_ISO_CPU_ASSET_LOADER__ = 1
+.ifndef __SCPU_ASSETS_CPU_ASSET_LOADER__
+__SCPU_ASSETS_CPU_ASSET_LOADER__ = 1
 
-.include "bank71_layout.i"
+.include "../common/bank71_layout.i"
 
 .import GSU_INIT_FLAG
 .import GSU_LOAD_MODE
@@ -322,4 +322,4 @@ sfx_load_level:
 
         RW_assume a8i16
 
-.endif ; ::__GSU_ISO_CPU_ASSET_LOADER__
+.endif ; ::__SCPU_ASSETS_CPU_ASSET_LOADER__

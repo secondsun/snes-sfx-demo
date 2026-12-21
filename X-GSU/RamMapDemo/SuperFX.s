@@ -19,16 +19,16 @@
 ;   - D-Pad:  Pan camera focus across the map
 ;
 ; AssetSource Seam:
-;   Currently includes `../gsu_iso/asset_source_rom.i` (`def_rom_asset`).
+;   Currently includes `../scpu_assets/asset_source_rom.i` (`def_rom_asset`).
 ;   To stream from MSU-1 instead, swap `asset_source_rom.i` for
-;   `../gsu_iso/asset_source_msu1.i` and use `def_msu_asset <offset32>, <size>`.
+;   `../scpu_assets/asset_source_msu1.i` and use `def_msu_asset <offset32>, <size>`.
 ; ==============================================================================
 
 .include "libSFX.i"
 .include "pointers.s"
 .include "CpuMacros.s"
-.include "../gsu_iso/cpu_asset_loader.i"
-.include "../gsu_iso/asset_source_rom.i"
+.include "../scpu_assets/cpu_asset_loader.i"
+.include "../scpu_assets/asset_source_rom.i"
 
 .import GSU_Code
 .import GSU_JOYPAD

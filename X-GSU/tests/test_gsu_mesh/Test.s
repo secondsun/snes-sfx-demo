@@ -5,8 +5,8 @@
 ; into Game Pak RAM Bank $71 via `cpu_asset_loader.i` + `asset_source_rom.i`.
 ; ==============================================================================
 .include "libSFX.i"
-.include "../../gsu_iso/cpu_asset_loader.i"
-.include "../../gsu_iso/asset_source_rom.i"
+.include "../../scpu_assets/cpu_asset_loader.i"
+.include "../../scpu_assets/asset_source_rom.i"
 
 .import GSU_Code
 .import GSU_SCENE_MODE

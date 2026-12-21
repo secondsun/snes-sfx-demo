@@ -8,8 +8,8 @@
 ; Requires ROM_EXPRAMSIZE = $07 (128 KB Game Pak RAM across $70 - $71) in libSFX.cfg.
 ; ==============================================================================
 
-.ifndef __GSU_ISO_BANK71_LAYOUT__
-__GSU_ISO_BANK71_LAYOUT__ = 1
+.ifndef __COMMON_BANK71_LAYOUT__
+__COMMON_BANK71_LAYOUT__ = 1
 
 ; ------------------------------------------------------------------------------
 ; Bank $71 Memory Map ($71:0000 - $71:FFFF, 64 KB)
@@ -100,4 +100,4 @@ SFX_IMPORT_ERR_BAD_DIM      = 3
     .endif
 .endmac
 
-.endif ; ::__GSU_ISO_BANK71_LAYOUT__
+.endif ; ::__COMMON_BANK71_LAYOUT__

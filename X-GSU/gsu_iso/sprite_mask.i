@@ -24,7 +24,7 @@
 .ifndef __GSU_ISO_SPRITE_MASK_DEFINED__
 __GSU_ISO_SPRITE_MASK_DEFINED__ = 1
 
-.include "scene_descriptor.i"
+.include "../common/scene_descriptor.i"
 
 .ifndef GSU_ISO_VIEWPORT_W
     GSU_ISO_VIEWPORT_W = 256

@@ -12,8 +12,8 @@
 ;            `sfx_atlas_load_count == 2`), followed by live GSU import & render
 ; ==============================================================================
 .include "libSFX.i"
-.include "../../gsu_iso/cpu_asset_loader.i"
-.include "../../gsu_iso/asset_source_rom.i"
+.include "../../scpu_assets/cpu_asset_loader.i"
+.include "../../scpu_assets/asset_source_rom.i"
 
 .import GSU_Code
 .import CPU_SNAP_P1, CPU_SNAP_P2, CPU_SNAP_P3, CPU_SNAP_P4

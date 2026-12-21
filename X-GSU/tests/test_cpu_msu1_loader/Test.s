@@ -7,8 +7,8 @@
 ; ($00012000+) into Game Pak RAM Bank `$71` + PPU CGRAM.
 ; ==============================================================================
 .include "libSFX.i"
-.include "../../gsu_iso/cpu_asset_loader.i"
-.include "../../gsu_iso/asset_source_msu1.i"
+.include "../../scpu_assets/cpu_asset_loader.i"
+.include "../../scpu_assets/asset_source_msu1.i"
 
 .import GSU_Code
 .import MSU_SNAP_P1, MSU_SNAP_P2, MSU_SNAP_P3

@@ -19,7 +19,7 @@
 .ifndef __ISORPG_ENTITY_SYNC__
 __ISORPG_ENTITY_SYNC__ = 1
 
-.include "../gsu_iso/scene_descriptor.i"
+.include "../common/scene_descriptor.i"
 
 ENTITY_DEFAULT_MASK_W           = 16
 ENTITY_DEFAULT_MASK_H           = 24

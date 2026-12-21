@@ -15,10 +15,10 @@
 ; Drop-in swappable with `asset_source_rom.i`.
 ; ==============================================================================
 
-.ifndef __GSU_ISO_ASSET_SOURCE_IMPL__
-__GSU_ISO_ASSET_SOURCE_IMPL__ = 1
+.ifndef __SCPU_ASSETS_ASSET_SOURCE_IMPL__
+__SCPU_ASSETS_ASSET_SOURCE_IMPL__ = 1
 
-.include "bank71_layout.i"
+.include "../common/bank71_layout.i"
 
 MSU_STATUS_DATA_BUSY    = $80
 
@@ -130,4 +130,4 @@ _sfx_msu_copy_done:
 
         RW_assume a8i16
 
-.endif ; ::__GSU_ISO_ASSET_SOURCE_IMPL__
+.endif ; ::__SCPU_ASSETS_ASSET_SOURCE_IMPL__

@@ -1,9 +1,9 @@
 -- test.lua - Mesen test script for gsu_mesh Descriptor, Sprite Mask & Highlight Suite
 io.stdout:setvbuf("no")
-test_setup    = 0x56D7
-test_stop     = 0x5A14
-TEST_CASE_IDX = 0xC1DC
-TEST_RESULT   = 0xC1DE
+test_setup    = 0x57D3
+test_stop     = 0x5B10
+TEST_CASE_IDX = 0xC2D8
+TEST_RESULT   = 0xC2DA
 
 local index = 1
 local fail_count = 0

@@ -27,7 +27,7 @@ GSU_Entry:
     nop
 
 .include "../../IsoEngine/triangle/cached_trap.i"
-.include "../../gsu_iso/bank71_layout.i"
+.include "../../common/bank71_layout.i"
 .include "../../gsu_iso/draw_cached_trap.i"
 .include "../../gsu_iso/draw_cached_trap_ram.i"
 

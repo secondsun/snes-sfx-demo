@@ -25,8 +25,8 @@
 ;   Total: 464 bytes ($01D0)
 ; ==============================================================================
 
-.ifndef __GSU_ISO_SCENE_DESCRIPTOR__
-__GSU_ISO_SCENE_DESCRIPTOR__ = 1
+.ifndef __COMMON_SCENE_DESCRIPTOR__
+__COMMON_SCENE_DESCRIPTOR__ = 1
 
 ; ------------------------------------------------------------------------------
 ; Constants
@@ -133,4 +133,4 @@ GSU_SCENE_DESC_BYTES        = .sizeof(gsu_scene_descriptor)
 .assert gsu_scene_descriptor::cell_highlights = 208, error, "gsu_scene_descriptor::cell_highlights offset mismatch"
 .assert GSU_SCENE_DESC_BYTES                  = 464, error, "gsu_scene_descriptor must be 464 bytes"
 
-.endif ; __GSU_ISO_SCENE_DESCRIPTOR__
+.endif ; __COMMON_SCENE_DESCRIPTOR__

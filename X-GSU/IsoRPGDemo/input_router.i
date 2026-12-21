@@ -15,7 +15,7 @@
 .ifndef __ISORPG_INPUT_ROUTER__
 __ISORPG_INPUT_ROUTER__ = 1
 
-.include "../gsu_iso/scene_descriptor.i"
+.include "../common/scene_descriptor.i"
 
 ; ------------------------------------------------------------------------------
 ; Camera Constants (1..120 yaw index, 3 deg/step; 90 deg = 30 steps)

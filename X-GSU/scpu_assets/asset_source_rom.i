@@ -9,10 +9,10 @@
 ; Drop-in swappable with `asset_source_msu1.i`.
 ; ==============================================================================
 
-.ifndef __GSU_ISO_ASSET_SOURCE_IMPL__
-__GSU_ISO_ASSET_SOURCE_IMPL__ = 1
+.ifndef __SCPU_ASSETS_ASSET_SOURCE_IMPL__
+__SCPU_ASSETS_ASSET_SOURCE_IMPL__ = 1
 
-.include "bank71_layout.i"
+.include "../common/bank71_layout.i"
 
 .segment "CODE"
 
@@ -55,4 +55,4 @@ _sfx_rom_copy_done:
 
         RW_assume a8i16
 
-.endif ; ::__GSU_ISO_ASSET_SOURCE_IMPL__
+.endif ; ::__SCPU_ASSETS_ASSET_SOURCE_IMPL__

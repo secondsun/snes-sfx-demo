@@ -1,9 +1,9 @@
 -- test.lua - Mesen test script for Bank-$71 `draw_cached_trap_ram`
 io.stdout:setvbuf("no")
-test_setup    = 0x0428
-test_stop     = 0x0B52
-TEST_CASE_IDX = 0x1580
-TEST_RESULT   = 0x1582
+test_setup    = 0x094A
+test_stop     = 0x0FA8
+TEST_CASE_IDX = 0x19D6
+TEST_RESULT   = 0x19D8
 
 local index = 1
 local fail_count = 0

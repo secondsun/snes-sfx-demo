@@ -17,8 +17,8 @@
 .include "libSFX.i"
 .include "pointers.s"
 .include "CpuMacros.s"
-.include "../gsu_iso/cpu_asset_loader.i"
-.include "../gsu_iso/asset_source_rom.i"
+.include "../scpu_assets/cpu_asset_loader.i"
+.include "../scpu_assets/asset_source_rom.i"
 
 .import GSU_Code
 .import GSU_JOYPAD

@@ -17,7 +17,7 @@
 .ifndef __ISORPG_BATTLE_BFS__
 __ISORPG_BATTLE_BFS__ = 1
 
-.include "../gsu_iso/scene_descriptor.i"
+.include "../common/scene_descriptor.i"
 
 BATTLE_MAX_PATH_LEN             = 8
 

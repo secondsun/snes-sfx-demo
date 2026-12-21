@@ -37,8 +37,8 @@ __GSU_ISO_MAP_DEFINED__ = 1
 .include "../IsoEngine/triangle/cached_trap.i"
 .include "../IsoEngine/triangle/compile_face_traps_def.i"
 .include "../IsoEngine/triangle/compile_face_traps.i"
-.include "bank71_layout.i"
-.include "scene_descriptor.i"
+.include "../common/bank71_layout.i"
+.include "../common/scene_descriptor.i"
 
 .ifndef GSU_ISO_SCREEN_H
     GSU_ISO_SCREEN_H = 160
