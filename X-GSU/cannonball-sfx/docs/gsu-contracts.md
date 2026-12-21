@@ -31,3 +31,12 @@ Supplements frozen [`../include/cb_abi.i`](../include/cb_abi.i) with the locked 
 - On overlapping 6-lane merges (`road_ctrl in {3..6}` and `road_width <= $F0`), CH4 Window 1 masks BG2 at `WH0 = max(0, (r0_cx + r1_cx) >> 1)`, `WH1 = 255` (zero `X=254..255` right-edge leak).
 - Above the 64 px BG2 skybox (`64 - sky_dist + sky_vofs < 0`), CH4 emits `WH0 = 0, WH1 = 255` (`$FF00`) to mask BG2 cleanly over CH3's `CGRAM[0]` sky gradient.
 - Horizontal road table lookups index via `y_bg2 = (row_idx * 7) >> 3` (`0..223` → `y_bg2 * 2 <= 446`), staying strictly inside valid curve range `[0..447]` (never reading `$3210` at `448..511`).
+
+## 4. Stage-Progression Visual Verification Gate
+
+Before declaring a `cannonball-sfx` milestone or `/swarm` wave complete, capture and visually inspect PNG screenshots via `read_file` (using `retro-superfx_mesen:run_lua_probe` `capture_frames` or `tools/run_telemetry.sh --png-frame ... --png-out ...`) at all four checkpoints:
+
+1. **Start line**: clean sky/road horizon, player Ferrari centered, zero overscan leaks.
+2. **Mid-stage traffic**: scenery + oncoming/traffic sprites depth-sorted cleanly without clipping glitches or dirty-column trails.
+3. **Post-checkpoint Stage 2 palette swap**: updated sky/road/scenery palette applied seamlessly across the checkpoint transition.
+4. **6-lane merge**: CH4 Window 1 seam masks BG2 cleanly at `(r0_cx + r1_cx) >> 1` with zero right-edge (`X=254..255`) leak.

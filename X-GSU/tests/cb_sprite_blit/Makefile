@@ -5,7 +5,7 @@ debug          := 2
 UMBRELLA_ROOT  := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../../../..)
 sfx_opt        := java -jar $(UMBRELLA_ROOT)/sfx-optimizer/target/sfx-optimizer.jar
 SFX_OPT_FLAGS  ?= --Werror --stats
-override SFX_OPT_FLAGS += -I ../../ -I ../../cannonball-sfx/include
+override SFX_OPT_FLAGS += -I ../../ -I ../../cannonball-sfx -I ../../cannonball-sfx/include
 
 ifeq ($(wildcard ../../../libSFX/tools/cc65/bin/ca65),)
 libsfx_dir     ?= $(UMBRELLA_ROOT)/snes-sfx-demo/libSFX
@@ -17,4 +17,4 @@ headers        := $(wildcard *.i) $(wildcard ../../cannonball-sfx/src/gsu/cb_spr
 
 include $(libsfx_dir)/libSFX.make
 
-asflags        += -I ../../ -I ../../cannonball-sfx/include
+asflags        += -I ../../ -I ../../cannonball-sfx -I ../../cannonball-sfx/include

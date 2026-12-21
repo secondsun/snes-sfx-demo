@@ -38,12 +38,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 4, 0, 0, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 106, 132, 159, 185, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, -106, -133, -159, -186, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 28, wh1 = 255 }, { sy = 152, row = 113, wh0 = 28, wh1 = 255 }, { sy = 184, row = 227, wh0 = 128, wh1 = 255 }, { sy = 191, row = 252, wh0 = 128, wh1 = 255 } },
+        exp_r0 = { -160, -160, -160, -160, -160, -160, 96, 121, 145, 169, -160 },
+        exp_r1 = { -160, -160, -160, -160, -160, -160, -97, -122, -146, -170, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 0, wh1 = 255 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 128, wh1 = 255 }, { sy = 175, row = 252, wh0 = 128, wh1 = 255 } },
     },
     {
         name = "Canon-2: Gentle Right Curve 3-Lane (synth_canonical)",
@@ -57,12 +57,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 12816, 1005, 210, -3, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 200, 45, 39, 40, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, 200, 45, 39, 40, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { -160, -160, -160, -160, -160, -160, -160, 15, 29, 39, -160 },
+        exp_r1 = { -160, -160, -160, -160, -160, -160, -160, 15, 29, 39, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 0, wh1 = 255 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 255, wh1 = 0 } },
     },
     {
         name = "Canon-3: Left Curve Off-Center (synth_canonical)",
@@ -76,12 +76,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 12816, -767, -177, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 200, -57, -57, -63, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, 200, -57, -57, -63, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { -160, -160, -160, -160, -160, -160, -160, -32, -47, -58, -160 },
+        exp_r1 = { -160, -160, -160, -160, -160, -160, -160, -32, -47, -58, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 0, wh1 = 255 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 255, wh1 = 0 } },
     },
     {
         name = "Canon-4: Split Fork Inverted Road 1 (synth_canonical)",
@@ -95,12 +95,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 12816, 1015, 211, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 200, 175, 195, 223, 200 },
-        exp_r1 = { -200, -200, -200, -200, -200, -200, -200, -215, -243, -280, -200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { -160, -160, -160, -160, -160, -160, -160, 134, 172, 204, -160 },
+        exp_r1 = { 160, 160, 160, 160, 160, 160, 160, -171, -217, -256, 160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 0, wh1 = 255 }, { sy = 136, row = 113, wh0 = 128, wh1 = 255 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 242, wh1 = 255 } },
     },
     {
         name = "Canon-5: Hill Crest + clip_y[192] (synth_canonical)",
@@ -114,12 +114,12 @@ local CASES = {
         hd_vals = { 48, 32, -64, -80, -32, 0 },
         hs_val = 384,
         bb_idx = 0,
-        exp_horizon = 115,
+        exp_horizon = 100,
         exp_rx = { 12816, 12816, 12816, 12816, 12816, 12816, 261, 0, 0, 0, 12816 },
-        exp_r0 = { 200, 200, 200, 200, 200, 200, 76, 90, 108, 125, 200 },
-        exp_r1 = { 200, 200, 200, 200, 200, 200, -52, -70, -84, -98, 200 },
-        exp_cy8 = { 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 115, row = 0, wh0 = 28, wh1 = 255 }, { sy = 147, row = 105, wh0 = 28, wh1 = 255 }, { sy = 179, row = 212, wh0 = 122, wh1 = 255 }, { sy = 191, row = 252, wh0 = 122, wh1 = 255 } },
+        exp_r0 = { -160, -160, -160, -160, -160, -160, 62, 82, 98, 114, -160 },
+        exp_r1 = { -160, -160, -160, -160, -160, -160, -55, -64, -77, -90, -160 },
+        exp_cy8 = { 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 100, row = 0, wh0 = 0, wh1 = 255 }, { sy = 132, row = 105, wh0 = 255, wh1 = 0 }, { sy = 164, row = 212, wh0 = 118, wh1 = 255 }, { sy = 175, row = 252, wh0 = 115, wh1 = 255 } },
     },
     {
         name = "OutScale-6: Exact oroad_vectors.json Sc1 6-Lane Merge (0..447)",
@@ -133,12 +133,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, 6, 13, 26, 53, 79, 106, 132, 159, 185, 200 },
-        exp_r1 = { 0, -7, -14, -27, -53, -80, -106, -133, -159, -186, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 128, wh1 = 255 }, { sy = 152, row = 113, wh0 = 128, wh1 = 255 }, { sy = 184, row = 227, wh0 = 128, wh1 = 255 }, { sy = 191, row = 252, wh0 = 128, wh1 = 255 } },
+        exp_r0 = { 0, 6, 12, 24, 48, 72, 96, 121, 145, 169, -160 },
+        exp_r1 = { 0, -7, -13, -25, -49, -73, -97, -122, -146, -170, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 128, wh1 = 255 }, { sy = 136, row = 113, wh0 = 128, wh1 = 255 }, { sy = 168, row = 227, wh0 = 128, wh1 = 255 }, { sy = 175, row = 252, wh0 = 128, wh1 = 255 } },
     },
     {
         name = "OutScale-7: Exact oroad_vectors.json Sc2 3-Lane Offset (0..447)",
@@ -152,12 +152,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, 1, 3, 6, 12, 18, 24, 30, 36, 41, 200 },
-        exp_r1 = { 0, 1, 3, 6, 12, 18, 24, 30, 36, 41, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { 0, 1, 2, 5, 10, 16, 21, 27, 32, 38, -160 },
+        exp_r1 = { 0, 1, 2, 5, 10, 16, 21, 27, 32, 38, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 255, wh1 = 0 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 255, wh1 = 0 } },
     },
     {
         name = "OutScale-8: Exact oroad_vectors.json Sc4 Inverted Fork (0..447)",
@@ -171,12 +171,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 0,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, 8, 16, 32, 64, 96, 128, 160, 192, 223, 200 },
-        exp_r1 = { 0, -10, -20, -40, -80, -120, -160, -200, -240, -280, -200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { 0, 7, 14, 29, 58, 87, 117, 146, 175, 204, -160 },
+        exp_r1 = { 0, -10, -19, -37, -74, -110, -147, -183, -220, -256, 160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 128, wh1 = 255 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 242, wh1 = 255 } },
     },
     {
         name = "OutScale-9: Exact oroad_vectors.json Sc5 Hill Crest + CH4",
@@ -190,12 +190,12 @@ local CASES = {
         hd_vals = { 48, 32, -64, -80, -32, 0 },
         hs_val = 384,
         bb_idx = 0,
-        exp_horizon = 115,
+        exp_horizon = 100,
         exp_rx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12816 },
-        exp_r0 = { 0, 4, 9, 18, 36, 54, 72, 90, 108, 125, 200 },
-        exp_r1 = { 0, -4, -7, -14, -28, -42, -56, -70, -84, -98, 200 },
-        exp_cy8 = { 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 117, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 115, row = 0, wh0 = 128, wh1 = 255 }, { sy = 147, row = 105, wh0 = 125, wh1 = 255 }, { sy = 179, row = 212, wh0 = 122, wh1 = 255 }, { sy = 191, row = 252, wh0 = 122, wh1 = 255 } },
+        exp_r0 = { 0, 4, 8, 16, 32, 49, 65, 82, 98, 114, -160 },
+        exp_r1 = { 0, -4, -7, -13, -26, -39, -52, -64, -77, -90, -160 },
+        exp_cy8 = { 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 100, row = 0, wh0 = 128, wh1 = 255 }, { sy = 132, row = 105, wh0 = 123, wh1 = 255 }, { sy = 164, row = 212, wh0 = 118, wh1 = 255 }, { sy = 175, row = 252, wh0 = 115, wh1 = 255 } },
     },
     {
         name = "OutScale-10: Full-Depth Left Curve + CB_OUT1 Double-Buffer + Spline Clamp",
@@ -209,12 +209,12 @@ local CASES = {
         hd_vals = { 0, 0, 0, 0, 0, 0 },
         hs_val = 256,
         bb_idx = 1,
-        exp_horizon = 120,
+        exp_horizon = 104,
         exp_rx = { -1823, -1375, -1079, -691, -298, -105, -5, 0, 0, 0, 12816 },
-        exp_r0 = { -29, -25, -22, -20, -23, -29, -37, -45, -54, -63, 200 },
-        exp_r1 = { -29, -25, -22, -20, -23, -29, -37, -45, -54, -63, 200 },
-        exp_cy8 = { 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 122, 192, 192, 192, 192, 192, 192, 192, 192, 192 },
-        exp_ch4 = { { sy = 120, row = 0, wh0 = 255, wh1 = 0 }, { sy = 152, row = 113, wh0 = 255, wh1 = 0 }, { sy = 184, row = 227, wh0 = 255, wh1 = 0 }, { sy = 191, row = 252, wh0 = 255, wh1 = 0 } },
+        exp_r0 = { 23, 15, 9, 0, -13, -23, -32, -42, -50, -58, -160 },
+        exp_r1 = { 23, 15, 9, 0, -13, -23, -32, -42, -50, -58, -160 },
+        exp_cy8 = { 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 106, 176, 176, 176, 176, 176, 176, 176, 176, 176 },
+        exp_ch4 = { { sy = 104, row = 0, wh0 = 255, wh1 = 0 }, { sy = 136, row = 113, wh0 = 255, wh1 = 0 }, { sy = 168, row = 227, wh0 = 255, wh1 = 0 }, { sy = 175, row = 252, wh0 = 255, wh1 = 0 } },
     }
 }
 
@@ -266,18 +266,18 @@ local function asr1(v)
 end
 
 local function mode3_line_off(y)
-    if y < 96 then
+    if y < 88 then
         return 6 + y * 4
     else
-        return 391 + (y - 96) * 4
+        return 359 + (y - 88) * 4
     end
 end
 
 local function mode1_line_off(y)
-    if y < 96 then
+    if y < 88 then
         return 4 + y * 2
     else
-        return 197 + (y - 96) * 2
+        return 181 + (y - 88) * 2
     end
 end
 
@@ -355,32 +355,30 @@ local function verify_case(tc)
         check_eq("road1_h[" .. sidx .. "]", read_s16_gsu(CB_SCR_ROAD1_H + sidx * 2), tc.exp_r1[k])
     end
 
-    -- 3. clip_y[192] golden stride-8 samples & bounds [0..192]
-    for k = 1, 24 do
+    -- 3. clip_y[176] golden stride-8 samples & bounds [0..176]
+    for k = 1, 22 do
         local y = (k - 1) * 8
         check_eq("clip_y[" .. y .. "]", read_u8_gsu(CB_SRAM_CLIP_Y_OFF + y), tc.exp_cy8[k])
     end
-    for y = 0, 191 do
+    for y = 0, 175 do
         local cy = read_u8_gsu(CB_SRAM_CLIP_Y_OFF + y)
-        if cy > 192 and #errs < 8 then
+        if cy > 176 and #errs < 8 then
             table.insert(errs, string.format("clip_y[%d]=%d out of range", y, cy))
         end
     end
 
-    -- 4. cb_road_scan_rows[192] ($70:C180) & cb_road_screen_cx[192] ($70:C000)
-    for y = 0, 191 do
+    -- 4. cb_road_scan_rows[176] ($70:C180) & cb_road_screen_cx[176] ($70:C000)
+    for y = 0, 175 do
         local sr = read_u8_gsu(CB_ROAD_SCAN_ROWS_OFF + y)
         if y < tc.exp_horizon then
             check_eq("scan_rows_sky[" .. y .. "]", sr, 0xFF)
         end
         local row_idx = (sr == 0xFF) and 0 or sr
         local y_bg2 = math.floor((row_idx * 7) / 8)
-        local r0_cx = 128 - asr1(read_s16_gsu(CB_SCR_ROAD0_H + y_bg2 * 4))
-        local r1_cx = 128 - asr1(read_s16_gsu(CB_SCR_ROAD1_H + y_bg2 * 4))
+        local r0_cx = 128 - read_s16_gsu(CB_SCR_ROAD0_H + y_bg2 * 4)
+        local r1_cx = 128 - read_s16_gsu(CB_SCR_ROAD1_H + y_bg2 * 4)
         local exp_cx = r0_cx
-        if tc.rc_mode >= 3 and tc.rc_mode <= 6 then
-            exp_cx = asr1(r0_cx + r1_cx)
-        elseif tc.rc_mode == 2 or tc.rc_mode == 8 then
+        if tc.rc_mode == 2 or tc.rc_mode == 8 then
             exp_cx = r1_cx
         end
         check_eq("screen_cx[" .. y .. "]", read_s16_gsu(CB_ROAD_SCREEN_CX_OFF + y * 2), exp_cx)
@@ -389,18 +387,18 @@ local function verify_case(tc)
     -- 5. Mode 3 (CH1, CH2, CH3) & Mode 1 (CH4) HDMA block headers & terminators
     for _, ch_off in ipairs({ CB_OUT_CH1_OFF, CB_OUT_CH2_OFF, CB_OUT_CH3_OFF }) do
         local base = out_base + ch_off
-        check_eq("m3_hdr0@" .. ch_off, read_u8_gsu(base + 0), 16)
-        check_eq("m3_hdr5@" .. ch_off, read_u8_gsu(base + 5), 0xE0)
-        check_eq("m3_hdr390@" .. ch_off, read_u8_gsu(base + 390), 0xE0)
-        check_eq("m3_end775@" .. ch_off, read_u8_gsu(base + 775), 0x00)
+        check_eq("m3_hdr0@" .. ch_off, read_u8_gsu(base + 0), 24)
+        check_eq("m3_hdr5@" .. ch_off, read_u8_gsu(base + 5), 0xD8)
+        check_eq("m3_hdr358@" .. ch_off, read_u8_gsu(base + 358), 0xD8)
+        check_eq("m3_end711@" .. ch_off, read_u8_gsu(base + 711), 0x00)
     end
     local ch4_base = out_base + CB_OUT_CH4_OFF
-    check_eq("ch4_hdr0", read_u8_gsu(ch4_base + 0), 16)
+    check_eq("ch4_hdr0", read_u8_gsu(ch4_base + 0), 24)
     check_eq("ch4_hdr1", read_u8_gsu(ch4_base + 1), 0xFF)
     check_eq("ch4_hdr2", read_u8_gsu(ch4_base + 2), 0x00)
-    check_eq("ch4_hdr3", read_u8_gsu(ch4_base + 3), 0xE0)
-    check_eq("ch4_hdr196", read_u8_gsu(ch4_base + 196), 0xE0)
-    check_eq("ch4_end389", read_u8_gsu(ch4_base + 389), 0x00)
+    check_eq("ch4_hdr3", read_u8_gsu(ch4_base + 3), 0xD8)
+    check_eq("ch4_hdr180", read_u8_gsu(ch4_base + 180), 0xD8)
+    check_eq("ch4_end357", read_u8_gsu(ch4_base + 357), 0x00)
 
     -- 6. CH4 golden WH0/WH1 merge window samples + skybox anti-streak mask check
     for y = 0, tc.exp_horizon - 1 do
@@ -428,7 +426,7 @@ local function verify_case(tc)
     local r1_on = (tc.rc_mode >= 2 and tc.rc_mode <= 8)
     local prev_r0_hofs = nil
 
-    for y = 0, 191 do
+    for y = 0, 175 do
         local m3 = mode3_line_off(y)
         local ch1_hofs = read_u16_gsu(out_base + CB_OUT_CH1_OFF + m3 + 0)
         local ch2_hofs = read_u16_gsu(out_base + CB_OUT_CH2_OFF + m3 + 0)
@@ -442,9 +440,9 @@ local function verify_case(tc)
             check_eq("ch1_sky_hofs[" .. y .. "]", ch1_hofs, 0x0155)
             check_eq("ch2_sky_hofs[" .. y .. "]", ch2_hofs, 0)
             if y < 24 then
-                check_eq("ch2_hud_vofs[" .. y .. "]", ch2_vofs, (65536 - 17) & 0x03FF)
+                check_eq("ch2_hud_vofs[" .. y .. "]", ch2_vofs, (65536 - 25) & 0x03FF)
             else
-                check_eq("ch2_blank_vofs[" .. y .. "]", ch2_vofs, (231 - y) & 0x03FF)
+                check_eq("ch2_blank_vofs[" .. y .. "]", ch2_vofs, (223 - y) & 0x03FF)
             end
             local dist = tc.exp_horizon - y
             local exp_sky = 0x7C02
@@ -462,11 +460,11 @@ local function verify_case(tc)
                 table.insert(errs, string.format("y_bg2*2=%d hit sentinel range at Y=%d", y_bg2 * 2, y))
             end
             local r0_val = read_s16_gsu(CB_SCR_ROAD0_H + y_bg2 * 4)
-            local exp_r0_hofs = (128 + asr1(r0_val)) & 0x03FF
+            local exp_r0_hofs = (128 + r0_val) & 0x03FF
             check_eq("ch1_r0_hofs[" .. y .. "]", ch1_hofs, exp_r0_hofs)
 
-            -- Bottom scanlines Y=180..191 must stay smooth (never snap ~192 px into $3210 sentinel!)
-            if y >= 180 and prev_r0_hofs ~= nil then
+            -- Bottom scanlines Y=164..175 must stay smooth (never snap ~192 px into $3210 sentinel!)
+            if y >= 164 and prev_r0_hofs ~= nil then
                 local dh = math.abs(ch1_hofs - prev_r0_hofs)
                 if dh > 512 then
                     dh = 1024 - dh
@@ -479,11 +477,18 @@ local function verify_case(tc)
 
             if r1_on then
                 local r1_val = read_s16_gsu(CB_SCR_ROAD1_H + y_bg2 * 4)
-                local exp_r1_hofs = (128 + asr1(r1_val)) & 0x03FF
-                check_eq("ch2_r1_hofs[" .. y .. "]", ch2_hofs, exp_r1_hofs)
+                local r1_cx = 128 - r1_val
+                local half_w = 2 + math.floor((row_idx * 2 * 0x6364) / 65536)
+                if (r1_cx + half_w < 0) or (r1_cx - half_w >= 256) then
+                    check_eq("ch2_r1_wrap_blank_hofs[" .. y .. "]", ch2_hofs, 0)
+                    check_eq("ch2_r1_wrap_blank_vofs[" .. y .. "]", ch2_vofs, (223 - y) & 0x03FF)
+                else
+                    local exp_r1_hofs = (128 + r1_val) & 0x03FF
+                    check_eq("ch2_r1_hofs[" .. y .. "]", ch2_hofs, exp_r1_hofs)
+                end
             else
                 check_eq("ch2_off_hofs[" .. y .. "]", ch2_hofs, 0)
-                check_eq("ch2_off_vofs[" .. y .. "]", ch2_vofs, (231 - y) & 0x03FF)
+                check_eq("ch2_off_vofs[" .. y .. "]", ch2_vofs, (223 - y) & 0x03FF)
             end
 
             if ch3_col == 0x42F8 then

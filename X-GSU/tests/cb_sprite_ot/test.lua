@@ -93,7 +93,7 @@ local step_names = {
     [2] = "256-Bucket Z-Radix OT Painter's Order (osprites_vectors.json 8 Sprites)",
     [3] = "Far (255..65) vs Near (64..0) z_player=64 Split (osprites_vectors.json)",
     [4] = "OT Filtering (disabled / zero-size) & z_bucket Clamping (<0 / >255 / same-bucket)",
-    [5] = "Cold-Boot Sentinel ($CB52) Full 32-Col Clear (384B/col visible, >384B & FB1 untouched)",
+    [5] = "Cold-Boot Sentinel ($CB52) Full 32-Col Clear (352B/col visible Tiles 1..10, >=352B & FB1 untouched)",
     [6] = "Differential Dirty-Col FB Clear (clears prev_dirty col 5 only, preserves col 10 & mask)",
 }
 
@@ -134,10 +134,11 @@ function onTestSetup(address, value)
         for _, col in ipairs({ 0, 5, 16, 31 }) do
             local fb0_col = CB_FB0_OFF + col * 0x0200
             local fb1_col = CB_FB1_OFF + col * 0x0200
-            emu.writeWord(fb0_col + 0,   0xAAAA, emu.memType.gsuWorkRam)
-            emu.writeWord(fb0_col + 382, 0x5555, emu.memType.gsuWorkRam) -- last visible word
-            emu.writeWord(fb0_col + 384, 0xBEEF, emu.memType.gsuWorkRam) -- invisible >384B tail!
-            emu.writeWord(fb1_col + 0,   0xCAFE, emu.memType.gsuWorkRam) -- FB1 must remain untouched!
+            emu.writeWord(fb0_col + 0,   0xDEAD, emu.memType.gsuWorkRam) -- Tile 0 under HUD untouched!
+            emu.writeWord(fb0_col + 32,  0xAAAA, emu.memType.gsuWorkRam) -- first cleared word (Tile 1)
+            emu.writeWord(fb0_col + 350, 0x5555, emu.memType.gsuWorkRam) -- last visible word (Tile 10)
+            emu.writeWord(fb0_col + 352, 0xBEEF, emu.memType.gsuWorkRam) -- invisible >=352B tail!
+            emu.writeWord(fb1_col + 32,  0xCAFE, emu.memType.gsuWorkRam) -- FB1 must remain untouched!
         end
     elseif step == 6 then
         emu.writeWord(TEST_CASE_IDX, 5, emu.memType.gsuWorkRam)
@@ -147,9 +148,9 @@ function onTestSetup(address, value)
         emu.writeWord(CB_DESC_OFF + 0x04, 0x0043, emu.memType.gsuWorkRam) -- frame_id
         emu.writeWord(CB_DESC_OFF + 0x06, 0x0000, emu.memType.gsuWorkRam) -- back_buf = 0
         -- Dirty both col 5 and col 10 in FB0: ONLY col 5 should be cleared!
-        emu.writeWord(CB_FB0_OFF +  5 * 0x0200 + 0,   0x1234, emu.memType.gsuWorkRam)
-        emu.writeWord(CB_FB0_OFF +  5 * 0x0200 + 382, 0x5678, emu.memType.gsuWorkRam)
-        emu.writeWord(CB_FB0_OFF + 10 * 0x0200 + 0,   0x9ABC, emu.memType.gsuWorkRam)
+        emu.writeWord(CB_FB0_OFF +  5 * 0x0200 + 32,  0x1234, emu.memType.gsuWorkRam)
+        emu.writeWord(CB_FB0_OFF +  5 * 0x0200 + 350, 0x5678, emu.memType.gsuWorkRam)
+        emu.writeWord(CB_FB0_OFF + 10 * 0x0200 + 32,  0x9ABC, emu.memType.gsuWorkRam)
     end
 end
 
@@ -222,19 +223,20 @@ function onTestStop(address, value)
         for _, col in ipairs({ 0, 5, 16, 31 }) do
             local fb0_col = CB_FB0_OFF + col * 0x0200
             local fb1_col = CB_FB1_OFF + col * 0x0200
-            local w0   = emu.readWord(fb0_col + 0,   emu.memType.gsuWorkRam, false)
-            local w382 = emu.readWord(fb0_col + 382, emu.memType.gsuWorkRam, false)
-            local tail = emu.readWord(fb0_col + 384, emu.memType.gsuWorkRam, false)
-            local fb1w = emu.readWord(fb1_col + 0,   emu.memType.gsuWorkRam, false)
-            if w0 ~= 0 or w382 ~= 0 or tail ~= 0xBEEF or fb1w ~= 0xCAFE then
+            local whud = emu.readWord(fb0_col + 0,   emu.memType.gsuWorkRam, false)
+            local w32  = emu.readWord(fb0_col + 32,  emu.memType.gsuWorkRam, false)
+            local w350 = emu.readWord(fb0_col + 350, emu.memType.gsuWorkRam, false)
+            local tail = emu.readWord(fb0_col + 352, emu.memType.gsuWorkRam, false)
+            local fb1w = emu.readWord(fb1_col + 32,  emu.memType.gsuWorkRam, false)
+            if whud ~= 0xDEAD or w32 ~= 0 or w350 ~= 0 or tail ~= 0xBEEF or fb1w ~= 0xCAFE then
                 passed = false
             end
         end
         detail = string.format("sentinel=0x%04X dirty_cnt=%d fb1_prev=0x%04X/0x%04X", sent, dcnt, plo1, phi1)
     elseif step == 6 then
-        local c5_0  = emu.readWord(CB_FB0_OFF +  5 * 0x0200 + 0,   emu.memType.gsuWorkRam, false)
-        local c5_e  = emu.readWord(CB_FB0_OFF +  5 * 0x0200 + 382, emu.memType.gsuWorkRam, false)
-        local c10_0 = emu.readWord(CB_FB0_OFF + 10 * 0x0200 + 0,   emu.memType.gsuWorkRam, false)
+        local c5_0  = emu.readWord(CB_FB0_OFF +  5 * 0x0200 + 32,  emu.memType.gsuWorkRam, false)
+        local c5_e  = emu.readWord(CB_FB0_OFF +  5 * 0x0200 + 350, emu.memType.gsuWorkRam, false)
+        local c10_0 = emu.readWord(CB_FB0_OFF + 10 * 0x0200 + 32,  emu.memType.gsuWorkRam, false)
         local plo0  = emu.readWord(PREV_LO0, emu.memType.gsuWorkRam, false)
         local dcnt  = emu.readWord(CB_OUT0_OFF + 0x0AE6, emu.memType.gsuWorkRam, false)
         local fid   = emu.readWord(CB_OUT0_OFF + 0x0AE4, emu.memType.gsuWorkRam, false)
