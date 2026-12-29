@@ -1,6 +1,6 @@
 .include "libSFX.i"
 .include "pointers.s"
-.include "CpuMacros.s"
+.include "../common/cpu_macros.i"
 .import GSU_FRAME_HALF
 .import GSU_INIT_FLAG
 .import GSU_JOYPAD
@@ -24,7 +24,7 @@ Main:
 
         ;Configure GSU
         ;initGSU_4bpp_obj 
-        initGSU_4bpp_160
+        sfx_init_gsu $03, , screenbuffer, %00011101
         
         ;Start running snes cpu from work ram
         jml __MAIN_LOOP_RUN__
@@ -91,12 +91,12 @@ Main2:
         
         VBL_set Vblank
         VBL_on
-        gsuOn
+        sfx_gsu_start
 
 ;infinite loop
 infinite_loop:       
    
-   gsuRunning
+   sfx_gsu_running
    beq gsu_is_idle
    bra     infinite_loop
 
@@ -132,9 +132,9 @@ Vblank:
 
 transfer:
         ;if frame finished?
-        gsuRunning
+        sfx_gsu_running
         beq :+
-        endVBlank
+        sfx_end_vblank
 
         ;screen off only when half-frame DMA is ready
 :       lda #inidisp(OFF, DISP_BRIGHTNESS_MAX)
@@ -145,58 +145,8 @@ transfer:
         lda z:SFX_joy1cont
         sta f:GSU_JOYPAD
         RW_pull
-        lda z:VRAM_screen_select
-        bne drawScreen2
-        jmp drawScreen1
-        
-drawScreen2:
-                ;Where do we copy from?
-                lda z:SFX_buffer_position
-                beq :+
-        ;copyFromHalf:
-                VRAM_memcpy (VRAM_screen_2 + screenbuffer_len), (screenbuffer ), screenbuffer_len
-                stz z:SFX_buffer_position ;sfx reads from start of work ram
-                lda #$00
-                sta f:GSU_FRAME_HALF
-                stz z:VRAM_screen_select ; write to the other screen
-                ldx     #bg12nba(VRAM_screen_2, 0)
-                stx     BG12NBA
-                stz FRAME_READY
-                gsuOn
-                endVBlank
-        :;copyFromStart:        
-                VRAM_memcpy VRAM_screen_2, screenbuffer, screenbuffer_len
-                lda #$01;sfx reads from middle of work ram
-                sta z:SFX_buffer_position
-                sta f:GSU_FRAME_HALF
-                stz FRAME_READY
-                gsuOn
-                endVBlank
-drawScreen1:        
-                ;Where do we copy from?
-                lda z:SFX_buffer_position
-                bne copyFromHalf
-                jmp copyFromStart
-        copyFromHalf:
-                VRAM_memcpy (VRAM_screen_1 + screenbuffer_len), (screenbuffer ), screenbuffer_len
-                stz z:SFX_buffer_position ;sfx reads from start of work ram
-                lda #$00
-                sta f:GSU_FRAME_HALF
-                lda #$01
-                sta z:VRAM_screen_select ; write to the other screen
-                ldx #bg12nba(VRAM_screen_1, 0)
-                stx BG12NBA
-                stz FRAME_READY
-                gsuOn
-                endVBlank
-        copyFromStart:        
-                VRAM_memcpy VRAM_screen_1, screenbuffer, screenbuffer_len
-                lda #$01 ;sfx reads from middle of work ram
-                sta z:SFX_buffer_position
-                sta f:GSU_FRAME_HALF
-                stz FRAME_READY
-                gsuOn
-                endVBlank
+        stz FRAME_READY
+        sfx_vram_double_buffer_flip VRAM_screen_1, VRAM_screen_2, screenbuffer, screenbuffer_len, VRAM_screen_select, SFX_buffer_position, GSU_FRAME_HALF, %00011101
 .segment "RODATA"
 .include "backgroundMap.s"
 

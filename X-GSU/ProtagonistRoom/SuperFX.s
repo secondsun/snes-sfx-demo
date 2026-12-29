@@ -16,7 +16,7 @@
 
 .include "libSFX.i"
 .include "pointers.s"
-.include "CpuMacros.s"
+.include "../common/cpu_macros.i"
 .include "../scpu_assets/cpu_asset_loader.i"
 .include "../scpu_assets/asset_source_rom.i"
 
@@ -70,7 +70,7 @@ Main:
         stz     CGDATA
 
         ; Configure GSU hardware registers (PBR=$03, ROMBR=$04, SCBR=$20, SCMR=%00011101)
-        initGSU_4bpp_160
+        sfx_init_gsu $03, $04, screenbuffer, %00011101
 
         jml     __MAIN_LOOP_RUN__
 
@@ -105,7 +105,7 @@ Main2:
         sta     z:SFX_inidisp
 
         VBL_set Vblank
-        gsuOn
+        sfx_gsu_start
         VBL_on
 
 infinite_loop:
@@ -123,7 +123,7 @@ Vblank:
 
         lda     a:sfx_gsu_load_lock
         beq     :+
-        endVBlank
+        sfx_end_vblank
 :
         ; Toggle auto_spin_shadow on rising-edge SELECT press
         lda     z:SFX_joy1trig + 1
@@ -133,9 +133,9 @@ Vblank:
         eor     #$01
         sta     a:auto_spin_shadow
 :
-        gsuRunning
+        sfx_gsu_running
         beq     :+
-        endVBlank
+        sfx_end_vblank
 :
         ; GSU is idle; release RAN briefly or write while GSU idle?
         ; Note: while GSU is stopped (GO=0), S-CPU can access $70 if RAN is cleared,
@@ -150,58 +150,7 @@ Vblank:
         sta     f:GSU_AUTO_SPIN
         RW a8
 
-        lda     z:VRAM_screen_select
-        bne     drawScreen2
-        jmp     drawScreen1
-
-drawScreen2:
-        lda     z:SFX_buffer_position
-        beq     @copyStart2
-        VRAM_memcpy (VRAM_screen_2 + screenbuffer_len), screenbuffer, screenbuffer_len
-        stz     z:SFX_buffer_position
-        lda     #$00
-        sta     f:GSU_FRAME_HALF
-        stz     z:VRAM_screen_select
-        lda     #bg12nba(VRAM_screen_2, 0)
-        sta     BG12NBA
-        lda     #%00011101
-        sta     GSU_SCMR
-        gsuOn
-        endVBlank
-@copyStart2:
-        VRAM_memcpy VRAM_screen_2, screenbuffer, screenbuffer_len
-        lda     #$01
-        sta     z:SFX_buffer_position
-        sta     f:GSU_FRAME_HALF
-        lda     #%00011101
-        sta     GSU_SCMR
-        gsuOn
-        endVBlank
-
-drawScreen1:
-        lda     z:SFX_buffer_position
-        bne     @copyHalf1
-        VRAM_memcpy VRAM_screen_1, screenbuffer, screenbuffer_len
-        lda     #$01
-        sta     z:SFX_buffer_position
-        sta     f:GSU_FRAME_HALF
-        lda     #%00011101
-        sta     GSU_SCMR
-        gsuOn
-        endVBlank
-@copyHalf1:
-        VRAM_memcpy (VRAM_screen_1 + screenbuffer_len), screenbuffer, screenbuffer_len
-        stz     z:SFX_buffer_position
-        lda     #$00
-        sta     f:GSU_FRAME_HALF
-        lda     #$01
-        sta     z:VRAM_screen_select
-        lda     #bg12nba(VRAM_screen_1, 0)
-        sta     BG12NBA
-        lda     #%00011101
-        sta     GSU_SCMR
-        gsuOn
-        endVBlank
+        sfx_vram_double_buffer_flip VRAM_screen_1, VRAM_screen_2, screenbuffer, screenbuffer_len, VRAM_screen_select, SFX_buffer_position, GSU_FRAME_HALF, %00011101
 
 ; ==============================================================================
 ; Level Descriptor & BG1 Tilemap in RODATA ($80)

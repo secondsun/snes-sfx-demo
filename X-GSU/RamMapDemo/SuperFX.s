@@ -26,7 +26,7 @@
 
 .include "libSFX.i"
 .include "pointers.s"
-.include "CpuMacros.s"
+.include "../common/cpu_macros.i"
 .include "../scpu_assets/cpu_asset_loader.i"
 .include "../scpu_assets/asset_source_rom.i"
 
@@ -157,7 +157,7 @@ Main:
         RW_pull
 
         ; Configure GSU hardware registers (PBR=$03, ROMBR=$04, SCBR=$20, SCMR=%00011101)
-        initGSU_4bpp_160
+        sfx_init_gsu $03, $04, screenbuffer, %00011101
 
         jml     __MAIN_LOOP_RUN__
 
@@ -192,7 +192,7 @@ Main2:
         sta     z:SFX_inidisp
 
         VBL_set Vblank
-        gsuOn
+        sfx_gsu_start
         VBL_on
 
 infinite_loop:
@@ -202,7 +202,7 @@ infinite_loop:
 
         ; Wait for GSU to complete any in-flight pass before releasing GSU_SCMR
 @wait_gsu_done:
-        gsuRunning
+        sfx_gsu_running
         bne     @wait_gsu_done
 
         ; Lock VBlank GSU dispatch and release GSU ROM/RAM bus so 65816 can
@@ -232,7 +232,7 @@ infinite_loop:
         ; Reset half-frame pipeline to Pass 0 and launch GSU import + Pass 0 render
         stz     z:SFX_buffer_position
         stz     a:pending_level_swap
-        gsuOn
+        sfx_gsu_start
         bra     infinite_loop
 
 ; ==============================================================================
@@ -248,7 +248,7 @@ Vblank:
         ; Never touch GSU or VRAM while the 65816 main thread is staging Bank $71
         lda     a:sfx_gsu_load_lock
         beq     :+
-        endVBlank
+        sfx_end_vblank
 :
         ; Check rising-edge SELECT (next level) and START (previous level)
         lda     z:SFX_joy1trig + 1
@@ -266,12 +266,12 @@ Vblank:
         ; If a level swap is pending, let the main loop take over cleanly
         lda     a:pending_level_swap
         beq     :+
-        endVBlank
+        sfx_end_vblank
 :
         ; Wait until current GSU half-frame pass finishes
-        gsuRunning
+        sfx_gsu_running
         beq     :+
-        endVBlank
+        sfx_end_vblank
 :
         ; Forward held joypad state (L/R yaw, D-Pad pan) to GSU
         RW a16
@@ -279,50 +279,7 @@ Vblank:
         sta     f:GSU_JOYPAD
         RW a8
 
-        lda     z:VRAM_screen_select
-        bne     drawScreen2
-        jmp     drawScreen1
-
-drawScreen2:
-        lda     z:SFX_buffer_position
-        beq     @copyStart2
-        VRAM_memcpy (VRAM_screen_2 + screenbuffer_len), screenbuffer, screenbuffer_len
-        stz     z:SFX_buffer_position
-        lda     #$00
-        sta     f:GSU_FRAME_HALF
-        stz     z:VRAM_screen_select
-        lda     #bg12nba(VRAM_screen_2, 0)
-        sta     BG12NBA
-        gsuOn
-        endVBlank
-@copyStart2:
-        VRAM_memcpy VRAM_screen_2, screenbuffer, screenbuffer_len
-        lda     #$01
-        sta     z:SFX_buffer_position
-        sta     f:GSU_FRAME_HALF
-        gsuOn
-        endVBlank
-
-drawScreen1:
-        lda     z:SFX_buffer_position
-        bne     @copyHalf1
-        VRAM_memcpy VRAM_screen_1, screenbuffer, screenbuffer_len
-        lda     #$01
-        sta     z:SFX_buffer_position
-        sta     f:GSU_FRAME_HALF
-        gsuOn
-        endVBlank
-@copyHalf1:
-        VRAM_memcpy (VRAM_screen_1 + screenbuffer_len), screenbuffer, screenbuffer_len
-        stz     z:SFX_buffer_position
-        lda     #$00
-        sta     f:GSU_FRAME_HALF
-        lda     #$01
-        sta     z:VRAM_screen_select
-        lda     #bg12nba(VRAM_screen_1, 0)
-        sta     BG12NBA
-        gsuOn
-        endVBlank
+        sfx_vram_double_buffer_flip VRAM_screen_1, VRAM_screen_2, screenbuffer, screenbuffer_len, VRAM_screen_select, SFX_buffer_position, GSU_FRAME_HALF, %00011101
 
 ; ==============================================================================
 ; Level Descriptors & BG1 Tilemap in RODATA ($80)
