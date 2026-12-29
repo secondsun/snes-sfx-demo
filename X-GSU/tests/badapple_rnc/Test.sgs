@@ -1,0 +1,84 @@
+; SuperFX
+; Bad Apple RNC Method 1 bank-boundary & speed benchmark test
+; Streams the first 4096 bytes of badapple.bin across the $04FFFF -> $058000
+; LoROM bank boundary using a $4000-byte circular lookback buffer.
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/structs.i"
+.include "../../common/var.i"
+.include "libSFX.i"
+
+RING_SIZE    = $4000
+FRAME_BYTES  = 2048
+TOTAL_HI     = $0005
+TOTAL_LO     = $E601
+
+.segment "GSURAM"
+FRAME_PRODUCED:
+    .res 2
+RING_BUF:
+    .res RING_SIZE
+
+.segment "GSUCODE"
+GSU_Code:
+
+init_stack
+register data_addr, bank, size_hi, size_lo, buf_base, buf_size, total_bytes, frame_bytes, produced
+
+    ; Initialize RNC bitstream reader
+    iwt data_addr, #(.loword(badapple))
+    iwt bank, #(.hiword(badapple))
+    iwt size_hi, #$0005
+    iwt size_lo, #$3872
+    call initialize_buffer data_addr, bank, size_hi, size_lo
+
+    ; Initialize resumable streaming state into $4000-byte circular lookback buffer
+    iwt data_addr, #(.loword(badapple))
+    iwt bank, #(.hiword(badapple))
+    iwt buf_base, #RING_BUF
+    iwt buf_size, #RING_SIZE
+    iwt total_bytes, #0
+    call decompress_stream_init data_addr, bank, buf_base, buf_size, total_bytes
+
+    ; Set 32-bit byte count = 386,561 ($0005E601) — spans 32 RNC packs (0..31)
+    iwt size_hi, #TOTAL_HI
+    iwt size_lo, #TOTAL_LO
+    call decompress_stream_set_count size_hi, size_lo
+
+frame_loop:
+test_frame_start:
+    iwt frame_bytes, #FRAME_BYTES
+    call decompress_frame frame_bytes : produced
+    sm (FRAME_PRODUCED), produced
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+test_frame_done:
+    with produced
+    add #0
+    beq done_loop
+    nop
+    iwt r15, #frame_loop
+    nop
+
+done_loop:
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+test_stop:
+    nop
+    stop
+    nop
+
+.include "../../rnc/gsu_decompress.i"

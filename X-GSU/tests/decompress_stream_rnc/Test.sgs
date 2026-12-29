@@ -1,0 +1,76 @@
+; SuperFX
+; Resumable streaming RNC Method 1 decompression test
+; Tests decompress_stream_init + decompress_frame with prime frame slices and circular wrap-around.
+
+.include "../../common/stack.i"
+.include "../../common/function.i"
+.include "../../common/structs.i"
+.include "../../common/var.i"
+.include "libSFX.i"
+
+RING_SIZE   = 192
+FRAME_BYTES = 29
+TOTAL_BYTES = $0156
+
+.segment "GSURAM"
+FRAME_PRODUCED:
+    .res 2
+RING_BUF:
+    .res RING_SIZE
+
+.segment "GSUCODE"
+GSU_Code:
+
+init_stack
+register data_addr, bank, size_hi, size_lo, buf_base, buf_size, total_bytes, frame_bytes, produced
+
+    ; Initialize RNC bitstream reader
+    iwt data_addr, #(.loword(badapple))
+    iwt bank, #(.hiword(badapple))
+    iwt size_hi, #$0
+    iwt size_lo, #$7B
+    call initialize_buffer data_addr, bank, size_hi, size_lo
+
+    ; Initialize resumable streaming state into circular lookback buffer
+    iwt data_addr, #(.loword(badapple))
+    iwt bank, #(.hiword(badapple))
+    iwt buf_base, #RING_BUF
+    iwt buf_size, #RING_SIZE
+    iwt total_bytes, #TOTAL_BYTES
+    call decompress_stream_init data_addr, bank, buf_base, buf_size, total_bytes
+
+frame_loop:
+    iwt frame_bytes, #FRAME_BYTES
+    call decompress_frame frame_bytes : produced
+    sm (FRAME_PRODUCED), produced
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+test_frame_done:
+    with produced
+    add #0
+    beq done_loop
+    nop
+    iwt r15, #frame_loop
+    nop
+
+done_loop:
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+    nop
+test_stop:
+    nop
+    stop
+    nop
+
+.include "../../rnc/gsu_decompress.i"

@@ -20,7 +20,8 @@ snes-sfx-demo/
 │   ├── IsoEngine/           # Interactive 3D isometric camera & ROM-resident terrain engine
 │   ├── StarshipMap/         # Multi-room 3D starship interior showcase on IsoEngine
 │   ├── RamMapDemo/          # Multi-level / multi-atlas Bank-$71 RAM-staged showcase
-│   ├── rnc/                 # Rob Northen Compression (RNC) decompressor (Work In Progress)
+│   ├── BadAppleDemo/        # 256×192 30 fps SuperFX 3 + MSU-1 RNC streaming video player
+│   ├── rnc/                 # Rob Northen Compression (RNC Method 1) SuperFX decompressor
 │   └── tests/               # Automated unit test suite run via headless Mesen CE
 ├── SpriteScale/             # SuperFX polygon rasterization demo & scaling engine
 ├── edge-table/              # Scanline edge-table specification & span clipping architecture
@@ -55,15 +56,19 @@ snes-sfx-demo/
 4. **`RamMapDemo`** (`/X-GSU/RamMapDemo`):
    - Bank-`$71` RAM-staged isometric showcase loading 3 `sfx-studio`-authored levels (`8×8`, `12×10`, `16×16`) across 2 distinct texture atlases (`64×128` `stride_shift=6` and `128×128` `stride_shift=7`) with runtime `SELECT` level hot-swapping, `atlas_id` deduplication, and live CGRAM palette replacement.
 
-5. **`SpriteScale`** (`/SpriteScale`):
+5. **`BadAppleDemo`** ([`/X-GSU/BadAppleDemo`](X-GSU/BadAppleDemo/README.md)):
+   - Full-motion `256×192` @ locked **30.0 fps** monochrome video + 44.1 kHz stereo MSU-1 audio player for SuperFX 3 (`ROM_CHIPSET = $17`).
+   - Streams tile-ordered 1bpp frames compressed with **RNC Method 1** (`BadAppleDemo.msu` + `BadAppleDemo-1.pcm`) and decompresses them in two pipelined half-frame slices via a single 512-byte cache-locked GSU kernel with 256-byte O(1) Huffman prefix LUTs. See [`X-GSU/BadAppleDemo/README.md`](X-GSU/BadAppleDemo/README.md) for video download, conversion (`build_msu.py`), and build instructions.
+
+6. **`SpriteScale`** (`/SpriteScale`):
    - SuperFX polygon rasterization demo and sprite scaling engine.
    - Implements dynamic scanline edge-table rasterization techniques.
 
-6. **`edge-table`** (`/edge-table` and `/docs/edgeTable.txt`):
+7. **`edge-table`** (`/edge-table` and `/docs/edgeTable.txt`):
    - Architecture and specification for dynamic scanline edge-table rendering.
    - Organizes scanlines into 160 row buckets, managing span insertion, front-to-back occlusion clipping, and affine texture stepping.
 
-7. **`X-GSU/tests`** (`/X-GSU/tests`):
+8. **`X-GSU/tests`** (`/X-GSU/tests`):
    - Comprehensive headless automated unit test suite executed via Mesen CE with Lua verification scripts.
 
 ---
@@ -174,7 +179,17 @@ Produces `X-GSU/RamMapDemo/SuperFX.sfc`.
 - **`L` / `R`**: Orbit isometric camera yaw (`45°` increments).
 - **`D-Pad`**: Pan camera target across the active level grid.
 
-### 3. `SpriteScale` (Polygon & Scanline Demo)
+### 3. `BadAppleDemo` (256×192 30 fps SuperFX 3 + MSU-1 Video Player)
+Streams RNC Method 1 compressed 1bpp tile frames and synchronized 44.1 kHz stereo audio from MSU-1. Requires generating `BadAppleDemo.msu` and `BadAppleDemo-1.pcm` from the source video via `build_msu.py` — see [`X-GSU/BadAppleDemo/README.md`](X-GSU/BadAppleDemo/README.md) for full download, conversion, and emulator setup instructions.
+
+```bash
+# Convert video and build BadAppleDemo ROM
+python3 X-GSU/BadAppleDemo/build_msu.py /path/to/bad_apple.mp4
+make -C X-GSU/BadAppleDemo
+```
+Produces `X-GSU/BadAppleDemo/BadAppleDemo.sfc`, `BadAppleDemo.msu`, and `BadAppleDemo-1.pcm`.
+
+### 4. `SpriteScale` (Polygon & Scanline Demo)
 SuperFX polygon rasterizer and scanline edge-table scaling demo.
 
 ```bash
@@ -207,7 +222,7 @@ Unit tests run headlessly in **Mesen CE** using Lua breakpoints to validate memo
 - **Arithmetic & Tables**: `sqrt`, `reciprocal`, `trig`
 - **ROM Isometric Rasterizer & Geometry**: `plot_texel`, `draw_textured_triangle`, `test_lattice`, `test_cached_trap`, `test_compile_traps`, `test_map_grid`, `test_texture_repeat`, `test_architectural_archetypes`, `test_slopes_stairs`, `test_edge_panels`
 - **Bank-`$71` Isometric Runtime & 65816/MSU-1 Loaders**: `test_draw_cached_trap_ram`, `test_iso_ram_import`, `test_iso_ram_grid`, `test_iso_studio_roundtrip`, `test_cpu_asset_loader`, `test_cpu_msu1_loader`
-- **Compression (WIP)**: `buffer_rnc`, `decode_rnc`, `hufftable_rnc`
+- **Compression (RNC Method 1)**: `buffer_rnc`, `decode_rnc`, `hufftable_rnc`, `decompress_stream_rnc`, `badapple_rnc`
 - **Memory & System**: `rom_to_ram`
 
 ---

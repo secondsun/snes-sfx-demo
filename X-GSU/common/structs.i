@@ -82,5 +82,24 @@
     nodes .res 32* .sizeof(node); ; +4
 .endstruct
 
+RNC_STATE_INIT_CHUNK    = 0
+RNC_STATE_READ_LITERAL  = 1
+RNC_STATE_COPY_LITERALS = 2
+RNC_STATE_READ_MATCH    = 3
+RNC_STATE_COPY_MATCH    = 4
+
+.struct rnc_stream_state
+   subchunks      .res 2 ; remaining subchunks in current Huffman chunk
+   literal_length .res 2 ; remaining raw literal bytes to copy
+   pending_offset .res 2 ; active LZ77 back-reference offset (1-based)
+   pending_count  .res 2 ; remaining LZ77 back-reference bytes to copy
+   out_index      .res 2 ; write cursor offset within circular buffer [0..buf_size)
+   out_counter    .res 2 ; remaining uncompressed bytes in stream (low 16 bits)
+   out_counter_hi .res 2 ; remaining uncompressed bytes in stream (high 16 bits)
+   buf_base       .res 2 ; base address of circular lookback buffer in GSURAM
+   buf_size       .res 2 ; circular lookback buffer size (e.g. $4000 or 2*$1800)
+   state          .res 2 ; resumable FSM state (RNC_STATE_*)
+.endstruct
+
 
 .endif   

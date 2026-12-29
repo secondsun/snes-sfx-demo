@@ -8,8 +8,6 @@ __VARS_DEFINED__ = 1
 gsu_stack_ram:
 	.res .sizeof(gsu_stack)
 	
-RNC_HEADER:
-  .res .sizeof(rnc_header)
 ;Global Camera   
 CAMERA:
   .res .sizeof(camera)
@@ -24,21 +22,5 @@ __LOOKAT_XAXIS__ = LOOKAT_MATRIX
 __LOOKAT_ZAXIS_W__ = LOOKAT_MATRIX + 2 * .sizeof(vector4) + .sizeof(vector3) 
 __LOOKAT_YAXIS_W__ = LOOKAT_MATRIX + .sizeof(vector4) + .sizeof(vector3) 
 __LOOKAT_XAXIS_W__ = LOOKAT_MATRIX + .sizeof(vector3) 
-
-;Decompress GLOBALS
-RNC_WORD_BUFFER:
-  .res .sizeof(rncbuffer)
-
-;val literalTable = HuffTree();
-literalTable:
-	.res .sizeof(hufftree)
-
-;val lengthTable = HuffTree();
-lengthTable:
-	.res .sizeof(hufftree)
-
-;val positionTable = HuffTree();
-positionTable:
-	.res .sizeof(hufftree)
 
 .endif

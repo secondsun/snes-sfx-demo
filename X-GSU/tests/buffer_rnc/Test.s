@@ -44,4 +44,4 @@ loops:
 .segment "GSUDATA"
 badapple:
 .export badapple
-  incbin Badapple, "badapple.bin"
+  incbin Badapple, "quickfox.bin"

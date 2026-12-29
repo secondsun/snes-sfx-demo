@@ -1,0 +1,77 @@
+; ==============================================================================
+; BadAppleDemo — SuperFX (GSU) Pipelined Half-Frame RNC Decompressor
+;
+; Entry points:
+;   GSU_Code       — initializes stream for a new frame, decompresses first half
+;                    (bytes 0..3071), sets HALF_READY = 1, and halts.
+;   GSU_SecondHalf — resumes stream for second half (bytes 3072..6143),
+;                    sets HALF_READY = 2, increments FRAME_COUNT, and halts.
+; ==============================================================================
+
+.include "../common/stack.i"
+.include "../common/function.i"
+.include "../common/structs.i"
+.include "libSFX.i"
+
+.export GSU_Code
+.export GSU_SecondHalf
+.export HALF_READY
+.export RNC_SRC_BUF
+.export FRAME_BUF
+
+RNC_SRC_MAX = 4096                      ; Max compressed frame size (avg ~534 B)
+FRAME_BYTES = 6144                      ; 256x192 / 8 (tile-ordered 1bpp bp0)
+HALF_BYTES  = 3072                      ; 6,144 / 2 bytes per 1/60s VBlank slice
+
+.segment "GSURAM"
+FRAME_COUNT:
+    .res 2
+HALF_READY:
+    .res 2                              ; 0 = busy, 1 = half 0 ready, 2 = half 1 ready
+RNC_SRC_BUF:
+    .res RNC_SRC_MAX
+FRAME_BUF:
+    .res FRAME_BYTES
+
+.segment "GSUCODE"
+GSU_Code:
+    init_stack
+    iwt r0, #0
+    sm (HALF_READY), r0
+
+    register src_addr, dst_addr, out_count
+    iwt src_addr, #RNC_SRC_BUF
+    iwt dst_addr, #FRAME_BUF
+    iwt out_count, #FRAME_BYTES
+    call decompress_ram_init src_addr, dst_addr, out_count
+
+    iwt out_count, #HALF_BYTES
+    call decompress_ram_slice out_count
+
+    iwt r0, #1
+    sm (HALF_READY), r0
+    nop
+    stop
+    nop
+
+GSU_SecondHalf:
+    init_stack
+    iwt r0, #0
+    sm (HALF_READY), r0
+
+    register slice_bytes
+    iwt slice_bytes, #HALF_BYTES
+    call decompress_ram_slice slice_bytes
+
+    iwt r0, #2
+    sm (HALF_READY), r0
+
+    lm r0, (FRAME_COUNT)
+    inc r0
+    sm (FRAME_COUNT), r0
+
+    nop
+    stop
+    nop
+
+.include "../rnc/gsu_decompress.i"

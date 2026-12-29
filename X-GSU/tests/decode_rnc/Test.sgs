@@ -42,7 +42,7 @@ register data_addr, bank, size_hi, size_lo, out_buf, byte_count
 	iwt data_addr, #(.loword(badapple))
 	iwt bank, #(.hiword(badapple))
 	iwt out_buf, #OUTPUT
-	iwt byte_count, #$7B
+	iwt byte_count, #$0156
 	call decompress data_addr, bank, out_buf, byte_count
 	
 	nop
