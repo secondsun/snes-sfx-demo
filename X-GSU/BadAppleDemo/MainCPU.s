@@ -23,6 +23,7 @@
 .import HALF_READY
 .import RNC_SRC_BUF
 .import FRAME_BUF
+.import __SMPCODE_LOAD__, __SMPCODE_RUN__, __SMPCODE_SIZE__
 
 ; VRAM layout (byte addresses)
 VRAM_SCREEN_1      = $0000              ; 768 2bpp tiles ($0000..$2FFF byte, $0000..$17FF word)
@@ -45,8 +46,10 @@ msu_busy:          .res 1               ; 1 = main loop is copying MSU-1 data to
 frame_idx:         .res 2               ; Video frame currently being fetched/decoded
 target_frame_idx:  .res 2               ; Real-time 30 fps frame index locked to audio clock
 frame_count:       .res 2               ; Total frames from BAP1 header (low 16 bits)
-cur_comp_size:     .res 2               ; Compressed byte length of fetched frame
-tmp_seek:          .res 4               ; Scratch 32-bit MSU_SEEK value
+cur_comp_size:       .res 2             ; Compressed byte length of fetched frame
+tmp_seek:            .res 4             ; Scratch 32-bit MSU_SEEK value
+table_cached_frames: .res 2             ; Frame-table entries cached in EXRAM ($7F:0000, max 8191)
+cur_msu_pos:         .res 4             ; Current 32-bit MSU_READ stream offset ($FFFFFFFF = invalid)
 
 .segment "CODE"
 Main:
@@ -59,6 +62,17 @@ Main:
         lda     #inidisp(OFF, DISP_BRIGHTNESS_MAX)
         sta     INIDISP
 
+        ; Scrub and unmute the S-DSP (FLG=$20: RESET=0, MUTE=0, ECEN=1).
+        ; On real SNES / FXPAK Pro hardware, cold-boot FLG=$E0 asserts S-DSP
+        ; Pin 39 (/MUTE), which clamps the analog mixer and silences MSU-1
+        ; cartridge audio on pins 31 & 62.
+        SMP_ready
+        SMP_exec __SMPCODE_RUN__, __SMPCODE_LOAD__, __SMPCODE_SIZE__, __SMPCODE_RUN__
+        ldx     #$55AA
+@wait_smp_unmute:
+        cpx     SMPIO0
+        bne     @wait_smp_unmute
+
         ; Detect MSU-1 hardware signature "S-MSU1" at $2002..$2007
         jsr     msu_verify_all
         bcs     @msu_ok
@@ -68,6 +82,10 @@ Main:
         ; Copy WRAM-resident handlers (GSUCODE runs cached directly from ROM3)
         memcpy  __MAIN_LOOP_RUN__, __MAIN_LOOP_LOAD__, __MAIN_LOOP_SIZE__
         memcpy  __VBLANK_RUN__, __VBLANK_LOAD__, __VBLANK_SIZE__
+
+        ; Cache BAP1 frame offset table in EXRAM ($7F:0000) so sequential
+        ; 30 fps video playback issues 0 MSU_SEEKs/frame on FXPAK Pro.
+        jsr     msu_cache_frame_table
 
         ; Zero VRAM $0000..$FFFF so bp1 (high byte of every 2bpp word) stays $00 forever
         VRAM_memset $0000, $FFFF, $00
@@ -131,6 +149,12 @@ Main:
         stx     z:frame_idx
         stx     z:target_frame_idx
         jsl     msu_fetch_and_start_gsu_far
+
+        ; Start MSU-1 Track 1 playback now that S-DSP is unmuted and Frame 0 is ready
+        lda     #$FF
+        sta     MSU_VOLUME
+        lda     #$03                    ; Play + loop
+        sta     MSU_CONTROL
 
         jml     __MAIN_LOOP_RUN__
 
@@ -210,7 +234,9 @@ msu_verify_all:
         jmp     @fail
 :
 
-        ; Start MSU-1 audio Track 1 (BadAppleDemo-1.pcm), volume max, play+loop
+        ; Verify Track 1 (BadAppleDemo-1.pcm) exists and preload buffer cleanly
+        ; (playback begins once S-DSP is unmuted and Frame 0 is ready in VRAM)
+        stz     MSU_CONTROL
         ldx     #$0001
         stx     MSU_TRACK
 @wait_trk:
@@ -222,15 +248,99 @@ msu_verify_all:
         beq     :+
         jmp     @fail
 :
-        lda     #$FF
-        sta     MSU_VOLUME
-        lda     #$03                    ; Play + loop
-        sta     MSU_CONTROL
-
         sec
         rts
 @fail:
         clc
+        rts
+
+; Caches up to 8,191 BAP1 frame-table entries (65,528 B max) into EXRAM
+; ($7F:0000) in 4 KB DATA_BUSY-paced DMA chunks. Eliminates per-frame table
+; seeks during playback so FXPAK Pro streams .msu sequentially without
+; contending with 44.1 kHz MSU-1 DAC audio refills.
+; Clobbers: A, X, Y (a8i16, DB=$80)
+msu_cache_frame_table:
+        RW_forced a8i16
+        RW a16
+        lda     z:frame_count
+        cmp     #$1FFF
+        bcc     :+
+        lda     #$1FFF
+:       sta     z:table_cached_frames
+        asl     a
+        asl     a
+        asl     a                       ; remaining bytes = entries * 8 (<= $FFF8)
+        tay
+        lda     #$0010                  ; BAP1 frame table starts at byte offset 16
+        sta     z:tmp_seek
+        stz     z:tmp_seek + 2
+        RW a8
+
+        ; Point WRAM data port ($2180) to EXRAM $7F:0000
+        stz     WMADDL
+        stz     WMADDM
+        lda     #$01                    ; Bank $7F
+        sta     WMADDH
+
+@chunk_loop:
+        cpy     #$0000
+        beq     @done
+
+        ; Flow-controlled seek before each <= 4 KB chunk (safe on all SD cards)
+        lda     z:tmp_seek
+        sta     MSU_SEEK
+        lda     z:tmp_seek + 1
+        sta     MSU_SEEK + 1
+        lda     z:tmp_seek + 2
+        sta     MSU_SEEK + 2
+        lda     z:tmp_seek + 3
+        sta     MSU_SEEK + 3
+@wait_chunk:
+        lda     MSU_STATUS
+        bmi     @wait_chunk
+
+        ; X = min(Y, 4096)
+        cpy     #$1000
+        bcc     @last_chunk
+        ldx     #$1000
+        bra     @do_dma
+@last_chunk:
+        tyx
+@do_dma:
+        stx     z:cur_comp_size         ; Save chunk size (1..$1000)
+        stx     DAS0L
+        lda     #(DMA_DIR_MEM_TO_PPU | DMA_FIXED | DMA_TRANS_1)
+        sta     DMAP0
+        lda     #<WMDATA
+        sta     BBAD0
+        ldx     #MSU_READ               ; Fixed A-bus $00:2001 (MSU_READ)
+        stx     A1T0L
+        stz     A1B0
+        lda     #$01
+        sta     MDMAEN
+
+        RW a16
+        lda     z:tmp_seek
+        clc
+        adc     z:cur_comp_size
+        sta     z:tmp_seek
+        lda     z:tmp_seek + 2
+        adc     #$0000
+        sta     z:tmp_seek + 2
+        tya
+        sec
+        sbc     z:cur_comp_size
+        tay
+        RW a8
+        jmp     @chunk_loop
+
+@done:
+        ; Force initial seek to Frame 0 payload on first fetch
+        lda     #$FF
+        sta     z:cur_msu_pos
+        sta     z:cur_msu_pos + 1
+        sta     z:cur_msu_pos + 2
+        sta     z:cur_msu_pos + 3
         rts
 
 ; ==============================================================================
@@ -553,6 +663,10 @@ msu_fetch_and_start_gsu_far:
 msu_fetch_and_start_gsu:
         RW a16
         lda     z:frame_idx
+        cmp     z:table_cached_frames
+        bcc     @from_exram
+
+        ; Fallback for videos > 8,191 frames: seek BAP1 offset table in MSU-1
         asl     a
         asl     a
         asl     a
@@ -592,6 +706,40 @@ msu_fetch_and_start_gsu:
         lda     MSU_READ
         lda     MSU_READ
 
+        ; Table seek disturbed sequential payload position
+        lda     #$FF
+        sta     z:cur_msu_pos
+        sta     z:cur_msu_pos + 1
+        sta     z:cur_msu_pos + 2
+        sta     z:cur_msu_pos + 3
+        bra     @check_seek
+
+@from_exram:
+        RW_assume a16i16
+        asl     a
+        asl     a
+        asl     a                       ; X = frame_idx * 8 (<= $FFF0)
+        tax
+        lda     f:$7F0000, x            ; offset[15:0]
+        sta     z:tmp_seek
+        lda     f:$7F0002, x            ; offset[31:16]
+        sta     z:tmp_seek + 2
+        lda     f:$7F0004, x            ; comp_size[15:0]
+        sta     z:cur_comp_size
+        RW a8
+
+@check_seek:
+        ; Skip MSU_SEEK when MSU_READ is already at tmp_seek (sequential stream!)
+        RW a16
+        lda     z:tmp_seek
+        cmp     z:cur_msu_pos
+        bne     @do_seek
+        lda     z:tmp_seek + 2
+        cmp     z:cur_msu_pos + 2
+        beq     @stream_ready
+
+@do_seek:
+        RW a8
         lda     z:tmp_seek
         sta     MSU_SEEK
         lda     z:tmp_seek + 1
@@ -603,6 +751,24 @@ msu_fetch_and_start_gsu:
 @wait_dat:
         lda     MSU_STATUS
         bmi     @wait_dat
+
+        RW a16
+        lda     z:tmp_seek
+        sta     z:cur_msu_pos
+        lda     z:tmp_seek + 2
+        sta     z:cur_msu_pos + 2
+
+@stream_ready:
+        RW_assume a16i16
+        ; Advance tracked sequential stream position by cur_comp_size bytes
+        lda     z:cur_msu_pos
+        clc
+        adc     z:cur_comp_size
+        sta     z:cur_msu_pos
+        lda     z:cur_msu_pos + 2
+        adc     #$0000
+        sta     z:cur_msu_pos + 2
+        RW a8
 
         stz     GSU_SCMR
         ldy     z:cur_comp_size

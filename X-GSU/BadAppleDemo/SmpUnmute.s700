@@ -1,0 +1,70 @@
+; ==============================================================================
+; SmpUnmute.s700 — Minimal SPC700 S-DSP Scrub & Unmute Stub for MSU-1 Audio
+;
+; On real SNES hardware (including FXPAK Pro / SD2SNES), S-DSP FLG ($6C) powers
+; up as $E0 (RESET=1, MUTE=1, ECEN=1). FLG bit 6 (MUTE) drives S-DSP Pin 39
+; (/MUTE), which clamps the console's analog audio mixer (S-MIX on 1CHIP and
+; analog mute transistors on SHVC/GPM/RGB boards) and silences cartridge pins
+; 31 & 62 (MSU-1 DAC output). Most emulators ignore FLG.MUTE for MSU-1 audio,
+; masking the issue until run on real hardware.
+;
+; This stub scrubs all voice and echo registers while still muted (preventing
+; cold-boot garbage pops/clicks), then clears RESET and MUTE (FLG=$20, keeping
+; echo writes disabled), signals $55AA on CPUIO0/CPUIO1, and idles cleanly.
+; ==============================================================================
+
+.include "libSFX.i"
+
+.segment "SMPCODE"
+
+SmpUnmute_Entry:
+        clrp                            ; Direct page = $0000
+        mov     x, #$EF
+        mov     sp, x
+        mov     CONTROL, #$00           ; Disable timers & IPL ROM at $FFC0..$FFFF
+
+        ; Keep S-DSP in soft-reset + mute + echo-write-disabled while scrubbing
+        DSP_set FLG,   #$E0             ; RESET=1, MUTE=1, ECEN=1
+        DSP_set KOF,   #$FF             ; Key off all 8 voices
+        DSP_set KON,   #$00             ; No key on
+        DSP_set EON,   #$00             ; No voice feeds echo
+        DSP_set EVOLL, #$00             ; Echo volume L = 0
+        DSP_set EVOLR, #$00             ; Echo volume R = 0
+        DSP_set EFB,   #$00             ; Echo feedback = 0
+        DSP_set PMON,  #$00             ; Pitch modulation off
+        DSP_set NON,   #$00             ; Noise off
+        DSP_set ESA,   #$00             ; Echo buffer addr = 0
+        DSP_set EDL,   #$00             ; Echo delay = 0
+        DSP_set MVOLL, #$00             ; Master S-DSP volume L = 0 (pure silence)
+        DSP_set MVOLR, #$00             ; Master S-DSP volume R = 0 (pure silence)
+
+        ; Zero all 8 voices' DSP control registers ($00..$77)
+        mov     x, #$00
+@clr_voices:
+        mov     a, x
+        and     a, #$0F
+        cmp     a, #$08
+        bcs     @clr_next
+        mov     DSPADDR, x
+        mov     DSPDATA, #$00
+@clr_next:
+        inc     x
+        cmp     x, #$80
+        bne     @clr_voices
+
+        ; Exit soft-reset while still muted so KOF settles cleanly
+        DSP_set FLG,   #$60             ; RESET=0, MUTE=1, ECEN=1
+        mov     y, #$40
+@settle:
+        dbnz    y, @settle
+
+        ; Release KOF, then clear MUTE so SNES hardware /MUTE pin passes MSU-1 audio
+        DSP_set KOF,   #$00
+        DSP_set FLG,   #$20             ; RESET=0, MUTE=0, ECEN=1 (echo write OFF)
+
+        ; Signal completion ($55AA when read as 16-bit word at SMPIO0) to S-CPU
+        mov     CPUIO1, #$55
+        mov     CPUIO0, #$AA
+
+@idle:
+        bra     @idle
